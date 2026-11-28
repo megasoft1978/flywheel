@@ -2464,22 +2464,6 @@ static char *plain_text(const char *s) {
     return d;
 }
 
-/* True if path is the project root or below it. Compared by device and inode
-   on each parent, so firmlink and bind aliases of the same directory match. */
-static bool path_within(const char *path, const struct stat *root) {
-    char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s", path);
-    for (;;) {
-        struct stat st;
-        if (!stat(p, &st) && st.st_dev == root->st_dev && st.st_ino == root->st_ino) return true;
-        if (!strcmp(p, "/") || !*p) return false;
-        char *slash = strrchr(p, '/');
-        if (!slash) return false;
-        if (slash == p) strcpy(p, "/");
-        else *slash = 0;
-    }
-}
-
 /* Project root for PATH checks: the nearest ancestor of cwd with a .git entry,
    else cwd. HOME or / as that ancestor means no repo, so cwd is used. */
 static bool project_root(char root[PATH_MAX], struct stat *rst) {
@@ -2504,31 +2488,20 @@ static bool project_root(char root[PATH_MAX], struct stat *rst) {
     return !stat(root, rst);
 }
 
-/* First program of that name on PATH that the project cannot have supplied:
-   empty and relative entries are skipped, as is anything resolving inside the
-   project. */
-bool find_tool(const char *name, char *out) {
+/* First program of that name on PATH that the project cannot have supplied
+   (see fw_find_program). */
+static bool find_in_project_path(const char *name, bool entry, char *out) {
     char root[PATH_MAX];
     struct stat rst;
-    const char *p = getenv("PATH");
-    if (!p || !project_root(root, &rst)) return false;
-    while (*p) {
-        size_t n = strcspn(p, ":");
-        char dir[PATH_MAX], file[PATH_MAX + 32], real_dir[PATH_MAX];
-        struct stat st;
-        if (n && n < sizeof dir && *p == '/') {
-            memcpy(dir, p, n);
-            dir[n] = 0;
-            snprintf(file, sizeof file, "%s/%s", dir, name);
-            if (realpath(dir, real_dir) && !path_within(real_dir, &rst) &&
-                realpath(file, out) && !path_within(out, &rst) &&
-                !stat(out, &st) && S_ISREG(st.st_mode) && !access(out, X_OK))
-                return true;
-        }
-        p += n;
-        if (*p == ':') p++;
-    }
-    return false;
+    return project_root(root, &rst) && fw_find_program(name, &rst, entry, out);
+}
+
+bool find_tool(const char *name, char *out) {
+    return find_in_project_path(name, false, out);
+}
+
+bool find_tool_entry(const char *name, char *out) {
+    return find_in_project_path(name, true, out);
 }
 
 /* Feed s to pbcopy (see find_tool, no shell). True only if it took everything
@@ -2595,7 +2568,7 @@ static void trusted_path(char *out, size_t cap) {
         if (n && n < sizeof dir && *p == '/') {
             memcpy(dir, p, n);
             dir[n] = 0;
-            if (realpath(dir, real_dir) && !path_within(real_dir, &rst) && o + n + 2 <= cap)
+            if (realpath(dir, real_dir) && !fw_path_within(real_dir, &rst) && o + n + 2 <= cap)
                 o += (size_t)snprintf(out + o, cap - o, "%s%s", o ? ":" : "", dir);
         }
         p += n;

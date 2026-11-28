@@ -86,6 +86,55 @@ bool safe_repo_filename(const char *s) {
                         "abcdefghijklmnopqrstuvwxyz0123456789._/-")];
 }
 
+/* ---- programs on PATH ---- */
+
+/* True if path is the project root or below it. Compared by device and inode
+   on each parent, so firmlink and bind aliases of the same directory match. */
+bool fw_path_within(const char *path, const struct stat *root) {
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s", path);
+    for (;;) {
+        struct stat st;
+        if (!stat(p, &st) && st.st_dev == root->st_dev && st.st_ino == root->st_ino) return true;
+        if (!strcmp(p, "/") || !*p) return false;
+        char *slash = strrchr(p, '/');
+        if (!slash) return false;
+        if (slash == p) strcpy(p, "/");
+        else *slash = 0;
+    }
+}
+
+/* First program of that name on PATH that is not under root: empty and relative
+   entries are skipped, as is anything resolving inside it. out (PATH_MAX) gets
+   the file itself, or with entry the PATH entry as found: a shim goes by the
+   name it is run as. */
+bool fw_find_program(const char *name, const struct stat *root, bool entry, char *out) {
+    const char *p = getenv("PATH");
+    while (p && *p) {
+        size_t n = strcspn(p, ":");
+        char dir[PATH_MAX], file[PATH_MAX + 32], real_dir[PATH_MAX], real[PATH_MAX];
+        struct stat st;
+        if (n && n < sizeof dir && *p == '/') {
+            memcpy(dir, p, n);
+            dir[n] = 0;
+            snprintf(file, sizeof file, "%s/%s", dir, name);
+            if (realpath(dir, real_dir) && !fw_path_within(real_dir, root) &&
+                realpath(file, real) && !fw_path_within(real, root) &&
+                !stat(real, &st) && S_ISREG(st.st_mode) && !access(real, X_OK)) {
+                const char *got = entry ? file : real;
+                size_t len = strlen(got);
+                if (len < PATH_MAX) {
+                    memcpy(out, got, len + 1);
+                    return true;
+                }
+            }
+        }
+        p += n;
+        if (*p == ':') p++;
+    }
+    return false;
+}
+
 /* ---- vision ---- */
 
 bool fw_models_blind(const char *models, const char *model, bool listed) {
@@ -160,27 +209,77 @@ bool fw_run_tool(char *const argv[], char *out, size_t cap) {
     return whole && w == pid && WIFEXITED(st) && !WEXITSTATUS(st);
 }
 
-bool fw_start_detached(char *const argv[], const char *log) {
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid) {
-        int st = 0;
-        pid_t w;
-        do w = pid > 0 ? waitpid(pid, &st, 0) : -1; while (w < 0 && errno == EINTR);
-        return pid > 0 && w == pid && WIFEXITED(st) && !WEXITSTATUS(st);
+/* the log the server writes to, opened without following a link or waiting on a
+   pipe. -1 with *why set; nothing in it is changed */
+static int open_log(const char *path, const char **why) {
+    static char said[PATH_MAX + 80];
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600);
+    struct stat st;
+    const char *bad = NULL;
+    if (fd < 0) bad = errno == ELOOP ? "it is a symbolic link" : strerror(errno);
+    else if (fstat(fd, &st)) bad = strerror(errno);
+    else if (!S_ISREG(st.st_mode)) bad = "it is not a regular file";
+    else if (st.st_uid != getuid()) bad = "it belongs to another user";
+    else if (st.st_nlink != 1) bad = "it has another hard link";
+    if (!bad) return fd;
+    snprintf(said, sizeof said, "cannot use the log %s: %s", path, bad);
+    if (fd >= 0) close(fd);
+    *why = said;
+    return -1;
+}
+
+const char *fw_check_log(const char *log) {
+    const char *why = NULL;
+    int fd = open_log(log, &why);
+    if (fd >= 0) close(fd);
+    return why;
+}
+
+const char *fw_start_detached(char *const argv[], const char *log) {
+    static char said[PATH_MAX + 80];
+    const char *why = NULL;
+    int to = open_log(log, &why);
+    if (to < 0) return why;
+    /* err closes by itself on exec; anything written to it is why there was none */
+    int err[2] = {-1, -1}, e = 0;
+    pid_t pid = -1;
+    if (!ftruncate(to, 0) && !pipe(err) && !fcntl(err[1], F_SETFD, FD_CLOEXEC)) {
+        fflush(stdout);
+        pid = fork();
     }
-    /* forked twice: it is not our child, so it never lingers as our zombie */
-    setsid();
-    pid_t server = fork();
-    if (server) _exit(server < 0);
-    signal(SIGINT, SIG_IGN);
-    signal(SIGHUP, SIG_IGN);
-    int in = open("/dev/null", O_RDONLY);
-    int to = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-    if (in < 0 || to < 0 || dup2(in, 0) < 0 || dup2(to, 1) < 0 || dup2(to, 2) < 0) _exit(126);
-    for (int fd = 3; fd < 1024; fd++) close(fd);
-    execv(argv[0], argv);
-    _exit(127);
+    if (pid < 0) e = errno;
+    if (!pid) {
+        close(err[0]);
+        /* forked twice: it is not our child, so it never lingers as our zombie */
+        setsid();
+        pid_t server = fork();
+        if (server > 0) _exit(0);
+        if (!server) {
+            signal(SIGINT, SIG_IGN);
+            signal(SIGHUP, SIG_IGN);
+            int in = open("/dev/null", O_RDONLY);
+            if (in >= 0 && dup2(in, 0) >= 0 && dup2(to, 1) >= 0 && dup2(to, 2) >= 0) {
+                for (int fd = 3; fd < 1024; fd++)
+                    if (fd != err[1]) close(fd);
+                execv(argv[0], argv);
+            }
+        }
+        e = errno;
+        if (write(err[1], &e, sizeof e) < 0) _exit(126);
+        _exit(127);
+    }
+    close(to);
+    if (err[1] >= 0) close(err[1]);
+    if (pid > 0) {
+        ssize_t n;
+        do n = read(err[0], &e, sizeof e); while (n < 0 && errno == EINTR);
+        if (n < 0) e = errno;
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    if (err[0] >= 0) close(err[0]);
+    if (!e) return NULL;
+    snprintf(said, sizeof said, "cannot run %s: %s", argv[0], strerror(e));
+    return said;
 }
 
 /* lsof's field output for the listeners on port; false when it shows none */
@@ -269,11 +368,34 @@ static void print_serve_later(const ServePlan *p) {
     printf(" >" FW_SERVE_LOG " 2>&1 &\n");
 }
 
+/* model.safetensors, or every shard its index names */
+static bool has_file(const char *dir, const char *name) {
+    char path[PATH_MAX];
+    struct stat st;
+    int n = snprintf(path, sizeof path, "%s/%s", dir, name);
+    return n < (int)sizeof path && !stat(path, &st) && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+static bool has_weights(const char *dir) {
+    if (has_file(dir, "model.safetensors")) return true;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/model.safetensors.index.json", dir);
+    char *s = read_file(path);
+    cJSON *j = s ? cJSON_Parse(s) : NULL;
+    free(s);
+    cJSON *map = cJSON_GetObjectItemCaseSensitive(j, "weight_map"), *el;
+    bool all = cJSON_IsObject(map) && map->child;
+    cJSON_ArrayForEach(el, map)
+        all = all && cJSON_IsString(el) && has_file(dir, el->valuestring);
+    cJSON_Delete(j);
+    return all;
+}
+
 static int serve_start(const EngineOps *o, const ServePlan *p, bool *ready) {
     char *av[SERVE_ARGS];
     serve_argv(p, av);
-    if (!o->start(av, FW_SERVE_LOG)) {
-        printf("serve: cannot start splash\n");
+    const char *why = o->start(av, FW_SERVE_LOG);
+    if (why) {
+        printf("serve: cannot start splash: %s\n", why);
         return 1;
     }
     for (int i = 0; i < 90; i++) {
@@ -295,11 +417,27 @@ static int serve_start(const EngineOps *o, const ServePlan *p, bool *ready) {
     return 1;
 }
 
+/* every failure once the old server has been signalled ends here */
+static int left_down(const ServePlan *p) {
+    printf("serve: the server may be down now. Once :8312 is free:\n");
+    print_serve_later(p);
+    return 1;
+}
+
 /* a server that is up without vision: restart it only if asked and certain */
 static int serve_blind(const EngineOps *o, const ServePlan *p, bool can_start, bool *ready) {
     char *name = clean_text(p->model, false, true);
     printf("serve: %s is up " YELLOW "without vision" RESET ": images are unavailable\n", name);
     free(name);
+    if (p->refused) {
+        printf("  left running: the splash on PATH belongs to this directory's project; run setup "
+               "from\n  another directory to restart it\n");
+        return 1;
+    }
+    if (p->dl_failed) {
+        printf("  left running: a model download failed; run flywheel setup again to finish it\n");
+        return 1;
+    }
     if (!p->may_restart) {
         printf("  left running: setup restarts only the default local server, and not with -e\n");
         return 0;
@@ -313,12 +451,22 @@ static int serve_blind(const EngineOps *o, const ServePlan *p, bool can_start, b
                "missing\n");
         return 1;
     }
+    const char *bare = !has_weights(p->mdir) ? p->mdir : !has_weights(p->ddir) ? p->ddir : NULL;
+    if (bare) {
+        printf("  left running: the weights in %s are missing or incomplete\n", bare);
+        return 1;
+    }
     pid_t pid = fw_splash_pid(o, FW_DEFAULT_PORT);
     if (!pid) {
         printf("  cannot tell for certain which process serves 127.0.0.1:8312: nothing stopped.\n"
                "  Stop it yourself (^C where it runs, or find its PID with\n"
                "  `" LSOF " -nP -iTCP:8312 -sTCP:LISTEN` and `kill PID`), "
                "then run flywheel setup.\n");
+        return 1;
+    }
+    const char *why = o->log_check(FW_SERVE_LOG);
+    if (why) {
+        printf("  left running, nothing stopped: %s\n", why);
         return 1;
     }
     printf("  a restart stops PID %ld and starts the server with flywheel's settings, not the\n"
@@ -341,15 +489,18 @@ static int serve_blind(const EngineOps *o, const ServePlan *p, bool can_start, b
     fflush(stdout);
     /* the port closes first; Splash holds its lock until the process ends */
     for (int i = 0; i < 60; i++) {
-        char out[4096];
-        if (o->signal(pid, 0) && errno == ESRCH &&
-            !listeners(o, FW_DEFAULT_PORT, out, sizeof out))
-            return serve_start(o, p, ready);
+        if (o->signal(pid, 0) && errno == ESRCH) {
+            char out[4096];
+            if (listeners(o, FW_DEFAULT_PORT, out, sizeof out))
+                printf("serve: PID %ld has exited, but something else now has :8312\n", (long)pid);
+            else if (!serve_start(o, p, ready))
+                return 0;
+            return left_down(p);
+        }
         o->nap();
     }
-    printf("serve: PID %ld has not exited after 60s; not forcing it. Run flywheel setup once it "
-           "has.\n", (long)pid);
-    return 1;
+    printf("serve: PID %ld has not exited after 60s; not forcing it\n", (long)pid);
+    return left_down(p);
 }
 
 int fw_engine_serve(const EngineOps *o, const ServePlan *p, bool *ready) {

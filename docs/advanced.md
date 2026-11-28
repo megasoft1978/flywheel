@@ -142,6 +142,10 @@ yes (`--yes` answers it too) it sends SIGTERM to the process listening on that p
 certainly your user's Splash server, waits for it to exit and starts it again with flywheel's own
 settings, not the ones it ran with. If it cannot be sure, nothing is stopped and setup says how to
 stop it yourself. A server given with `-e` or another endpoint is never restarted.
+Nothing is stopped either when it could not be started again: a download failed, weights are
+missing or incomplete, `/tmp/flywheel-serve.log` is not a plain file of yours, or the `splash` on
+PATH comes from the current project. If something fails after the SIGTERM, setup says the server may
+be down and prints the command that starts it.
 
 ## What the harness does
 

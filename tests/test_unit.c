@@ -4633,6 +4633,8 @@ static struct {
     const char *lsof_later;     /* lsof once the question has been asked */
     const char *before, *after; /* /models before and after a start */
     bool yes, dflt, stuck, dead, interrupt;
+    const char *taken;          /* lsof once the signalled process is gone */
+    const char *badlog, *nostart; /* why the log or the start fails */
     int asks, kills, starts, tools, sig;
     pid_t killed;
     char argv[2048];
@@ -4642,7 +4644,7 @@ static bool fx_output(char *const argv[], char *out, size_t cap) {
     fx.tools++;
     const char *say = NULL;
     if (!strcmp(argv[0], "/usr/sbin/lsof") || !strcmp(argv[0], "/usr/bin/lsof"))
-        say = fx.dead ? NULL : fx.asks && fx.lsof_later ? fx.lsof_later : fx.lsof;
+        say = fx.dead ? fx.taken : fx.asks && fx.lsof_later ? fx.lsof_later : fx.lsof;
     else if (!strcmp(argv[0], "/bin/ps")) say = fx.ps;
     snprintf(out, cap, "%s", say ? say : "");
     return say != NULL;
@@ -4659,13 +4661,17 @@ static int fx_signal(pid_t pid, int sig) {
     if (!fx.stuck) fx.dead = true;
     return 0;
 }
-static bool fx_start(char *const argv[], const char *log) {
+static const char *fx_log_check(const char *log) {
+    (void)log;
+    return fx.badlog;
+}
+static const char *fx_start(char *const argv[], const char *log) {
     (void)log;
     fx.starts++;
     size_t n = 0;
     for (int i = 0; argv[i] && n < sizeof fx.argv; i++)
         n += (size_t)snprintf(fx.argv + n, sizeof fx.argv - n, "[%s]", argv[i]);
-    return true;
+    return fx.nostart;
 }
 static char *fx_models(void) {
     const char *m = fx.starts ? fx.after : fx.before;
@@ -4679,8 +4685,8 @@ static bool fx_confirm(const char *q, bool dflt) {
     if (fx.interrupt) g_abort = 1;   /* ^C at the prompt */
     return fx.yes;
 }
-static const EngineOps fx_ops = {.output = fx_output, .signal = fx_signal, .start = fx_start,
-    .models = fx_models, .nap = fx_nap, .confirm = fx_confirm};
+static const EngineOps fx_ops = {.output = fx_output, .signal = fx_signal, .log_check = fx_log_check,
+    .start = fx_start, .models = fx_models, .nap = fx_nap, .confirm = fx_confirm};
 
 static char fx_said[8192];
 static int fx_serve(const ServePlan *p, bool *ready) {
@@ -4726,6 +4732,18 @@ static void test_engine_restart(void) {
     snprintf(dj, sizeof dj, "%s/config.json", ddir);
     put(mj, "{}");
     put(dj, "{}");
+    /* weights: the model in two shards, the drafter in one file */
+    char mi[96], m1[96], m2[96], dw[96];
+    snprintf(mi, sizeof mi, "%s/model.safetensors.index.json", mdir);
+    snprintf(m1, sizeof m1, "%s/model-00001.safetensors", mdir);
+    snprintf(m2, sizeof m2, "%s/model-00002.safetensors", mdir);
+    snprintf(dw, sizeof dw, "%s/model.safetensors", ddir);
+    static const char *index = "{\"weight_map\": {\"a\": \"model-00001.safetensors\", "
+                               "\"b\": \"model-00002.safetensors\"}}";
+    put(mi, index);
+    put(m1, "w");
+    put(m2, "w");
+    put(dw, "w");
     unsigned me = (unsigned)getuid();
     snprintf(ours, sizeof ours, "p4242\nu%u\nf8\nn127.0.0.1:8312\n", me);
     snprintf(two, sizeof two, "%sp4343\nu%u\nf9\nn[::1]:8312\n", ours, me);
@@ -4799,11 +4817,67 @@ static void test_engine_restart(void) {
     rc = fx_serve(&plan, &ready);
     T("does not exit: SIGTERM only, no second server", rc == 1 && !ready && fx.kills == 1 &&
       fx.sig == SIGTERM && !fx.starts);
+#define DOWN (strstr(fx_said, "may be down") && strstr(fx_said, "start later: splash serve "))
+    T("does not exit: said, with the command", strstr(fx_said, "has not exited") && DOWN &&
+      !strstr(fx_said, "something else"));
+    char taker[128];
+    snprintf(taker, sizeof taker, "p999\nu%u\nf8\nn127.0.0.1:8312\n", me);
+    FX(fx.taken = taker);
+    rc = fx_serve(&plan, &ready);
+    T("port taken by another: said as such", rc == 1 && fx.kills == 1 && !fx.starts &&
+      strstr(fx_said, "something else") && !strstr(fx_said, "has not exited") && DOWN);
+    FX(fx.nostart = "cannot run /x/bin/splash: Permission denied");
+    rc = fx_serve(&plan, &ready);
+    T("start fails after the SIGTERM: why, and the command", rc == 1 && !ready &&
+      strstr(fx_said, "Permission denied") && DOWN);
+    FX(fx.after = NULL);
+    rc = fx_serve(&plan, &ready);
+    T("not ready after the restart: the command", rc == 1 && !ready &&
+      strstr(fx_said, "not ready") && DOWN);
 
     FX(fx.after = BLIND);
     rc = fx_serve(&plan, &ready);
     T("still blind after the restart: said, failed", rc == 1 && !ready &&
-      strstr(fx_said, "still without vision"));
+      strstr(fx_said, "still without vision") && DOWN);
+
+    FX(fx.badlog = "cannot use the log /x: it is a symbolic link");
+    rc = fx_serve(&plan, &ready);
+    T("unusable log: no question, no signal, why", rc == 1 && !fx.asks && !fx.kills &&
+      !fx.starts && strstr(fx_said, "it is a symbolic link") && !strstr(fx_said, "may be down"));
+
+    ServePlan nodl = plan;
+    nodl.may_restart = false;
+    nodl.dl_failed = true;
+    FX();
+    rc = fx_serve(&nodl, &ready);
+    T("failed download: not stopped, said", rc == 1 && !fx.tools && !fx.asks && !fx.kills &&
+      strstr(fx_said, "download failed") && !strstr(fx_said, "-e"));
+
+    ServePlan shut = plan;
+    shut.splash = NULL;
+    shut.refused = true;
+    FX();
+    rc = fx_serve(&shut, &ready);
+    T("splash not runnable from here, server blind: said", rc == 1 && !fx.tools && !fx.asks &&
+      !fx.kills && strstr(fx_said, "another directory") && !strstr(fx_said, "missing"));
+
+#define NO_WEIGHTS(name) do { FX(); rc = fx_serve(&plan, &ready); \
+        T(name, rc == 1 && !fx.asks && !fx.kills && !fx.starts && strstr(fx_said, "weights")); \
+    } while (0)
+    unlink(m2);
+    NO_WEIGHTS("a shard missing: not stopped");
+    put(m2, "");
+    NO_WEIGHTS("a shard empty: not stopped");
+    put(m2, "w");
+    put(mi, "{\"weight_map\": {}}");
+    NO_WEIGHTS("an index naming nothing: not stopped");
+    unlink(mi);
+    NO_WEIGHTS("no index and no model.safetensors: not stopped");
+    put(mi, index);
+    unlink(dw);
+    NO_WEIGHTS("drafter without weights: not stopped");
+    put(dw, "w");
+#undef NO_WEIGHTS
 
     ServePlan cannot = plan;
     cannot.splash = NULL;
@@ -4831,6 +4905,11 @@ static void test_engine_restart(void) {
     rc = fx_serve(&refused, &ready);
     T("splash not runnable from here, no server: said", rc == 1 && !fx.asks && !fx.starts &&
       strstr(fx_said, "another directory"));
+    FX(fx.before = NULL, fx.nostart = "cannot run /x: no");
+    rc = fx_serve(&plan, &ready);
+    T("start fails with nothing stopped", rc == 1 && !ready && !fx.kills &&
+      strstr(fx_said, "cannot run /x: no") && !strstr(fx_said, "may be down"));
+#undef DOWN
 
     ServePlan odd = plan;
     odd.model = "x'; touch pwned";
@@ -4842,8 +4921,80 @@ static void test_engine_restart(void) {
     splash_lock(8312, 0);
     unlink(mj);
     unlink(dj);
+    unlink(mi);
+    unlink(m1);
+    unlink(m2);
+    unlink(dw);
     rmdir(mdir);
     rmdir(ddir);
+}
+
+static long file_size(const char *path) {
+    struct stat st;
+    return stat(path, &st) ? -1 : (long)st.st_size;
+}
+
+/* a splash that is a shim: found through its link, run under the name of the
+   PATH entry, never anything from the project */
+static void test_find_program(void) {
+    char top[] = "/tmp/fwfindXXXXXX";
+    if (!mkdtemp(top)) { T("mkdtemp", false); return; }
+    enum { PROJ, BIN, OPT, TOOL, SHIM, INSIDE, LINKOUT, LOG, NAMES };
+    static const char *const names[NAMES] = {"proj", "bin", "opt", "opt/dispatch", "bin/splash",
+        "proj/splash", "proj/out", "log"};
+    char at[NAMES][96], got[PATH_MAX], real[PATH_MAX], was_dir[PATH_MAX];
+    for (int i = 0; i < NAMES; i++) snprintf(at[i], sizeof at[i], "%s/%s", top, names[i]);
+    mkdir(at[PROJ], 0700);
+    mkdir(at[BIN], 0700);
+    mkdir(at[OPT], 0700);
+    put(at[TOOL], "#!/bin/sh\necho \"as ${0##*/}\"\n");
+    chmod(at[TOOL], 0755);
+    struct stat proj;
+    char *was = str_dup(getenv("PATH"));
+    T("find: set up", !symlink(at[TOOL], at[SHIM]) && !stat(at[PROJ], &proj) &&
+      realpath(at[TOOL], real) && getcwd(was_dir, sizeof was_dir) && !chdir(top));
+
+    setenv("PATH", at[BIN], 1);
+    T("find: the file itself", fw_find_program("splash", &proj, false, got) && !strcmp(got, real));
+    T("find: or the entry as found",
+      fw_find_program("splash", &proj, true, got) && !strcmp(got, at[SHIM]));
+    char *av[] = {got, NULL}, said[64] = "";
+    T("shim: starts", !fw_start_detached(av, at[LOG]));
+    for (int i = 0; i < 500 && !strchr(said, '\n'); i++) {
+        usleep(10000);
+        FILE *f = fopen(at[LOG], "rb");
+        size_t n = f ? fread(said, 1, sizeof said - 1, f) : 0;
+        said[n] = 0;
+        if (f) fclose(f);
+    }
+    T("shim: run under its own name", !strcmp(said, "as splash\n"));
+
+    setenv("PATH", "bin", 1);
+    T("find: a relative entry is skipped", !fw_find_program("splash", &proj, true, got));
+    T("find: link into the project", !symlink(at[TOOL], at[INSIDE]));
+    setenv("PATH", at[PROJ], 1);
+    T("find: not an entry in the project", !fw_find_program("splash", &proj, true, got) &&
+      !fw_find_program("splash", &proj, false, got));
+    unlink(at[INSIDE]);
+    put(at[INSIDE], "#!/bin/sh\n");
+    chmod(at[INSIDE], 0755);
+    unlink(at[SHIM]);
+    T("find: link out of PATH into the project", !symlink(at[INSIDE], at[SHIM]));
+    setenv("PATH", at[BIN], 1);
+    T("find: not a file of the project", !fw_find_program("splash", &proj, true, got) &&
+      !fw_find_program("splash", &proj, false, got));
+
+    setenv("PATH", was ? was : "", 1);
+    free(was);
+    T("find: back", !chdir(was_dir));
+    unlink(at[SHIM]);
+    unlink(at[INSIDE]);
+    unlink(at[TOOL]);
+    unlink(at[LOG]);
+    rmdir(at[OPT]);
+    rmdir(at[BIN]);
+    rmdir(at[PROJ]);
+    rmdir(top);
 }
 
 /* the real tools: no shell between a name and the program it is passed to */
@@ -4866,7 +5017,10 @@ static void test_engine_exec(void) {
     put(script, "#!/bin/sh\nprintf '<%s>' \"$@\"\necho end\n");
     chmod(script, 0755);
     char *av[] = {script, "--model", arg, NULL};
-    T("start: ran", fw_start_detached(av, log));
+    put(log, "an older and much longer log than anything the script prints below ...........\n"
+             "...................................................................... end\n");
+    T("log: usable, and checking leaves it alone", !fw_check_log(log) && file_size(log) > 140);
+    T("start: ran", !fw_start_detached(av, log));
     for (int i = 0; i < 500 && !strstr(got, "end"); i++) {
         usleep(10000);
         FILE *f = fopen(log, "rb");
@@ -4877,6 +5031,49 @@ static void test_engine_exec(void) {
     T("start: the name is one argument", strstr(got, "<--model><m; touch ") &&
       strstr(got, "/pwned>end") && access(pwned, F_OK));
     T("start: no child of ours is left", waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
+    T("start: the old log was emptied", file_size(log) < 100);
+    unlink(log);
+    struct stat ls;
+    T("log: created for this user only", !fw_check_log(log) && !stat(log, &ls) &&
+      (ls.st_mode & 0777) == 0600);
+
+    chmod(script, 0644);
+    const char *why = fw_start_detached(av, log);
+    T("start: not executable is reported", why && strstr(why, "cannot run") &&
+      strstr(why, strerror(EACCES)));
+    T("start: and leaves no child", waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
+    char *gone[] = {"/nonexistent/splash", NULL};
+    why = fw_start_detached(gone, log);
+    T("start: absent is reported", why && strstr(why, strerror(ENOENT)));
+
+    /* a log that is not a plain file of ours: refused, untouched, nothing run */
+    char victim[64], bad[64], ran[64], body[128];
+    snprintf(victim, sizeof victim, "%s/victim", dir);
+    snprintf(bad, sizeof bad, "%s/bad", dir);
+    snprintf(ran, sizeof ran, "%s/ran", dir);
+    snprintf(body, sizeof body, "#!/bin/sh\n: > '%s'\n", ran);
+    put(script, body);
+    chmod(script, 0755);
+    put(victim, "keep me");
+    char *mark[] = {script, NULL};
+#define BAD_LOG(name, make, says) do { \
+        T(name ": made", !(make)); \
+        why = fw_check_log(bad); \
+        T(name ": check says why", why && strstr(why, says)); \
+        why = fw_start_detached(mark, bad); \
+        T(name ": not started", why && strstr(why, says) && access(ran, F_OK)); \
+        T(name ": nothing truncated", file_size(victim) == 7); \
+    } while (0)
+    BAD_LOG("symlinked log", symlink(victim, bad), "symbolic link");
+    unlink(bad);
+    BAD_LOG("hard-linked log", link(victim, bad), "hard link");
+    unlink(bad);
+    BAD_LOG("fifo log", mkfifo(bad, 0600), "cannot use the log");
+    unlink(bad);
+    BAD_LOG("directory log", mkdir(bad, 0700), "cannot use the log");
+    rmdir(bad);
+#undef BAD_LOG
+    unlink(victim);
     unlink(script);
     unlink(log);
     rmdir(dir);
@@ -4950,7 +5147,7 @@ static void test_vision_binary(void) {
     for (int i = 0; i < 3; i++) {
         snprintf(path, sizeof path, "%s/%s", fakehome, dirs[i]);
         mkdir(path, 0755);
-        if (!i) continue;
+        if (i != 2) continue;   /* no model config: setup cannot start anything */
         strcat(path, "/config.json");
         put(path, "{}");
     }
@@ -5048,6 +5245,7 @@ int main(int argc, char **argv) {
     test_vision_warning();
     test_engine_restart();
     test_engine_exec();
+    test_find_program();
 #ifdef __APPLE__
     test_engine_find();
 #endif

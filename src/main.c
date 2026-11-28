@@ -364,7 +364,7 @@ static void one_second(void) { sleep(1); }
 
 int fw_do_setup(void) {
     if (!isatty(0) && !g_cfg.yes) { fprintf(stderr, "setup is interactive (or pass --yes)\n"); return 1; }
-    int rc = 0;
+    int rc = 0, dl = 0;   /* dl: a model download failed */
 
     /* 1. engine */
     if (!have_cmd("splash")) {
@@ -381,25 +381,30 @@ int fw_do_setup(void) {
         snprintf(mdir, sizeof mdir, "%s/models/qwen27-pi4", home);
         printf("model: %s (~15GB) not found\n", MODEL_REPO);
         if (have_cmd("aria2c") && confirm("download it now via aria2c?", true))
-            rc |= hf_download(MODEL_REPO, mdir);
+            dl |= hf_download(MODEL_REPO, mdir);
         else printf("skipped — model required for serving\n");
     } else printf("model: %s " GREEN "ok" RESET "\n", mdir);
     if (!find_model_dir("z-lab--Qwen3.8-27B-DFlash2", "qwen27-dflash2", ddir, sizeof ddir)) {
         snprintf(ddir, sizeof ddir, "%s/models/qwen27-dflash2", home);
         printf("drafter: %s (~3.9GB) not found\n", DRAFT_REPO);
         if (have_cmd("aria2c") && confirm("download it for speculative decoding?", true))
-            rc |= hf_download(DRAFT_REPO, ddir);
+            dl |= hf_download(DRAFT_REPO, ddir);
     } else printf("drafter: %s " GREEN "ok" RESET "\n", ddir);
+
+    rc |= dl;
 
     /* 3. serve: a name taken from some server is not one to start here */
     const char *model = picked && !strcmp(picked, g_cfg.model) ? DEFAULT_MODEL : g_cfg.model;
     char splash[PATH_MAX];
     ServePlan plan = {.model = model, .mdir = mdir, .ddir = ddir,
-        .splash = find_tool("splash", splash) ? splash : NULL,
-        .may_restart = !g_cfg.endpoint_flag && !strcmp(g_cfg.endpoint, FW_DEFAULT_ENDPOINT)};
+        .splash = find_tool_entry("splash", splash) ? splash : NULL,
+        .dl_failed = dl != 0,
+        .may_restart = !dl && !g_cfg.endpoint_flag &&
+                       !strcmp(g_cfg.endpoint, FW_DEFAULT_ENDPOINT)};
     plan.refused = !plan.splash && have_cmd("splash");
     static const EngineOps ops = {.output = fw_run_tool, .signal = kill,
-        .start = fw_start_detached, .models = engine_models, .nap = one_second, .confirm = confirm};
+        .log_check = fw_check_log, .start = fw_start_detached, .models = engine_models,
+        .nap = one_second, .confirm = confirm};
     bool ready = false;
     rc |= fw_engine_serve(&ops, &plan, &ready);
     if (!rc && !ready) printf("\nsetup complete — run: flywheel init\n");

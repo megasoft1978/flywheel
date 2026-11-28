@@ -239,8 +239,15 @@ char *tty_text(const char *s, bool crlf);           /* clean_text only if stdout
 
 bool safe_repo_filename(const char *s);
 
-/* tui.c: a program on PATH the project cannot have supplied (out: PATH_MAX) */
+/* tui.c: a program on PATH the project cannot have supplied (out: PATH_MAX).
+   find_tool gives the file itself, find_tool_entry the PATH entry as found */
 bool find_tool(const char *name, char *out);
+bool find_tool_entry(const char *name, char *out);
+
+/* util.c: the checks behind them; root is the project's directory */
+struct stat;
+bool fw_path_within(const char *path, const struct stat *root);
+bool fw_find_program(const char *name, const struct stat *root, bool entry, char *out);
 
 /* ---- util.c: vision, and the engine behind the default endpoint ---- */
 #define FW_DEFAULT_PORT 8312
@@ -256,7 +263,8 @@ const char *fw_vision_warning(const char *models, const char *model, const char 
 typedef struct {          /* everything that touches processes; tests stub it */
     bool  (*output)(char *const argv[], char *out, size_t cap);  /* fw_run_tool */
     int   (*signal)(pid_t pid, int sig);                          /* kill */
-    bool  (*start)(char *const argv[], const char *log);          /* fw_start_detached */
+    const char *(*log_check)(const char *log);                    /* fw_check_log */
+    const char *(*start)(char *const argv[], const char *log);    /* fw_start_detached */
     char *(*models)(void);                      /* GET /models, malloc'd or NULL */
     void  (*nap)(void);                         /* one second */
     bool  (*confirm)(const char *q, bool dflt);
@@ -267,12 +275,17 @@ typedef struct {
     const char *model, *mdir, *ddir;  /* what to serve */
     bool may_restart;                 /* default endpoint, not given by -e */
     bool refused;                     /* installed, but not one to run from here */
+    bool dl_failed;                   /* a download did not finish */
 } ServePlan;
 
 /* argv[0] absolute, no shell; false if it fails, times out or overflows out */
 bool  fw_run_tool(char *const argv[], char *out, size_t cap);
-/* in its own session, deaf to ^C and hangup, output to log */
-bool  fw_start_detached(char *const argv[], const char *log);
+/* NULL if log can be written to: a plain file of ours under one name. Else
+   why not. Creates it if absent, changes nothing in it */
+const char *fw_check_log(const char *log);
+/* in its own session, deaf to ^C and hangup, output to log (emptied first).
+   NULL once the program is running, else why it is not */
+const char *fw_start_detached(char *const argv[], const char *log);
 /* the Splash server of this user listening on 127.0.0.1:port, or 0 unless certain */
 pid_t fw_splash_pid(const EngineOps *, int port);
 /* setup's serve step: 0 ok, 1 failed; *ready: it started a server that answers */
