@@ -1293,6 +1293,7 @@ static void image_tests(const char *cmd) {
     assert(s != NULL);
     CHECK(s, "image: ready", wait_for_text(s, "ready", 3000));
     pump(s, 150);
+    CHECK(s, "image: no warning with vision", find_row(s, "vision") < 0);
 
     /* a dragged file arrives as a paste of its shell-escaped path */
     snprintf(msg, sizeof msg, PS "%s/my\\ shot.png " PE, proj);
@@ -1477,12 +1478,23 @@ static void image_tests(const char *cmd) {
     assert(s != NULL);
     CHECK(s, "no vision: ready", wait_for_text(s, "ready", 3000));
     pump(s, 150);
+    CHECK(s, "no vision: said at start, setup not suggested",
+          wait_for_text(s, "reports no vision for this model", 3000) &&
+          find_row(s, "flywheel setup") < 0);
     CHECK(s, "no vision: path refused", sends(s, "IMGQ ./shot.png", "serving without vision"));
     CHECK(s, "no vision: nothing sent", find_row(s, "GOT ") < 0);
     keys(s, "\x03");
     keys(s, "/clear\r");
     CHECK(s, "no vision: /paste refused", sends(s, "/paste", "serving without vision"));
     CHECK(s, "no vision: plain text still works", sends(s, "IMGQ", "GOT last=0 all=0"));
+    mica_session_destroy(s);
+
+    strncat(full, " -q", sizeof full - strlen(full) - 1);
+    s = mica_session_create(proj, full, 30, 100);
+    assert(s != NULL);
+    CHECK(s, "no vision -q: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 600);
+    CHECK(s, "no vision -q: no warning", find_row(s, "vision") < 0);
     mica_session_destroy(s);
 
     char rm[1200];

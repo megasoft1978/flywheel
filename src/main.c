@@ -20,7 +20,6 @@ static void on_sigint(int s) { (void)s; g_abort = 1; }
 /* a handler, not SIG_IGN: exec'd commands get the default SIGPIPE back */
 static void on_sigpipe(int s) { (void)s; }
 
-#define DEFAULT_ENDPOINT "http://127.0.0.1:8312/v1"
 #define DEFAULT_MODEL "local/qwen-pi4"
 
 static void usage(FILE *f, bool all) {
@@ -32,7 +31,7 @@ static void usage(FILE *f, bool all) {
 "  flywheel setup        install the engine and model, start the server\n"
 "  -C DIR     work in DIR\n"
 "  -m MODEL   model\n"
-"  -e URL     server (default " DEFAULT_ENDPOINT ")\n"
+"  -e URL     server (default " FW_DEFAULT_ENDPOINT ")\n"
 "  --unsafe   no sandbox; containers and VMs only\n"
 "  --version, --help     (--help all lists more)\n", f);
     if (!all) return;
@@ -44,7 +43,8 @@ static void usage(FILE *f, bool all) {
 "  -T N       max turns (default 60)\n"
 "  -W SEC     wall clock limit (default 0 = none)\n"
 "  -t SEC     command timeout (default 30)\n"
-"  -y, --yes  setup: answer yes to every question\n"
+"  -y, --yes  setup: answer yes to every question, also to restarting a\n"
+"             server that runs without vision\n"
 "  --transcript FILE        append a JSONL log\n"
 "  --allow-outside-writes   throwaway containers only: commands may write\n"
 "                           outside the working directory\n"
@@ -245,11 +245,25 @@ void fw_pick_model(const char *models) {
     cJSON_Delete(root);
 }
 
-/* for the modes that do not otherwise ask for /models at startup */
-static void probe_model(void) {
-    if (!g_cfg.pick_model) return;
+/* for the modes that do not otherwise ask for /models at startup; returns the
+   answer (malloc'd), NULL if there was none or nothing was asked */
+static char *probe_model(void) {
+    if (!g_cfg.pick_model) return NULL;
     char *models = http_get("/models");
     fw_pick_model(models);
+    return models;
+}
+
+/* one-shot: warn if the server cannot take images. The default local server is
+   asked even when the model was named; another one is not asked just for this */
+static void oneshot_vision_warning(void) {
+    bool asked = g_cfg.pick_model;
+    char *models = probe_model();
+    if (!g_cfg.quiet) {
+        if (!asked && !strcmp(g_cfg.endpoint, FW_DEFAULT_ENDPOINT)) models = http_get("/models");
+        const char *w = fw_vision_warning(models, g_cfg.model, g_cfg.endpoint);
+        if (w) fprintf(stderr, "flywheel: warning: %s\n", w);
+    }
     free(models);
 }
 
@@ -345,6 +359,9 @@ static int hf_download(const char *repo, const char *dir) {
     return rc;
 }
 
+static char *engine_models(void) { return http_get("/models"); }
+static void one_second(void) { sleep(1); }
+
 int fw_do_setup(void) {
     if (!isatty(0) && !g_cfg.yes) { fprintf(stderr, "setup is interactive (or pass --yes)\n"); return 1; }
     int rc = 0;
@@ -376,36 +393,16 @@ int fw_do_setup(void) {
 
     /* 3. serve: a name taken from some server is not one to start here */
     const char *model = picked && !strcmp(picked, g_cfg.model) ? DEFAULT_MODEL : g_cfg.model;
-    struct stat st;
-    char cj[1200]; snprintf(cj, sizeof cj, "%s/config.json", mdir);
-    if (have_cmd("splash") && stat(cj, &st) == 0) {
-        char *models = http_get("/models");
-        if (models && strstr(models, model)) {
-            printf("serve: %s already " GREEN "up" RESET "\n", model);
-            free(models);
-        } else {
-            free(models);
-            char sc[2048];
-            snprintf(sc, sizeof sc,
-                "nohup splash serve --model %s --model-dir '%s' --draft-model '%s' "
-                "--port 8312 --max-concurrent-requests 1 "
-                "--thinking-token-budget 1024 --no-webui >/tmp/flywheel-serve.log 2>&1 &",
-                model, mdir, ddir);
-            if (confirm("start the server now? (detached, tuned flags)", true)) {
-                system(sc);
-                for (int i = 0; i < 90; i++) {
-                    sleep(1);
-                    char *m2 = http_get("/models");
-                    bool ok = m2 && strstr(m2, model);
-                    free(m2);
-                    if (ok) { printf("serve: " GREEN "ready" RESET " :8312\n"); return rc; }
-                }
-                printf("serve: not ready in 90s — see /tmp/flywheel-serve.log\n");
-                rc = 1;
-            } else printf("start later: %s\n", sc + 6);
-        }
-    }
-    if (!rc) printf("\nsetup complete — run: flywheel init\n");
+    char splash[PATH_MAX];
+    ServePlan plan = {.model = model, .mdir = mdir, .ddir = ddir,
+        .splash = find_tool("splash", splash) ? splash : NULL,
+        .may_restart = !g_cfg.endpoint_flag && !strcmp(g_cfg.endpoint, FW_DEFAULT_ENDPOINT)};
+    plan.refused = !plan.splash && have_cmd("splash");
+    static const EngineOps ops = {.output = fw_run_tool, .signal = kill,
+        .start = fw_start_detached, .models = engine_models, .nap = one_second, .confirm = confirm};
+    bool ready = false;
+    rc |= fw_engine_serve(&ops, &plan, &ready);
+    if (!rc && !ready) printf("\nsetup complete — run: flywheel init\n");
     return rc;
 }
 
@@ -477,7 +474,7 @@ int main(int argc, char **argv) {
        UTF-8 so wcwidth/mbrtowc decode emoji + box glyphs correctly */
     if (wcwidth(0x26A1) < 1) setlocale(LC_CTYPE, "en_US.UTF-8");
     memset(&g_cfg, 0, sizeof g_cfg);
-    g_cfg.endpoint = str_dup(DEFAULT_ENDPOINT);
+    g_cfg.endpoint = str_dup(FW_DEFAULT_ENDPOINT);
     g_cfg.model = str_dup(DEFAULT_MODEL);
     g_cfg.pick_model = true;
     g_cfg.maxturns = 60; g_cfg.wall = 0; g_cfg.cmd_timeout = 30;
@@ -510,7 +507,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "flywheel: %s needs a value\n", a);
                 return 2;
             }
-        if (!strcmp(a, "-e")) g_cfg.endpoint = str_dup(REQ);
+        if (!strcmp(a, "-e")) { g_cfg.endpoint = str_dup(REQ); g_cfg.endpoint_flag = true; }
         else if (!strcmp(a, "-m")) { g_cfg.model = str_dup(REQ); g_cfg.pick_model = false; }
         else if (!strcmp(a, "-C")) {
             const char *dir = REQ;
@@ -550,7 +547,7 @@ int main(int argc, char **argv) {
             #ifndef FW_MINI_HTTP
             curl_global_init(CURL_GLOBAL_DEFAULT);
             #endif
-            probe_model();
+            free(probe_model());
             int rc = fw_do_bench(argc - i - 1, argv + i + 1);
             #ifndef FW_MINI_HTTP
             curl_global_cleanup();
@@ -584,7 +581,7 @@ int main(int argc, char **argv) {
 
     if (prompt) {
         if (refuse_unsandboxed()) return 2;
-        probe_model();
+        oneshot_vision_warning();
         /* non-interactive one-shot. Only a task file promises a deliverable;
            anything else may be a plain question */
         if (!g_cfg.prompt_file) {

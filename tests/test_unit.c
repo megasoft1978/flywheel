@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
@@ -4604,10 +4605,399 @@ static void test_sandbox_tools(void) {
     free(old);
 }
 
+/* ---------- vision, and the engine behind the default endpoint ---------- */
+
+#define SEES  "{\"data\":[{\"id\":\"local/qwen-pi4\",\"vision\":true}]}"
+#define BLIND "{\"data\":[{\"id\":\"local/qwen-pi4\",\"vision\":false}]}"
+
+static void test_vision_warning(void) {
+    const char *def = "http://127.0.0.1:8312/v1", *other = "http://127.0.0.1:9/v1";
+    T("blind: vision false", fw_models_blind(BLIND, "local/qwen-pi4", true));
+    T("blind: vision true", !fw_models_blind(SEES, "local/qwen-pi4", false));
+    T("blind: no answer, junk, no field", !fw_models_blind(NULL, "m", false) &&
+      !fw_models_blind("junk", "m", false) && !fw_models_blind("{\"data\":[{\"id\":\"m\"}]}", "m", false));
+    T("blind: unlisted name, nothing sees", fw_models_blind(BLIND, "x", false));
+    T("blind: unlisted name is not our entry", !fw_models_blind(BLIND, "x", true));
+    const char *w = fw_vision_warning(BLIND, "local/qwen-pi4", def);
+    T("warning: default endpoint names setup", w && strstr(w, "`flywheel setup`") && !strchr(w, '\n'));
+    w = fw_vision_warning(BLIND, "local/qwen-pi4", other);
+    T("warning: elsewhere only says so", w && strstr(w, "images are unavailable") &&
+      !strstr(w, "setup") && !strchr(w, '\n'));
+    T("warning: none with vision or without an answer",
+      !fw_vision_warning(SEES, "local/qwen-pi4", def) && !fw_vision_warning(NULL, "m", def));
+}
+
+/* the process side of setup, stubbed: nothing is looked up, signalled or run */
+static struct {
+    const char *lsof, *ps;      /* what the tools say; NULL: the tool fails */
+    const char *lsof_later;     /* lsof once the question has been asked */
+    const char *before, *after; /* /models before and after a start */
+    bool yes, dflt, stuck, dead, interrupt;
+    int asks, kills, starts, tools, sig;
+    pid_t killed;
+    char argv[2048];
+} fx;
+
+static bool fx_output(char *const argv[], char *out, size_t cap) {
+    fx.tools++;
+    const char *say = NULL;
+    if (!strcmp(argv[0], "/usr/sbin/lsof") || !strcmp(argv[0], "/usr/bin/lsof"))
+        say = fx.dead ? NULL : fx.asks && fx.lsof_later ? fx.lsof_later : fx.lsof;
+    else if (!strcmp(argv[0], "/bin/ps")) say = fx.ps;
+    snprintf(out, cap, "%s", say ? say : "");
+    return say != NULL;
+}
+static int fx_signal(pid_t pid, int sig) {
+    if (!sig) {
+        if (!fx.dead) return 0;
+        errno = ESRCH;
+        return -1;
+    }
+    fx.kills++;
+    fx.killed = pid;
+    fx.sig = sig;
+    if (!fx.stuck) fx.dead = true;
+    return 0;
+}
+static bool fx_start(char *const argv[], const char *log) {
+    (void)log;
+    fx.starts++;
+    size_t n = 0;
+    for (int i = 0; argv[i] && n < sizeof fx.argv; i++)
+        n += (size_t)snprintf(fx.argv + n, sizeof fx.argv - n, "[%s]", argv[i]);
+    return true;
+}
+static char *fx_models(void) {
+    const char *m = fx.starts ? fx.after : fx.before;
+    return m ? str_dup(m) : NULL;
+}
+static void fx_nap(void) {}
+static bool fx_confirm(const char *q, bool dflt) {
+    (void)q;
+    fx.asks++;
+    fx.dflt = dflt;
+    if (fx.interrupt) g_abort = 1;   /* ^C at the prompt */
+    return fx.yes;
+}
+static const EngineOps fx_ops = {.output = fx_output, .signal = fx_signal, .start = fx_start,
+    .models = fx_models, .nap = fx_nap, .confirm = fx_confirm};
+
+static char fx_said[8192];
+static int fx_serve(const ServePlan *p, bool *ready) {
+    char path[128];
+    snprintf(path, sizeof path, "%s/said", fakehome);
+    fflush(stdout);
+    int keep = dup(1), to = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(to, 1);
+    close(to);
+    int rc = fw_engine_serve(&fx_ops, p, ready);
+    fflush(stdout);
+    dup2(keep, 1);
+    close(keep);
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(fx_said, 1, sizeof fx_said - 1, f) : 0;
+    fx_said[n] = 0;
+    if (f) fclose(f);
+    unlink(path);
+    return rc;
+}
+
+static const char *splash_dirs[] = {"Library", "Library/Application Support",
+    "Library/Application Support/Splash", "Library/Application Support/Splash/runtime"};
+
+/* Splash's lock for port in the fake HOME; pid 0 removes it */
+static void splash_lock(int port, long pid) {
+    char p[600], j[128];
+    for (int i = 0; i < 4; i++) {
+        snprintf(p, sizeof p, "%s/%s", fakehome, splash_dirs[i]);
+        mkdir(p, 0755);
+    }
+    snprintf(p, sizeof p, "%s/%s/serve-%d.lock", fakehome, splash_dirs[3], port);
+    if (!pid) { unlink(p); return; }
+    snprintf(j, sizeof j, "{\"pid\": %ld, \"model\": \"local/qwen-pi4\", \"port\": %d}", pid, port);
+    put(p, j);
+}
+
+static void test_engine_restart(void) {
+    char mdir[] = "/tmp/fwmdirXXXXXX", ddir[] = "/tmp/fwddirXXXXXX";
+    if (!mkdtemp(mdir) || !mkdtemp(ddir)) { T("mkdtemp", false); return; }
+    char mj[64], dj[64], ours[128], two[256], theirs[128], away[128];
+    snprintf(mj, sizeof mj, "%s/config.json", mdir);
+    snprintf(dj, sizeof dj, "%s/config.json", ddir);
+    put(mj, "{}");
+    put(dj, "{}");
+    unsigned me = (unsigned)getuid();
+    snprintf(ours, sizeof ours, "p4242\nu%u\nf8\nn127.0.0.1:8312\n", me);
+    snprintf(two, sizeof two, "%sp4343\nu%u\nf9\nn[::1]:8312\n", ours, me);
+    snprintf(theirs, sizeof theirs, "p4242\nu%u\nf8\nn127.0.0.1:8312\n", me + 1);
+    snprintf(away, sizeof away, "p4242\nu%u\nf8\nn192.168.1.2:8312\n", me);
+    static const char *ps = "/x/python3 -u -P -m server.server /m --model local/qwen-pi4 "
+        "--binary /x/splash --port 8312 --serve-record /h/Splash/runtime/serve-8312.json "
+        "--no-webui\n";
+    const ServePlan plan = {.splash = "/x/bin/splash", .model = "local/qwen-pi4", .mdir = mdir,
+                            .ddir = ddir, .may_restart = true};
+#define FX(...) do { memset(&fx, 0, sizeof fx); fx.lsof = ours; fx.ps = ps; fx.before = BLIND; \
+        fx.after = SEES; fx.yes = true; __VA_ARGS__; } while (0)
+    splash_lock(8312, 4242);
+    bool ready;
+    FX();
+    int rc = fx_serve(&plan, &ready);
+    T("restart: ok and ready", rc == 0 && ready);
+    T("restart: one SIGTERM to the listener",
+      fx.kills == 1 && fx.killed == 4242 && fx.sig == SIGTERM);
+    T("restart: asked, and the default answer is no", fx.asks == 1 && !fx.dflt);
+    T("restart: says why and with whose settings", strstr(fx_said, "without vision") &&
+      strstr(fx_said, "flywheel's settings"));
+    char want[600];
+    snprintf(want, sizeof want, "[/x/bin/splash][serve][--model][local/qwen-pi4][--model-dir][%s]"
+             "[--draft-model][%s][--port][8312]", mdir, ddir);
+    T("restart: splash run by argv, with vision", fx.starts == 1 && strstr(fx.argv, want) &&
+      !strstr(fx.argv, "language-only"));
+
+    FX(fx.yes = false);
+    rc = fx_serve(&plan, &ready);
+    T("declined: left alone", rc == 0 && !ready && fx.asks == 1 && !fx.kills && !fx.starts &&
+      strstr(fx_said, "left running"));
+    FX(fx.interrupt = true);
+    fx_serve(&plan, &ready);
+    T("^C at the question: left alone", !fx.kills && !fx.starts);
+    g_abort = 0;
+
+    ServePlan other = plan;
+    other.may_restart = false;
+    FX();
+    rc = fx_serve(&other, &ready);
+    T("-e or another endpoint: never looked for or stopped", rc == 0 && !fx.tools && !fx.asks &&
+      !fx.kills && !fx.starts && strstr(fx_said, "left running"));
+
+    const struct { const char *name, *lsof, *ps; long lock; } unsure[] = {
+        {"unsure: lsof fails", NULL, ps, 4242},
+        {"unsure: two listeners", two, ps, 4242},
+        {"unsure: another user's", theirs, ps, 4242},
+        {"unsure: not on 127.0.0.1", away, ps, 4242},
+        {"unsure: ps fails", ours, NULL, 4242},
+        {"unsure: not a splash server", ours, "python3 -m http.server --port 8312 x\n", 4242},
+        {"unsure: a splash on another port", ours,
+         "python3 -m server.server /m --port 83120 --serve-record /r/serve-8312.json\n", 4242},
+        {"unsure: lock names another pid", ours, ps, 4243},
+        {"unsure: no lock", ours, ps, 0},
+    };
+    for (size_t i = 0; i < sizeof unsure / sizeof *unsure; i++) {
+        FX(fx.lsof = unsure[i].lsof, fx.ps = unsure[i].ps);
+        splash_lock(8312, unsure[i].lock);
+        rc = fx_serve(&plan, &ready);
+        T(unsure[i].name, rc == 1 && !fx.asks && !fx.kills && !fx.starts &&
+          strstr(fx_said, "nothing stopped") && strstr(fx_said, "kill PID"));
+    }
+    splash_lock(8312, 4242);
+
+    FX(fx.lsof_later = two);
+    rc = fx_serve(&plan, &ready);
+    T("changed while asking: nothing stopped", rc == 1 && fx.asks == 1 && !fx.kills && !fx.starts);
+
+    FX(fx.stuck = true);
+    rc = fx_serve(&plan, &ready);
+    T("does not exit: SIGTERM only, no second server", rc == 1 && !ready && fx.kills == 1 &&
+      fx.sig == SIGTERM && !fx.starts);
+
+    FX(fx.after = BLIND);
+    rc = fx_serve(&plan, &ready);
+    T("still blind after the restart: said, failed", rc == 1 && !ready &&
+      strstr(fx_said, "still without vision"));
+
+    ServePlan cannot = plan;
+    cannot.splash = NULL;
+    FX();
+    rc = fx_serve(&cannot, &ready);
+    T("no splash: not stopped", rc == 1 && !fx.asks && !fx.kills);
+    unlink(dj);
+    FX();
+    rc = fx_serve(&plan, &ready);
+    T("no drafter: not stopped", rc == 1 && !fx.asks && !fx.kills);
+    put(dj, "{}");
+
+    FX(fx.before = SEES);
+    rc = fx_serve(&plan, &ready);
+    T("with vision: already up", rc == 0 && !fx.tools && !fx.asks && !fx.starts &&
+      strstr(fx_said, "already"));
+
+    ServePlan refused = plan;
+    refused.splash = NULL;
+    refused.refused = true;
+    FX(fx.before = SEES);
+    rc = fx_serve(&refused, &ready);
+    T("splash not runnable from here, server fine: ok", rc == 0 && !fx.starts);
+    FX(fx.before = NULL);
+    rc = fx_serve(&refused, &ready);
+    T("splash not runnable from here, no server: said", rc == 1 && !fx.asks && !fx.starts &&
+      strstr(fx_said, "another directory"));
+
+    ServePlan odd = plan;
+    odd.model = "x'; touch pwned";
+    FX(fx.before = NULL, fx.yes = false);
+    rc = fx_serve(&odd, &ready);
+    T("start later: every word quoted", rc == 0 && !fx.starts &&
+      strstr(fx_said, "splash serve --model 'x'\\''; touch pwned' --model-dir"));
+#undef FX
+    splash_lock(8312, 0);
+    unlink(mj);
+    unlink(dj);
+    rmdir(mdir);
+    rmdir(ddir);
+}
+
+/* the real tools: no shell between a name and the program it is passed to */
+static void test_engine_exec(void) {
+    char out[64];
+    char *echo[] = {"/bin/echo", "a;b", NULL}, *no[] = {"/usr/bin/false", NULL};
+    char *none[] = {"/nonexistent", NULL}, *big[] = {"/bin/echo",
+        "0123456789012345678901234567890123456789012345678901234567890123456789", NULL};
+    T("tool: output", fw_run_tool(echo, out, sizeof out) && !strcmp(out, "a;b\n"));
+    T("tool: failure, absence, overflow", !fw_run_tool(no, out, sizeof out) &&
+      !fw_run_tool(none, out, sizeof out) && !fw_run_tool(big, out, sizeof out));
+
+    char dir[] = "/tmp/fwstartXXXXXX";
+    if (!mkdtemp(dir)) { T("mkdtemp", false); return; }
+    char script[64], log[64], pwned[64], arg[128], got[256] = "";
+    snprintf(script, sizeof script, "%s/splash", dir);
+    snprintf(log, sizeof log, "%s/log", dir);
+    snprintf(pwned, sizeof pwned, "%s/pwned", dir);
+    snprintf(arg, sizeof arg, "m; touch %s", pwned);
+    put(script, "#!/bin/sh\nprintf '<%s>' \"$@\"\necho end\n");
+    chmod(script, 0755);
+    char *av[] = {script, "--model", arg, NULL};
+    T("start: ran", fw_start_detached(av, log));
+    for (int i = 0; i < 500 && !strstr(got, "end"); i++) {
+        usleep(10000);
+        FILE *f = fopen(log, "rb");
+        size_t n = f ? fread(got, 1, sizeof got - 1, f) : 0;
+        got[n] = 0;
+        if (f) fclose(f);
+    }
+    T("start: the name is one argument", strstr(got, "<--model><m; touch ") &&
+      strstr(got, "/pwned>end") && access(pwned, F_OK));
+    T("start: no child of ours is left", waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD);
+    unlink(script);
+    unlink(log);
+    rmdir(dir);
+}
+
+#ifdef __APPLE__
+/* real lsof and ps, on a process of our own shaped like Splash's server, on a
+   free port; the only process ever signalled is that child */
+static void test_engine_find(void) {
+    int s = socket(AF_INET, SOCK_STREAM, 0), ready[2];
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 1) ||
+        getsockname(s, (struct sockaddr *)&a, &al) || pipe(ready)) { T("listen", false); return; }
+    int port = ntohs(a.sin_port);
+    char num[16], record[64], fd[16];
+    snprintf(num, sizeof num, "%d", port);
+    snprintf(record, sizeof record, "/r/serve-%d.json", port);
+    snprintf(fd, sizeof fd, "%d", ready[1]);
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        close(ready[0]);
+        execl(self, self, "--fake-splash", fd, "-m", "server.server", "--port", num,
+              "--serve-record", record, (char *)NULL);
+        _exit(127);
+    }
+    close(s);
+    close(ready[1]);
+    char c;
+    T("fake server up", read(ready[0], &c, 1) == 1);
+    close(ready[0]);
+    const EngineOps real = {.output = fw_run_tool};
+    splash_lock(port, child);
+    T("find: the listener that is ours and Splash's", fw_splash_pid(&real, port) == child);
+    splash_lock(port, child + 1);
+    T("find: lock names another process", fw_splash_pid(&real, port) == 0);
+    splash_lock(port, 0);
+    T("find: no lock", fw_splash_pid(&real, port) == 0);
+    stop(child);
+    T("find: nobody listens", fw_splash_pid(&real, port) == 0);
+}
+#endif
+
+static void test_vision_binary(void) {
+    char dir[] = "/tmp/fwvisXXXXXX", *sent;
+    if (!mkdtemp(dir)) { T("mkdtemp", false); return; }
+    char *old = str_dup(getenv("FW_MODEL"));
+    unsetenv("FW_MODEL");
+    char *hi[] = {"say hi", NULL}, *quiet[] = {"-q", "say hi", NULL};
+    const char *blind = MODELS("{\"id\":\"solo/m\",\"vision\":false}");
+    run_err = true;
+    models_reply = blind;
+    char *o = stub_run(dir, hi, &sent);
+    T("one-shot: one warning", run_status == 0 && occurs(o, "flywheel: warning:") == 1 &&
+      strstr(o, "reports no vision for this model: images are unavailable\n"));
+    T("one-shot: the /models answer is reused", occurs(sent, "GET /v1/models ") == 1);
+    free(sent);
+    o = stub_run(dir, quiet, &sent);
+    T("one-shot -q: no warning", run_status == 0 && !strstr(o, "vision"));
+    free(sent);
+    models_reply = MODELS("{\"id\":\"solo/m\",\"vision\":true}");
+    o = stub_run(dir, hi, &sent);
+    T("one-shot with vision: no warning", run_status == 0 && !strstr(o, "warning"));
+    free(sent);
+
+    /* `setup -y` against the stub: fake HOME, a fake splash and no other on PATH.
+       -e keeps it from looking for any process */
+    char path[600], marker[128];
+    static const char *const dirs[] = {"models", "models/qwen27-pi4", "models/qwen27-dflash2"};
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof path, "%s/%s", fakehome, dirs[i]);
+        mkdir(path, 0755);
+        if (!i) continue;
+        strcat(path, "/config.json");
+        put(path, "{}");
+    }
+    char bin[] = "/tmp/fwfakebinXXXXXX";
+    if (!mkdtemp(bin)) { T("mkdtemp", false); return; }
+    snprintf(path, sizeof path, "%s/splash", bin);
+    snprintf(marker, sizeof marker, "%s/ran", bin);
+    char script[256];
+    snprintf(script, sizeof script, "#!/bin/sh\n: > '%s'\n", marker);
+    put(path, script);
+    chmod(path, 0755);
+    char *was = str_dup(getenv("PATH")), newpath[200];
+    snprintf(newpath, sizeof newpath, "%s:/usr/bin:/bin", bin);
+    setenv("PATH", newpath, 1);
+    models_reply = MODELS("{\"id\":\"local/qwen-pi4\",\"vision\":false}");
+    char *setup[] = {"-y", "setup", NULL};
+    o = stub_run(dir, setup, &sent);
+    setenv("PATH", was, 1);
+    T("setup -e: says images are unavailable", strstr(o, "without vision") != NULL);
+    T("setup -e -y: left running, splash not run", run_status == 0 && strstr(o, "left running") &&
+      !strstr(o, "restart it") && access(marker, F_OK));
+    free(sent);
+    free(was);
+    models_reply = NULL;
+    run_err = false;
+    unlink(path);
+    unlink(marker);
+    rmdir(bin);
+    for (int i = 2; i >= 0; i--) {
+        snprintf(path, sizeof path, "%s/%s/config.json", fakehome, dirs[i]);
+        unlink(path);
+        snprintf(path, sizeof path, "%s/%s", fakehome, dirs[i]);
+        rmdir(path);
+    }
+    if (old) setenv("FW_MODEL", old, 1);
+    free(old);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
     if (argc == 4 && !strcmp(argv[1], "--sbx-exit")) return sbx_exit(argv[2], argv[3]);
+    if (argc > 2 && !strcmp(argv[1], "--fake-splash")) {   /* test_engine_find */
+        alarm(60);
+        if (write(atoi(argv[2]), "r", 1) != 1) return 1;
+        for (;;) pause();
+    }
     if (!realpath(argv[0], self)) return 1;
     snprintf(fakehome, sizeof fakehome, "/tmp/fwhomeXXXXXX");
     snprintf(projdir, sizeof projdir, "/tmp/fwprojXXXXXX");
@@ -4655,6 +5045,13 @@ int main(int argc, char **argv) {
     test_hidden_flags();
     test_model_pick();
     test_no_server();
+    test_vision_warning();
+    test_engine_restart();
+    test_engine_exec();
+#ifdef __APPLE__
+    test_engine_find();
+#endif
+    test_vision_binary();
     test_loop_sampling();
     setenv("HOME", "/home/fwdeny", 1);
     test_review2_deny();

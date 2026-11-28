@@ -67,7 +67,7 @@ approves commands automatically, as does `bench`; network access is excepted and
 | `-W SEC` | wall clock for the task: cuts model requests, commands and checks; ends as `wall` | off |
 | `--transcript FILE` | JSONL log of the run | off |
 | `-q` | quiet, for non-interactive runs | off |
-| `-y`, `--yes` | `setup`: answer yes to every question | off |
+| `-y`, `--yes` | `setup`: answer yes to every question, including restarting a server that runs without vision | off |
 | `--allow-outside-writes` | throwaway containers only, see [Safety](safety.md) | off |
 | `init` | writes `.flywheel.md` for the current project | |
 | `bench <suite-dir> <tag>` | run a benchmark suite | |
@@ -133,9 +133,15 @@ model without vision gets nothing. If the server refuses a request with images (
 stays, and the run says so; nothing is retried. Accepted images are not dropped, and neither is
 anything when the refusal is about the context size.
 
-The engine must serve the model with vision. `flywheel setup` starts it that way. A server started
-with `--language-only` (as earlier versions did) has to be stopped and started again; flywheel refuses
-images while the server reports no vision.
+The engine must serve the model with vision. `flywheel setup` starts it that way. While the server
+reports no vision, a session says so as it starts (not with `-q`) and images are refused: run
+`flywheel setup`. A one-shot run with a named model asks only the default local server about this.
+
+If the server on `127.0.0.1:8312` serves the model without vision, setup offers to restart it. On a
+yes (`--yes` answers it too) it sends SIGTERM to the process listening on that port, only if that is
+certainly your user's Splash server, waits for it to exit and starts it again with flywheel's own
+settings, not the ones it ran with. If it cannot be sure, nothing is stopped and setup says how to
+stop it yourself. A server given with `-e` or another endpoint is never restarted.
 
 ## What the harness does
 

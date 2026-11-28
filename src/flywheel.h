@@ -30,6 +30,7 @@ typedef struct {
     bool  yes;           /* auto-confirm setup prompts */
     bool  outside_writes;/* --allow-outside-writes only: throwaway containers */
     bool  unsafe;        /* --unsafe only: run commands without the sandbox */
+    bool  endpoint_flag; /* -e was given */
 } Cfg;
 
 extern Cfg g_cfg;
@@ -237,4 +238,43 @@ char *tty_text(const char *s, bool crlf);           /* clean_text only if stdout
 #define CLR_LINE "\033[2K\r"
 
 bool safe_repo_filename(const char *s);
+
+/* tui.c: a program on PATH the project cannot have supplied (out: PATH_MAX) */
+bool find_tool(const char *name, char *out);
+
+/* ---- util.c: vision, and the engine behind the default endpoint ---- */
+#define FW_DEFAULT_PORT 8312
+#define FW_DEFAULT_ENDPOINT "http://127.0.0.1:8312/v1"
+#define FW_SERVE_LOG "/tmp/flywheel-serve.log"
+
+/* true only when the /models body says model cannot take images. listed: only
+   its own entry counts; else a name not listed is blind if nothing sees */
+bool fw_models_blind(const char *models, const char *model, bool listed);
+/* the one line a session starts with, or NULL */
+const char *fw_vision_warning(const char *models, const char *model, const char *endpoint);
+
+typedef struct {          /* everything that touches processes; tests stub it */
+    bool  (*output)(char *const argv[], char *out, size_t cap);  /* fw_run_tool */
+    int   (*signal)(pid_t pid, int sig);                          /* kill */
+    bool  (*start)(char *const argv[], const char *log);          /* fw_start_detached */
+    char *(*models)(void);                      /* GET /models, malloc'd or NULL */
+    void  (*nap)(void);                         /* one second */
+    bool  (*confirm)(const char *q, bool dflt);
+} EngineOps;
+
+typedef struct {
+    const char *splash;               /* absolute path, NULL if none can be run */
+    const char *model, *mdir, *ddir;  /* what to serve */
+    bool may_restart;                 /* default endpoint, not given by -e */
+    bool refused;                     /* installed, but not one to run from here */
+} ServePlan;
+
+/* argv[0] absolute, no shell; false if it fails, times out or overflows out */
+bool  fw_run_tool(char *const argv[], char *out, size_t cap);
+/* in its own session, deaf to ^C and hangup, output to log */
+bool  fw_start_detached(char *const argv[], const char *log);
+/* the Splash server of this user listening on 127.0.0.1:port, or 0 unless certain */
+pid_t fw_splash_pid(const EngineOps *, int port);
+/* setup's serve step: 0 ok, 1 failed; *ready: it started a server that answers */
+int   fw_engine_serve(const EngineOps *, const ServePlan *, bool *ready);
 #endif

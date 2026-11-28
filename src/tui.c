@@ -2507,7 +2507,7 @@ static bool project_root(char root[PATH_MAX], struct stat *rst) {
 /* First program of that name on PATH that the project cannot have supplied:
    empty and relative entries are skipped, as is anything resolving inside the
    project. */
-static bool find_tool(const char *name, char out[PATH_MAX]) {
+bool find_tool(const char *name, char *out) {
     char root[PATH_MAX];
     struct stat rst;
     const char *p = getenv("PATH");
@@ -2750,30 +2750,18 @@ static void load_end(void) {
 /* true only when /models says the current model cannot take images */
 bool vision_off(void) {
     char *mj = http_get("/models");
-    cJSON *root = mj ? cJSON_Parse(mj) : NULL;
+    bool off = fw_models_blind(mj, g_cfg.model, false);
     free(mj);
-    cJSON *data = root ? cJSON_GetObjectItemCaseSensitive(root, "data") : NULL, *el;
-    int blind = 0, seeing = 0;
-    const cJSON *mine = NULL;
-    cJSON_ArrayForEach(el, data) {
-        cJSON *id = cJSON_GetObjectItemCaseSensitive(el, "id");
-        cJSON *v = cJSON_GetObjectItemCaseSensitive(el, "vision");
-        if (cJSON_IsString(id) && !strcmp(id->valuestring, g_cfg.model)) mine = el;
-        blind += cJSON_IsFalse(v);
-        seeing += cJSON_IsTrue(v);
-    }
-    /* a name the server does not list: refuse only if nothing it serves sees */
-    bool off = mine ? cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(mine, "vision"))
-                    : blind && !seeing;
-    cJSON_Delete(root);
     return off;
 }
 
 void no_vision(char *why, size_t cap) {
     char m[200];
-    snprintf(why, cap, "model %s is serving without vision.\n  Restart the engine without "
-             "--language-only (stop it, then run flywheel setup)\n  or pick another with /model.",
-             clean_line(m, sizeof m, g_cfg.model));
+    snprintf(why, cap, "model %s is serving without vision.\n  %s",
+             clean_line(m, sizeof m, g_cfg.model),
+             !strcmp(g_cfg.endpoint, FW_DEFAULT_ENDPOINT)
+                 ? "Run flywheel setup to restart it with vision, or pick another with /model."
+                 : "Images are unavailable here: pick another model with /model.");
 }
 
 /* Load every reference into pending, all or none; false with the reason. */
@@ -2997,6 +2985,7 @@ static void push_welcome_card(const Profile *prof) {
     char *mj = http_get("/models");
     bool gone = !mj && http_unreachable;
     fw_pick_model(mj);
+    const char *blind = g_cfg.quiet ? NULL : fw_vision_warning(mj, g_cfg.model, g_cfg.endpoint);
     if (mj) {
         online = true;
         cJSON *root = cJSON_Parse(mj);
@@ -3049,6 +3038,11 @@ static void push_welcome_card(const Profile *prof) {
 
     push_raw(card.b);
     free(card.b);
+    if (blind) {
+        char b[200];
+        snprintf(b, sizeof b, YELLOW "  \xe2\x9a\xa0 %s" RESET, blind);
+        push_raw(b);
+    }
     if (gone) push_no_server();
 }
 
