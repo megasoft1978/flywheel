@@ -4838,7 +4838,11 @@ static void test_engine_restart(void) {
     FX(fx.after = BLIND);
     rc = fx_serve(&plan, &ready);
     T("still blind after the restart: said, failed", rc == 1 && !ready &&
-      strstr(fx_said, "still without vision") && DOWN);
+      strstr(fx_said, "still without vision") && !strstr(fx_said, "may be down") &&
+      !strstr(fx_said, "start later"));
+    FX(fx.before = NULL, fx.after = BLIND);
+    rc = fx_serve(&plan, &ready);
+    T("started but blind: failed", rc == 1 && !ready && strstr(fx_said, "still without vision"));
 
     FX(fx.badlog = "cannot use the log /x: it is a symbolic link");
     rc = fx_serve(&plan, &ready);
@@ -4851,7 +4855,9 @@ static void test_engine_restart(void) {
     FX();
     rc = fx_serve(&nodl, &ready);
     T("failed download: not stopped, said", rc == 1 && !fx.tools && !fx.asks && !fx.kills &&
-      strstr(fx_said, "download failed") && !strstr(fx_said, "-e"));
+      strstr(fx_said, "download failed") && !strstr(fx_said, "-e") &&
+      strstr(fx_said, "delete config.json in the incomplete model") &&
+      strstr(fx_said, "run flywheel setup again") && !strstr(fx_said, "to finish it"));
 
     ServePlan shut = plan;
     shut.splash = NULL;
@@ -4877,7 +4883,36 @@ static void test_engine_restart(void) {
     unlink(dw);
     NO_WEIGHTS("drafter without weights: not stopped");
     put(dw, "w");
+    char part[112];
+    snprintf(part, sizeof part, "%s.aria2", m2);
+    put(part, "ctl");
+    NO_WEIGHTS("a shard still downloading: not stopped");
+    unlink(part);
+    snprintf(part, sizeof part, "%s.aria2", dw);
+    T("aria2 link", !symlink("/nonexistent", part));   /* lstat: any sibling counts */
+    NO_WEIGHTS("model.safetensors still downloading: not stopped");
+    unlink(part);
 #undef NO_WEIGHTS
+    FX();
+    T("weights whole again: restarted", !fx_serve(&plan, &ready) && fx.kills == 1 && ready);
+
+    /* the server starts from /, so a relative model directory names nothing */
+    ServePlan near = plan;
+    near.mdir = "models/qwen27-pi4";
+    FX();
+    rc = fx_serve(&near, &ready);
+    T("relative model dir: not stopped", rc == 1 && !fx.asks && !fx.kills && !fx.starts &&
+      strstr(fx_said, "not an absolute path"));
+    near = plan;
+    near.ddir = "models/qwen27-dflash2";
+    FX();
+    rc = fx_serve(&near, &ready);
+    T("relative drafter dir: not stopped", rc == 1 && !fx.asks && !fx.kills &&
+      strstr(fx_said, "not an absolute path"));
+    FX(fx.before = NULL);
+    rc = fx_serve(&near, &ready);
+    T("relative dir, no server: not started", rc == 1 && !fx.asks && !fx.starts &&
+      strstr(fx_said, "not an absolute path"));
 
     ServePlan cannot = plan;
     cannot.splash = NULL;
@@ -4939,9 +4974,9 @@ static long file_size(const char *path) {
 static void test_find_program(void) {
     char top[] = "/tmp/fwfindXXXXXX";
     if (!mkdtemp(top)) { T("mkdtemp", false); return; }
-    enum { PROJ, BIN, OPT, TOOL, SHIM, INSIDE, LINKOUT, LOG, NAMES };
+    enum { PROJ, BIN, OPT, TOOL, SHIM, INSIDE, PBIN, LOG, NAMES };
     static const char *const names[NAMES] = {"proj", "bin", "opt", "opt/dispatch", "bin/splash",
-        "proj/splash", "proj/out", "log"};
+        "proj/splash", "proj/bin", "log"};
     char at[NAMES][96], got[PATH_MAX], real[PATH_MAX], was_dir[PATH_MAX];
     for (int i = 0; i < NAMES; i++) snprintf(at[i], sizeof at[i], "%s/%s", top, names[i]);
     mkdir(at[PROJ], 0700);
@@ -4968,6 +5003,14 @@ static void test_find_program(void) {
         if (f) fclose(f);
     }
     T("shim: run under its own name", !strcmp(said, "as splash\n"));
+
+    T("find: project bin linked outside", !symlink(at[BIN], at[PBIN]));
+    setenv("PATH", at[PBIN], 1);
+    T("find: no entry through a link the project owns",
+      !fw_find_program("splash", &proj, true, got));
+    T("find: the file behind it is still outside",
+      fw_find_program("splash", &proj, false, got) && !strcmp(got, real));
+    unlink(at[PBIN]);
 
     setenv("PATH", "bin", 1);
     T("find: a relative entry is skipped", !fw_find_program("splash", &proj, true, got));
@@ -5045,6 +5088,33 @@ static void test_engine_exec(void) {
     char *gone[] = {"/nonexistent/splash", NULL};
     why = fw_start_detached(gone, log);
     T("start: absent is reported", why && strstr(why, strerror(ENOENT)));
+
+    /* a shim picks by its working directory: never the project's */
+    put(script, "#!/bin/sh\npwd -P\necho end\n");
+    chmod(script, 0755);
+    char *where[] = {script, NULL}, here[PATH_MAX], after[PATH_MAX];
+    T("start: from a directory that is not /", getcwd(here, sizeof here) && strcmp(here, "/"));
+    T("start: pwd ran", !fw_start_detached(where, log));
+    memset(got, 0, sizeof got);
+    for (int i = 0; i < 500 && !strstr(got, "end"); i++) {
+        usleep(10000);
+        FILE *f = fopen(log, "rb");
+        size_t n = f ? fread(got, 1, sizeof got - 1, f) : 0;
+        got[n] = 0;
+        if (f) fclose(f);
+    }
+    T("start: the program's directory is /", !strcmp(got, "/\nend\n"));
+    T("start: ours is unchanged", getcwd(after, sizeof after) && !strcmp(here, after));
+
+    char *rel[] = {"splash", NULL};
+    why = fw_start_detached(rel, log);
+    T("start: a relative program is refused", why && strstr(why, "not an absolute path"));
+    why = fw_check_log("fw-relative.log");
+    T("log: a relative path is refused", why && strstr(why, "not an absolute path") &&
+      access("fw-relative.log", F_OK));
+    why = fw_start_detached(where, "fw-relative.log");
+    T("start: nothing with a relative log", why && access("fw-relative.log", F_OK));
+    unlink("fw-relative.log");   /* only if the check above failed */
 
     /* a log that is not a plain file of ours: refused, untouched, nothing run */
     char victim[64], bad[64], ran[64], body[128];

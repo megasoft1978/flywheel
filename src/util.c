@@ -120,6 +120,8 @@ bool fw_find_program(const char *name, const struct stat *root, bool entry, char
             snprintf(file, sizeof file, "%s/%s", dir, name);
             if (realpath(dir, real_dir) && !fw_path_within(real_dir, root) &&
                 realpath(file, real) && !fw_path_within(real, root) &&
+                /* run as found, so what leads there is not the project's either */
+                (!entry || !fw_path_within(file, root)) &&
                 !stat(real, &st) && S_ISREG(st.st_mode) && !access(real, X_OK)) {
                 const char *got = entry ? file : real;
                 size_t len = strlen(got);
@@ -213,10 +215,12 @@ bool fw_run_tool(char *const argv[], char *out, size_t cap) {
    pipe. -1 with *why set; nothing in it is changed */
 static int open_log(const char *path, const char **why) {
     static char said[PATH_MAX + 80];
-    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600);
+    bool whole = path[0] == '/';
+    int fd = whole ? open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
     struct stat st;
     const char *bad = NULL;
-    if (fd < 0) bad = errno == ELOOP ? "it is a symbolic link" : strerror(errno);
+    if (!whole) bad = "it is not an absolute path";
+    else if (fd < 0) bad = errno == ELOOP ? "it is a symbolic link" : strerror(errno);
     else if (fstat(fd, &st)) bad = strerror(errno);
     else if (!S_ISREG(st.st_mode)) bad = "it is not a regular file";
     else if (st.st_uid != getuid()) bad = "it belongs to another user";
@@ -238,6 +242,11 @@ const char *fw_check_log(const char *log) {
 const char *fw_start_detached(char *const argv[], const char *log) {
     static char said[PATH_MAX + 80];
     const char *why = NULL;
+    /* it starts from /, where a relative name would mean something else */
+    if (argv[0][0] != '/') {
+        snprintf(said, sizeof said, "cannot run %s: it is not an absolute path", argv[0]);
+        return said;
+    }
     int to = open_log(log, &why);
     if (to < 0) return why;
     /* err closes by itself on exec; anything written to it is why there was none */
@@ -258,7 +267,10 @@ const char *fw_start_detached(char *const argv[], const char *log) {
             signal(SIGINT, SIG_IGN);
             signal(SIGHUP, SIG_IGN);
             int in = open("/dev/null", O_RDONLY);
-            if (in >= 0 && dup2(in, 0) >= 0 && dup2(to, 1) >= 0 && dup2(to, 2) >= 0) {
+            /* from /: a version manager's shim picks by directory, and the one
+               setup was run in must not choose the program */
+            if (in >= 0 && dup2(in, 0) >= 0 && dup2(to, 1) >= 0 && dup2(to, 2) >= 0 &&
+                !chdir("/")) {
                 for (int fd = 3; fd < 1024; fd++)
                     if (fd != err[1]) close(fd);
                 execv(argv[0], argv);
@@ -368,13 +380,18 @@ static void print_serve_later(const ServePlan *p) {
     printf(" >" FW_SERVE_LOG " 2>&1 &\n");
 }
 
-/* model.safetensors, or every shard its index names */
+/* there, not empty, and not one aria2c has yet to finish (name.aria2 beside
+   it: the file may already have its full size) */
 static bool has_file(const char *dir, const char *name) {
-    char path[PATH_MAX];
-    struct stat st;
+    char path[PATH_MAX], part[PATH_MAX + 8];
+    struct stat st, ctl;
     int n = snprintf(path, sizeof path, "%s/%s", dir, name);
-    return n < (int)sizeof path && !stat(path, &st) && S_ISREG(st.st_mode) && st.st_size > 0;
+    if (n >= (int)sizeof path || stat(path, &st) || !S_ISREG(st.st_mode) || !st.st_size)
+        return false;
+    snprintf(part, sizeof part, "%s.aria2", path);
+    return lstat(part, &ctl) != 0;
 }
+/* model.safetensors, or every shard its index names */
 static bool has_weights(const char *dir) {
     if (has_file(dir, "model.safetensors")) return true;
     char path[PATH_MAX];
@@ -390,6 +407,8 @@ static bool has_weights(const char *dir) {
     return all;
 }
 
+/* 0 ready, 1 no server that we know of, SERVE_BLIND: up, without vision */
+#define SERVE_BLIND 2
 static int serve_start(const EngineOps *o, const ServePlan *p, bool *ready) {
     char *av[SERVE_ARGS];
     serve_argv(p, av);
@@ -407,7 +426,7 @@ static int serve_start(const EngineOps *o, const ServePlan *p, bool *ready) {
         if (!ok) continue;
         if (blind) {
             printf("serve: up, but still without vision; see " FW_SERVE_LOG "\n");
-            return 1;
+            return SERVE_BLIND;
         }
         printf("serve: " GREEN "ready" RESET " :8312\n");
         *ready = true;
@@ -424,6 +443,15 @@ static int left_down(const ServePlan *p) {
     return 1;
 }
 
+/* the server starts from /: the first model directory that would not survive it */
+static const char *relative_dir(const ServePlan *p) {
+    return p->mdir[0] != '/' ? p->mdir : p->ddir[0] != '/' ? p->ddir : NULL;
+}
+static int say_relative(const char *dir) {
+    printf("serve: %s is not an absolute path (check HOME): nothing stopped or started\n", dir);
+    return 1;
+}
+
 /* a server that is up without vision: restart it only if asked and certain */
 static int serve_blind(const EngineOps *o, const ServePlan *p, bool can_start, bool *ready) {
     char *name = clean_text(p->model, false, true);
@@ -435,7 +463,8 @@ static int serve_blind(const EngineOps *o, const ServePlan *p, bool can_start, b
         return 1;
     }
     if (p->dl_failed) {
-        printf("  left running: a model download failed; run flywheel setup again to finish it\n");
+        printf("  left running: a model download failed; delete config.json in the incomplete model\n"
+               "  directory, then run flywheel setup again\n");
         return 1;
     }
     if (!p->may_restart) {
@@ -443,6 +472,7 @@ static int serve_blind(const EngineOps *o, const ServePlan *p, bool can_start, b
         return 0;
     }
     /* never stop what could not be started again */
+    if (relative_dir(p)) return say_relative(relative_dir(p));
     char path[1200];
     struct stat st;
     snprintf(path, sizeof path, "%s/config.json", p->ddir);
@@ -491,11 +521,13 @@ static int serve_blind(const EngineOps *o, const ServePlan *p, bool can_start, b
     for (int i = 0; i < 60; i++) {
         if (o->signal(pid, 0) && errno == ESRCH) {
             char out[4096];
-            if (listeners(o, FW_DEFAULT_PORT, out, sizeof out))
+            if (listeners(o, FW_DEFAULT_PORT, out, sizeof out)) {
                 printf("serve: PID %ld has exited, but something else now has :8312\n", (long)pid);
-            else if (!serve_start(o, p, ready))
-                return 0;
-            return left_down(p);
+                return left_down(p);
+            }
+            int started = serve_start(o, p, ready);
+            if (started == SERVE_BLIND) return 1;   /* up: not down */
+            return started ? left_down(p) : 0;
         }
         o->nap();
     }
@@ -523,10 +555,11 @@ int fw_engine_serve(const EngineOps *o, const ServePlan *p, bool *ready) {
                "another directory to start it\n");
         return 1;
     }
+    if (p->splash && relative_dir(p)) return say_relative(relative_dir(p));
     if (!can_start) return 0;
     if (!o->confirm("start the server now? (detached, tuned flags)", true)) {
         print_serve_later(p);
         return 0;
     }
-    return serve_start(o, p, ready);
+    return serve_start(o, p, ready) != 0;
 }
