@@ -18,3 +18,5 @@ dist/
 .flywheel.md
 tests/test_image
 tests/test_image_mini
+.worktrees/
+.commandcode/
