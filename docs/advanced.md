@@ -108,7 +108,7 @@ prompt of several lines are never searched. It prints `✓ N image(s) attached` 
   redirects and no proxy. The static Linux build refuses URLs.
 - In the interactive UI, `^V` or `/paste` attaches the picture on the clipboard. So does a paste that
   brings no text, which is what `Cmd+V` sends in some terminals when the clipboard holds only a
-  picture (Alacritty); others send nothing (iTerm2, Terminal.app), so use `^V`. Text pastes as
+  picture (Alacritty; Mica sends `^V` itself); others send nothing (iTerm2, Terminal.app), so use `^V`. Text pastes as
   before. A local session only, not over
   SSH: macOS reads it with `osascript`, Linux with `wl-paste` (wl-clipboard) or `xclip`, never one
   found through a relative `PATH` entry or inside the project. While the agent works, `^V` queues like
