@@ -40,13 +40,14 @@ usage() { sed -n '2,/^set /{/^set /!p;}' "$(basename "$0")"; }
 need() { [ $# -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || { echo "$1 needs a value" >&2; exit 2; }; }
 
 HARNESS=""; TASKS_FILE=""
-DRY=0; SMOKE=0; JOB_NAME=""; INCLUDE=(); RERUN=(); REASON=""; OVERRIDE=0
+DRY=0; SMOKE=0; JOB_NAME=""; INCLUDE=(); RERUN=(); REASON=""; OVERRIDE=0; MATRIX_BINDING=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --harness) need "$@"; HARNESS="$2"; shift 2 ;;
     --tasks) need "$@"; TASKS_FILE="$2"; shift 2 ;;
     --job-name) need "$@"; JOB_NAME="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
+    --matrix-binding) need "$@"; MATRIX_BINDING="$2"; shift 2 ;;
     --smoke) SMOKE=1; shift ;;
     --include) need "$@"; shift; while [ $# -gt 0 ] && [[ "$1" != --* ]]; do INCLUDE+=("$1"); shift; done ;;
     --rerun) need "$@"; RERUN+=("$2"); shift 2 ;;
@@ -57,11 +58,35 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -n "$MATRIX_BINDING" ]; then
+  [ "$HARNESS" = flywheel ] && [ "$SMOKE" = 0 ] && [ -z "$TASKS_FILE" ] && [ ${#RERUN[@]} -eq 0 ] && [ "$TIMEOUT_MULT" = 1.0 ] || { echo "matrix mode requires Flywheel, default timeout, no smoke/tasks/rerun" >&2; exit 2; }
+  [ -f "$MATRIX_BINDING" ] && [ ${#INCLUDE[@]} -eq 1 ] && [ -n "$JOB_NAME" ] || { echo "matrix mode requires a binding, one task, and job name" >&2; exit 2; }
+fi
+
 case "$HARNESS" in
   flywheel)
+    if [ -n "$MATRIX_BINDING" ]; then
+      MATRIX_VALUES="$(python3 -c '
+import json, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if not path.is_absolute():
+    sys.exit("matrix binding must be absolute")
+binding = json.loads(path.read_text())
+values = [binding[key] for key in ("task", "model", "engine_url", "host_endpoint")]
+if any(not isinstance(v, str) or not v or any(c.isspace() for c in v) for v in values):
+    sys.exit("invalid matrix runner binding")
+print(*values, sep="\t")
+' "$MATRIX_BINDING")" || exit 2
+      IFS=$'\t' read -r MATRIX_TASK MODEL_NAME ENDPOINT HOST_ENDPOINT <<< "$MATRIX_VALUES"
+      [ "${INCLUDE[0]#terminal-bench/}" = "$MATRIX_TASK" ] || { echo "matrix task differs from --include" >&2; exit 2; }
+    fi
     AGENT_ARGS=(--agent flywheel_agent:FlywheelAgent
                 --ak "engine_url=$ENDPOINT" --ak "fw_model=$MODEL_NAME"
-                --ak "timeout_multiplier=$TIMEOUT_MULT") ;;
+                --ak "timeout_multiplier=$TIMEOUT_MULT")
+    [ -z "$MATRIX_BINDING" ] || AGENT_ARGS+=(--ak "matrix_binding=$MATRIX_BINDING")
+    ;;
   terminus-2)
     # litellm strips the "openai/" provider prefix, so the engine receives $MODEL_NAME.
     AGENT_ARGS=(--agent terminus-2 --model "openai/$MODEL_NAME"
@@ -135,14 +160,20 @@ JOB_DIR="$JOBS_DIR/$JOB_NAME"
 if [ "$DRY" = 0 ]; then
   LOCK="jobs/tb21.lock"
   mkdir -p jobs
-  if ! mkdir "$LOCK" 2>/dev/null; then
+  MATRIX_LEASE_HELD=0
+  if [ -n "$MATRIX_BINDING" ] && [ -d "$LOCK" ]; then
+    [ -n "${TB_MATRIX_LEASE:-}" ] && [ -f "$LOCK/matrix-token" ] && [ "$(cat "$LOCK/matrix-token")" = "$TB_MATRIX_LEASE" ] || { echo "matrix lease does not match held lock" >&2; exit 1; }
+    MATRIX_LEASE_HELD=1
+  elif ! mkdir "$LOCK" 2>/dev/null; then
     echo "another runner holds $LOCK (pid $(cat "$LOCK/pid" 2>/dev/null || echo '?'))." >&2
     echo "If that process is gone, remove $LOCK/pid and $LOCK by hand." >&2
     exit 1
   fi
-  trap 'rm -f "$LOCK/pid"; rmdir "$LOCK"' EXIT
+  if [ "$MATRIX_LEASE_HELD" = 0 ]; then
+    trap 'rm -f "$LOCK/pid"; rmdir "$LOCK"' EXIT
+  fi
   trap 'exit 130' INT TERM
-  echo $$ > "$LOCK/pid"
+  [ "$MATRIX_LEASE_HELD" = 1 ] || echo $$ > "$LOCK/pid"
   python3 -I tb21_state.py health "$HOST_ENDPOINT"   # before --rerun moves anything
 fi
 
@@ -151,9 +182,13 @@ STATE=(python3 -I tb21_state.py --job-dir "$JOB_DIR" --archive-dir "${JOBS_DIR}-
 [ "$DRY" = 1 ] && STATE+=(--dry-run)
 [ ${#RERUN_ARGS[@]} -gt 0 ] && STATE+=("${RERUN_ARGS[@]}" --reason "$REASON")
 [ "$OVERRIDE" = 1 ] && STATE+=(--rerun-without-evidence)
-COUNTS="$("${STATE[@]}" "${ALL[@]}")"
-read -r DONE TODO <<< "$COUNTS"
-
+if [ -n "$MATRIX_BINDING" ]; then
+  [ ! -e "$JOB_DIR" ] || { echo "matrix job dir already exists: $JOB_DIR" >&2; exit 1; }
+  DONE=0; TODO=1
+else
+  COUNTS="$("${STATE[@]}" "${ALL[@]}")"
+  read -r DONE TODO <<< "$COUNTS"
+fi
 echo "harness=$HARNESS dataset=$DATASET@$DIGEST job=$JOB_DIR"
 echo "tasks: total=${#ALL[@]} done=$DONE to_run=$TODO"
 

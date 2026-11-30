@@ -202,3 +202,9 @@ Cannot match, and to be disclosed with the results:
 ## Needs the owner
 - OK before publishing the page.
 - Confirmation that 1 trial per task is acceptable (the official leaderboard needs 5).
+
+## Internal stack selection
+
+The [Flywheel matrix](MATRIX.md) uses capped, paired Harbor runs for internal
+selection. Optional paid orchestration is outside the task container. Its
+usage is tracked separately from the local models measured by the benchmark.

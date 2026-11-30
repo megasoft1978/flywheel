@@ -1,0 +1,27 @@
+{
+  "engine": "/absolute/path/to/splash",
+  "port": 8312,
+  "harnesses": {
+    "h0": {
+      "commit": "583a079",
+      "source": "/absolute/path/to/h0-worktree"
+    },
+    "h1": {
+      "commit": "replace-with-reviewed-h1-commit",
+      "source": "/absolute/path/to/h1-worktree"
+    }
+  },
+  "backends": {
+    "pi": {
+      "model": "local/qwen-pi4",
+      "model_dir": "~/.cache/huggingface/hub/models--uub336--Qwen3.8-27B-pi-mlx-4bit/snapshots/57b8186f92277b36c26b5a1af8194c751c4983f6",
+      "draft_dir": "~/.cache/huggingface/hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4"
+    },
+    "official": {
+      "model": "local/qwen-standard",
+      "model_dir": "~/.cache/huggingface/hub/models--TensorFold--Qwen3.8-27B-MLX-4bit/snapshots/22d8d538154e0e5b6f8dcb1fcc74a60a0798104c",
+      "draft_dir": "~/.cache/huggingface/hub/models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4"
+    }
+  },
+  "exposed": {}
+}

@@ -11,6 +11,8 @@ usage:
     --include-task-name <task>
 """
 
+import hashlib
+import json
 import re
 import shlex
 from pathlib import Path
@@ -76,6 +78,32 @@ class FlywheelAgent(BaseAgent):
         self._model = kwargs.pop("fw_model", "local/qwen-pi4")
         # set by run-tb21.sh to the same --timeout-multiplier that Harbor applies
         self._timeout_multiplier = float(kwargs.pop("timeout_multiplier", 1.0))
+        binding = kwargs.pop("matrix_binding", None)
+        self._binding_bytes = Path(binding).read_bytes() if binding is not None else None
+        self._binding = json.loads(self._binding_bytes) if binding is not None else None
+        if binding is not None:
+            required = {"matrix_id", "cell", "stage", "attempt", "task", "model", "engine_url", "host_endpoint", "dist_dir", "binaries", "turn_cap", "wall_cap"}
+            if not isinstance(self._binding, dict) or set(self._binding) != required:
+                raise ValueError("invalid matrix binding fields")
+            for key in ("matrix_id", "cell", "stage", "task", "model", "engine_url", "host_endpoint"):
+                if not isinstance(self._binding[key], str) or not self._binding[key]:
+                    raise ValueError(f"invalid matrix binding {key}")
+            if type(self._binding["attempt"]) is not int or self._binding["attempt"] < 1:
+                raise ValueError("invalid matrix binding attempt")
+            if type(self._binding["turn_cap"]) is not int or self._binding["turn_cap"] != 120:
+                raise ValueError("invalid matrix turn cap")
+            if type(self._binding["wall_cap"]) is not int or not 60 < self._binding["wall_cap"] <= 900:
+                raise ValueError("invalid matrix wall cap")
+            dist_dir = Path(self._binding["dist_dir"])
+            if not dist_dir.is_absolute() or not dist_dir.is_dir():
+                raise ValueError("matrix dist_dir must be an existing absolute directory")
+            binaries = self._binding["binaries"]
+            if not isinstance(binaries, dict) or set(binaries) != {"amd64", "arm64"} or any(not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h) for h in binaries.values()):
+                raise ValueError("invalid matrix binary hashes")
+            if self._model != self._binding["model"] or self._engine_url != self._binding["engine_url"]:
+                raise ValueError("matrix CLI binding disagrees with model or engine URL")
+        self._binary_sha = None
+        self._arch = None
         super().__init__(*args, **kwargs)
 
     @staticmethod
@@ -91,15 +119,25 @@ class FlywheelAgent(BaseAgent):
         try:
             res = await environment.exec("uname -m", timeout_sec=15)
             out = (res.stdout or "").strip()
-            if out in ("x86_64", "amd64"):
-                arch = "amd64"
         except Exception:
-            pass
-        binary = DIST / f"flywheel-linux-{arch}"
+            if self._binding:
+                raise
+            out = ""
+        if out in ("x86_64", "amd64"):
+            arch = "amd64"
+        elif self._binding and out not in ("aarch64", "arm64"):
+            raise RuntimeError(f"unsupported task architecture {out!r}")
+        root = Path(self._binding["dist_dir"]) if self._binding else DIST
+        binary = root / f"flywheel-linux-{arch}"
         if not binary.exists():
             raise FileNotFoundError(
                 f"{binary} missing — run bench-tb/build-zig.sh first"
             )
+        if self._binding:
+            self._binary_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+            if self._binary_sha != self._binding["binaries"][arch]:
+                raise RuntimeError(f"matrix binary hash mismatch for {arch}")
+        self._arch = arch
         await environment.upload_file(binary, "/usr/local/bin/flywheel")
         await environment.exec("chmod +x /usr/local/bin/flywheel", timeout_sec=15)
 
@@ -109,9 +147,23 @@ class FlywheelAgent(BaseAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        # resolve the budget before touching the container
+        binding = self._binding
         budget = task_budget_sec(environment.environment_name, self._timeout_multiplier)
         wall = wall_limit_sec(budget)
+        turns = MAX_TURNS
+        if binding:
+            task = environment.environment_name.removeprefix("terminal-bench/")
+            if task != binding["task"]:
+                raise RuntimeError("matrix task binding mismatch")
+            if self._arch is None or self._binary_sha is None:
+                raise RuntimeError("matrix binary was not validated in setup")
+            wall = min(wall, binding["wall_cap"])
+            turns = binding["turn_cap"]
+            (self.logs_dir / "matrix-binding.json").write_bytes(self._binding_bytes)
+            (self.logs_dir / "matrix-execution.json").write_text(json.dumps({
+                "architecture": self._arch, "binary_sha256": self._binary_sha,
+                "wall_cap": wall, "turn_cap": turns, "model": self._model, "task": task,
+            }, sort_keys=True) + "\n")
         # write the instruction into the container (avoids quoting hell)
         instr = shlex.quote(instruction)
         await environment.exec(
@@ -129,24 +181,21 @@ class FlywheelAgent(BaseAgent):
             # the task container is throwaway and tasks write outside /app;
             # there is no sandbox on Linux, so --unsafe is required there
             f"flywheel -q --allow-outside-writes --unsafe "
-            f"-f /tmp/fw_instruction.txt -T {MAX_TURNS} "
+            f"-f /tmp/fw_instruction.txt -T {turns} "
             f"-W {wall} -t {CMD_TIMEOUT_SEC} --transcript /tmp/fw_transcript.jsonl "
             "> /tmp/fw_out.log 2>&1; echo FW_EXIT_$?"
         )
-        res = await environment.exec(
-            cmd,
-            env=env,
-            timeout_sec=wall + 120,
-        )
-        out = res.stdout or ""
-        self.logger.info("flywheel exec tail: %s", out[-400:])
-        # keep the full log and transcript next to the trial for postmortems
-        for name in ("fw_out.log", "fw_transcript.jsonl"):
-            try:
-                await environment.download_file(f"/tmp/{name}", self.logs_dir / name)
-            except Exception as e:
-                self.logger.warning("log capture %s failed: %s", name, e)
-        await self._raise_on_failure(environment, out)
+        try:
+            res = await environment.exec(cmd, env=env, timeout_sec=wall + 120)
+            out = res.stdout or ""
+            self.logger.info("flywheel exec tail: %s", out[-400:])
+            await self._raise_on_failure(environment, out)
+        finally:
+            for name in ("fw_out.log", "fw_transcript.jsonl"):
+                try:
+                    await environment.download_file(f"/tmp/{name}", self.logs_dir / name)
+                except Exception as e:
+                    self.logger.warning("log capture %s failed: %s", name, e)
 
     async def _raise_on_failure(self, environment: BaseEnvironment, out: str) -> None:
         """Turn flywheel's exit status into the exception Harbor records.

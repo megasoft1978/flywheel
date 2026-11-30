@@ -5,6 +5,8 @@ Run with the Harbor tool's interpreter so harbor imports resolve:
 """
 
 import asyncio
+import hashlib
+import json
 import sys
 import tempfile
 import unittest
@@ -133,6 +135,68 @@ class RunCommandTest(unittest.TestCase):
             asyncio.run(agent.run("x", env, SimpleNamespace()))
         self.assertFalse(any("flywheel -q" in c["command"] for c in env.exec_calls))
 
+
+
+class MatrixBindingTest(unittest.TestCase):
+    def _binding(self, dist):
+        binaries = {arch: hashlib.sha256(b"binary").hexdigest() for arch in ("amd64", "arm64")}
+        return {
+            "matrix_id": "m1", "cell": "pi-h0", "stage": "P0", "attempt": 1,
+            "task": "fix-git", "model": "local/qwen-pi4",
+            "engine_url": "http://host.docker.internal:8312/v1",
+            "host_endpoint": "http://127.0.0.1:8312/v1", "dist_dir": str(dist),
+            "binaries": binaries, "turn_cap": 120, "wall_cap": 900,
+        }
+
+    def test_invalid_binding_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "binding.json"
+            b = self._binding(p.parent)
+            b["turn_cap"] = 200
+            p.write_text(json.dumps(b))
+            with self.assertRaises(ValueError):
+                FlywheelAgent(logs_dir=Path(tmp), matrix_binding=str(p))
+
+    def test_binding_requires_expected_hash_shapes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "binding.json"
+            b = self._binding(p.parent)
+            b["binaries"]["amd64"] = "bad"
+            p.write_text(json.dumps(b))
+            with self.assertRaises(ValueError):
+                FlywheelAgent(logs_dir=Path(tmp), matrix_binding=str(p))
+
+    def test_matrix_passes_verified_binary_model_and_cap(self):
+        class Environment(FakeEnvironment):
+            async def exec(self, command, **kwargs):
+                if command == "uname -m":
+                    return SimpleNamespace(stdout="aarch64")
+                return await super().exec(command, **kwargs)
+
+            async def upload_file(self, source, destination):
+                self.upload = source, destination
+
+        async def trial(directory):
+            binding = directory / "binding.json"
+            binding.write_text(json.dumps(self._binding(directory)))
+            binary = directory / "flywheel-linux-arm64"
+            binary.write_bytes(b"binary")
+            env = Environment("fix-git")
+            agent = FlywheelAgent(logs_dir=directory, matrix_binding=str(binding))
+            await agent.setup(env)
+            await agent.run("x", env, SimpleNamespace())
+            self.assertEqual(env.upload, (binary, "/usr/local/bin/flywheel"))
+            self.assertIn("-T 120 -W 840", env.exec_calls[-1]["command"])
+            self.assertEqual(env.exec_calls[-1]["env"]["FW_MODEL"], "local/qwen-pi4")
+            self.assertEqual((directory / "matrix-binding.json").read_bytes(), binding.read_bytes())
+            observed = json.loads((directory / "matrix-execution.json").read_text())
+            self.assertEqual(observed["wall_cap"], 840)
+            binary.write_bytes(b"changed")
+            with self.assertRaisesRegex(RuntimeError, "matrix binary hash mismatch"):
+                await agent.setup(env)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(trial(Path(tmp)))
 
 if __name__ == "__main__":
     unittest.main()
