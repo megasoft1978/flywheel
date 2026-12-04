@@ -625,6 +625,10 @@ char *sched_full_diff(Sched *);   /* start of the plan to the run branch; malloc
 bool  sched_undo(Sched *, char *err, size_t cap);
 /* the same, after the owner said their changes in the worktrees may go */
 bool  sched_undo_force(Sched *, char *err, size_t cap);
+/* the owner drops an unfinished plan: task worktrees and branches and the run
+   branch go (changes in them with them: ask first). Refused after a merge or
+   while a worker runs; recorded as run_dropped */
+bool  sched_drop(Sched *, char *err, size_t cap);
 /* every task is done or skipped, nothing runs and the run is not paused or
    undone already: sched_undo may be tried (it can still refuse) */
 bool  sched_can_undo(const Sched *);
@@ -845,7 +849,7 @@ typedef struct { const char *why; int ctx; } BoardCell;
 /* ctrl-b: five columns (queued, running, needs you, review, done), or under 60
    columns the same groups stacked; sel (or -1) is marked. Lines end in \n */
 char *board_full(const Plan *, const SchedEngine *, const char *name, int cols, int sel,
-                 const BoardCell *cells);
+                 const BoardCell *cells, int *sel_row);   /* sel_row: its first line, or 0 */
 /* dir U D L R: the task the cursor goes to; sel when it cannot. Stacked: one list */
 int   board_move(const Plan *, int sel, char dir, int cols);
 typedef struct {

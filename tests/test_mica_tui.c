@@ -259,7 +259,7 @@ static void reply_ask(int cfd, const char *args) {
 static bool handle_plan(int cfd, const char *body, const char *last_msg) {
     /* first: the reviewer's requests quote the task's objective */
     if (strstr(last_msg, "For each numbered Done criterion")) {
-        reply(cfd, "content", "{\"criteria\":[{\"n\":1,\"met\":true,\"check\":1,\"quote\":\"\"}]}",
+        reply(cfd, "content", "{\"criteria\":[{\"n\":1,\"met\":true,\"check\":1,\"quote\":\"suite-ok\"}]}",
               false);
     } else if (strstr(last_msg, "Review this change. Task")) {
         reply(cfd, "content", "{\"verdict\":\"pass\",\"comments\":[]}", false);
@@ -271,6 +271,15 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
         else if (run == 1)
             reply_ask(cfd, "{\"kind\":\"outside_write\",\"path\":\"/etc/x\",\"reason\":\"wants it\"}");
         else reply(cfd, NULL, "sleep 30", true);
+    } else if (strstr(last_msg, "This task failed after its retries")) {   /* split */
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"first file\","
+              "\"objective\":\"PLANWORK_A\",\"files_owned\":[\"a.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f a.txt\",\"risk\":\"low\"},{\"id\":\"T2\","
+              "\"title\":\"second file\",\"objective\":\"PLANWORK_B\",\"files_owned\":[\"b.txt\"],"
+              "\"deps\":[\"T1\"],\"acceptance\":\"test -f b.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "PLANWORK_BAD")) {     /* does nothing: its check fails */
+        reply(cfd, NULL, "echo nothing", true);
     } else if (strstr(last_msg, "PLANWORK_B")) {      /* before A: T2 may name T1 */
         reply(cfd, NULL, "echo b > b.txt", true);
     } else if (strstr(last_msg, "PLANWORK_A")) {
@@ -282,11 +291,16 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
               "\"objective\":\"PLANWORK_ASK\",\"files_owned\":[\"c.txt\"],\"deps\":[],"
               "\"acceptance\":\"test -f c.txt\",\"risk\":\"low\"}],"
               "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANBAD")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"never works\","
+              "\"objective\":\"PLANWORK_BAD\",\"files_owned\":[\"z.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f z.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
     } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANRISK")) {
         reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"risky file\","
               "\"objective\":\"PLANWORK_A\",\"files_owned\":[\"a.txt\"],\"deps\":[],"
               "\"acceptance\":\"test -f a.txt\",\"risk\":\"high\"}],"
-              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+              "\"provision\":{\"dirs\":[]},\"gate\":\"echo suite-ok\"}", false);
     } else if (strstr(last_msg, "Now write the plan")) {
         reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"first file\","
               "\"objective\":\"PLANWORK_A\",\"files_owned\":[\"a.txt\"],\"deps\":[],"
@@ -2657,8 +2671,12 @@ static void plan_views_tests(const char *cmd) {
 
     assert(mica_session_resize(s, 24, 40));
     pump(s, 400);
-    CHECK(s, "views: stacked board at 40 columns", find_row(s, "RUNNING (1)") >= 0 ||
-          find_row(s, "T1") >= 0);
+    CHECK(s, "views: stacked board at 40 columns", find_row(s, "RUNNING (1)") >= 0);
+    keys(s, "\r");
+    CHECK(s, "views: the detail at 40 columns keeps @T1 in its footer",
+          wait_for_text(s, "\xe2\x97\x86 T1", 3000) && find_row(s, "@T1") >= 0);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 300);
     assert(mica_session_resize(s, 40, 100));
     pump(s, 300);
     mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
@@ -2727,6 +2745,149 @@ static void plan_views_tests(const char *cmd) {
     CHECK(s, "resume: no screen", find_row(s, "Unfinished plan found") < 0);
     keys(s, "/exit\r");
     CHECK(s, "resume: final exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
+/* a task that fails its retries, then: the split asks before throwing away the
+   owner's changes in its worktree; a skipped plan can still be undone, and that
+   asks too */
+static void plan_dirty_tests(const char *cmd) {
+    if (system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1")) {
+        printf("SKIP plan dirty TUI checks: no working sandbox here\n");
+        return;
+    }
+    char dir[] = "/tmp/fwpland-XXXXXX", sh[1600];
+    plan_repo(dir);
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "dirty: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    type_str(s, "/plan PLANFLOW PLANBAD");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "dirty: goal", wait_for_text(s, "esc cancel", 8000));
+    pump(s, 150);
+    keys(s, "\r");
+    CHECK(s, "dirty: question", wait_for_text(s, "1 of 1", 5000));
+    pump(s, 700);
+    keys(s, "1");
+    CHECK(s, "dirty: the view", wait_for_text(s, "enter start", 8000));
+    keys(s, "\r");
+    CHECK(s, "dirty: approval", wait_for_text(s, "Start with these commands?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    bool stuck = wait_for_text(s, "T1 needs you", 90000);
+    pump(s, 700);
+    keys(s, "a");
+    stuck = stuck && wait_for_text(s, "How should T1 continue?", 3000);
+    CHECK(s, "dirty: the failed task asks how to go on", stuck);
+    snprintf(sh, sizeof sh, "echo mine > '%s/.fw/wt/T1/mine.txt'", dir);
+    assert(system(sh) == 0);
+    pump(s, 700);
+    keys(s, "2");
+    CHECK(s, "dirty: the split is proposed", wait_for_text(s, "Approve the new plan", 30000) &&
+          find_row(s, "The worktree of T1 is deleted") >= 0);
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "dirty: it asks before discarding", wait_for_text(s, "its worktree has changes", 8000) &&
+          find_row(s, "/.fw/wt/T1") >= 0 && find_row(s, "\xe2\x96\xb8 2. No") >= 0);
+    pump(s, 700);
+    keys(s, "\r");
+    CHECK(s, "dirty: No keeps the task", wait_for_text(s, "not split", 3000) &&
+          made(dir, ".fw/wt/T1/mine.txt"));
+    keys(s, "a");
+    CHECK(s, "dirty: asks again", wait_for_text(s, "How should T1 continue?", 5000));
+    pump(s, 700);
+    keys(s, "4");       /* skip it */
+    CHECK(s, "dirty: skipped", wait_for_text(s, "T1 skipped", 5000));
+    pump(s, 600);
+    keys(s, "\x02u");
+    CHECK(s, "dirty: u undoes a skipped plan", wait_for_text(s, "Undo it all?", 3000) &&
+          find_row(s, "\xe2\x96\xb8 2. No") >= 0);
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "dirty: undo asks about the changes", wait_for_text(s, "Discard them too?", 5000) &&
+          find_row(s, "has changes of yours") >= 0 && find_row(s, "\xe2\x96\xb8 2. No") >= 0);
+    pump(s, 700);
+    keys(s, "\r");
+    pump(s, 500);
+    CHECK(s, "dirty: No refuses", find_row(s, "Discard them too?") < 0 && made(dir, ".fw/wt/T1/mine.txt"));
+    keys(s, "u");
+    CHECK(s, "dirty: u again", wait_for_text(s, "Undo it all?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "dirty: asked again", wait_for_text(s, "Discard them too?", 5000));
+    pump(s, 700);
+    keys(s, "y");
+    for (int i = 0; i < 80 && made(dir, ".fw/wt/T1"); i++) pump(s, 100);
+    CHECK(s, "dirty: undone", !made(dir, ".fw/wt/T1"));
+    keys(s, "/exit\r");
+    CHECK(s, "dirty: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
+/* a plan whose worker is alive when flywheel goes: the next start offers it, and
+   resuming stops that worker and runs the task again */
+static void plan_live_resume_tests(const char *cmd) {
+    if (system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1")) {
+        printf("SKIP plan live resume TUI checks: no working sandbox here\n");
+        return;
+    }
+    char dir[] = "/tmp/fwplanl-XXXXXX", sh[1600];
+    plan_repo(dir);
+    g_asks = 0;
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "live: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    type_str(s, "/plan PLANFLOW PLANASK");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "live: goal", wait_for_text(s, "esc cancel", 8000));
+    pump(s, 150);
+    keys(s, "\r");
+    CHECK(s, "live: question", wait_for_text(s, "1 of 1", 5000));
+    pump(s, 700);
+    keys(s, "1");
+    CHECK(s, "live: the view", wait_for_text(s, "enter start", 8000));
+    keys(s, "\r");
+    CHECK(s, "live: approval", wait_for_text(s, "Start with these commands?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "live: the worker asks", wait_for_text(s, "T1 asks a question", 20000));
+    pump(s, 300);
+    keys(s, "a");
+    pump(s, 700);
+    keys(s, "2");
+    CHECK(s, "live: answered", wait_for_text(s, "T1 \xe2\x86\x90 blue", 3000));
+    CHECK(s, "live: asks to write outside", wait_for_text(s, "T1 asks a question", 20000));
+    pump(s, 300);
+    keys(s, "a");
+    pump(s, 700);
+    keys(s, "\r");
+    for (int i = 0; i < 200 && g_asks < 3; i++) pump(s, 100);
+    CHECK(s, "live: the worker sleeps", g_asks >= 3);
+    pump(s, 500);
+    mica_session_destroy(s);         /* gone without a word: the worker may be alive */
+
+    int before = g_asks;
+    s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "live: offered", wait_for_text(s, "Unfinished plan found", 8000) &&
+          find_row(s, "Resume (Recommended)") >= 0);
+    pump(s, 700);
+    keys(s, "1");
+    CHECK(s, "live: resumed", wait_for_text(s, "plan resumed", 8000));
+    for (int i = 0; i < 200 && g_asks <= before; i++) pump(s, 100);
+    CHECK(s, "live: the worker runs again", g_asks > before);
+    pump(s, 300);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "live: Esc stops it", wait_for_text(s, "paused", 8000));
+    pump(s, 300);
+    keys(s, "/exit\r");
+    CHECK(s, "live: exit", wait_for_exit(s, 8000));
     mica_session_destroy(s);
     snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
     system(sh);
@@ -2844,6 +3005,8 @@ int main(int argc, char **argv) {
     if (getenv("MICA_ONLY_VIEWS")) {      /* just the slice 9 screens, while working on them */
         models_screen_tests(cmd, g_srv_port);
         plan_views_tests(cmd);
+        plan_dirty_tests(cmd);
+        plan_live_resume_tests(cmd);
         stop_mock_server(srv_th);
         printf("mica-tui: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -3203,6 +3366,8 @@ int main(int argc, char **argv) {
     plan_review_tests(cmd);
     models_screen_tests(cmd, g_srv_port);
     plan_views_tests(cmd);
+    plan_dirty_tests(cmd);
+    plan_live_resume_tests(cmd);
     startup_tests(testdir, abs_fw);
     stop_mock_server(srv_th);
 

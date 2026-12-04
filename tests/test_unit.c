@@ -9301,15 +9301,34 @@ static void test_board_views(void) {
       board_move(p, 0, 'D', 40) == 0);
     SchedEngine e = {.state = ENGINE_ALL_BUSY, .lanes = 2, .busy = 1};
     BoardCell cell[4] = {{NULL, -1}, {NULL, 41}, {"cents or 1,234.56?\033[2J", -1}, {NULL, -1}};
-    char *wide = board_full(p, &e, "inv", 80, 1, cell);
+    char *wide = board_full(p, &e, "inv", 80, 1, cell, NULL);
     T("views: wide board", strstr(wide, "NEEDS YOU") && strstr(wide, "│") && strstr(wide, "›🔨 T2") &&
       strstr(wide, "ctx 41%") && strstr(wide, "try 1/3") && strstr(wide, "T2 T3") &&
       strstr(wide, "1/4 · 1/2 slots") && lines_fit(wide, 80));
     free(wide);
-    char *narrow = board_full(p, &e, "inv", 40, 1, cell);
+    char *narrow = board_full(p, &e, "inv", 40, 1, cell, NULL);
     T("views: stacked board", strstr(narrow, "NEEDS YOU (1)\n") && strstr(narrow, "› 🔨 T2") &&
       strstr(narrow, "DONE (1)\n") && lines_fit(narrow, 40));
     free(narrow);
+    for (int w = 40; w <= 130; w += w < 70 ? 1 : 10) {
+        char *b = board_full(p, &e, "inv", w, 2, cell, NULL);
+        char name[40];
+        snprintf(name, sizeof name, "views: board fits %d columns", w);
+        T(name, lines_fit(b, w));
+        free(b);
+    }
+    int srow = -1;
+    char *sb = board_full(p, &e, "inv", 80, 1, cell, &srow);
+    char *sl = sb;
+    for (int k = 0; k < srow && sl; k++) sl = strchr(sl, '\n') ? strchr(sl, '\n') + 1 : NULL;
+    T("views: the selected row is reported", sl && strstr(sl, "›🔨 T2") &&
+      strstr(sl, "›🔨 T2") < strchr(sl, '\n'));
+    free(sb);
+    char *st = board_full(p, &e, "inv", 40, 1, cell, &srow);
+    sl = st;
+    for (int k = 0; k < srow && sl; k++) sl = strchr(sl, '\n') ? strchr(sl, '\n') + 1 : NULL;
+    T("views: the selected row, stacked", sl && !strncmp(sl, "› 🔨 T2", strlen("› 🔨 T2")));
+    free(st);
 
     BoardTaskInfo in = {.why = "gate failed\033[2J", .wt = ".fw/wt/T2", .branch = "fw/T2", .slot = 1,
                         .secs = 240, .tps = 22, .ctx_pct = 41, .ctx_limit = 65536};
@@ -9334,7 +9353,7 @@ static void test_board_views(void) {
         "{\"e\":\"tool_end\",\"id\":\"a\",\"status\":0,\"output\":\"x\"}\n"
         "{\"e\":\"tool_start\",\"id\":\"b\",\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"make\\\\u001b[2J\\\"}\"}\n"
         "{\"e\":\"tool_end\",\"id\":\"b\",\"status\":2,\"output\":\"no\"}\n"
-        "{\"e\":\"turn_end\",\"prompt_tokens\":26000,\"content\":\"first\\nThe filter takes Date.\\u001b[31m\\n\"}\n"
+        "{\"e\":\"turn_end\",\"prompt_tokens\":26000,\"content\":\"first\\nThe\\tfilter takes Date.\\u001b[31m\\n\"}\n"
         "{\"e\":\"tool_start\",\"id\":\"c\",\"name\":\"Edit\",\"arguments\":\"not json\"}\n"
         "garbage that is not an event\n";
     T("views: transcript written", fd >= 0 && write(fd, lines, strlen(lines)) == (ssize_t)strlen(lines));
@@ -9343,7 +9362,7 @@ static void test_board_views(void) {
     char *tail = board_tail(file, 10, 60, &ptok);
     T("views: transcript tail", strstr(tail, "── transcript tail ──\n") &&
       strstr(tail, "✓ Read(src/x.c)") && strstr(tail, "✗ Bash(make") &&
-      strstr(tail, "The filter takes Date.") && strstr(tail, "⠹ Edit(") && !strstr(tail, "garbage") &&
+      strstr(tail, "The filter takes Date.") && !strchr(tail, '\t') && strstr(tail, "⠹ Edit(") && !strstr(tail, "garbage") &&
       ptok == 26000 && lines_fit(tail, 60));
     free(tail);
     tail = board_tail(file, 2, 60, &ptok);
@@ -9401,6 +9420,12 @@ static void test_board_views(void) {
     T("views: remote engine", !strcmp(label, "api.example.com · remote"));
     models_engine_label("http://localhost.evil.com/v1", label, sizeof label);
     T("views: a look-alike host is remote", strstr(label, "· remote"));
+    models_engine_label("http://localhost:1@evil.example/v1", label, sizeof label);
+    T("views: user info does not make it local", !strcmp(label, "evil.example · remote"));
+    models_engine_label("http://u:p@a@127.0.0.1:8313/v1", label, sizeof label);
+    T("views: the host is after the last @", !strcmp(label, "127.0.0.1:8313 · remote"));
+    models_engine_label("http://127.0.0.1:8313?x=1", label, sizeof label);
+    T("views: a query ends the host", !strcmp(label, "127.0.0.1:8313 · local"));
     models_engine_label(NULL, label, sizeof label);
     T("views: no engine of its own", !strcmp(label, "chat engine"));
     char out[200];
@@ -9408,6 +9433,9 @@ static void test_board_views(void) {
       !strcmp(out, "answers · 2 models: qwen?[2J"));
     T("views: engine test, no answer", !models_test("http://x/v1", stub_models_none, out, sizeof out) &&
       strstr(out, "no answer"));
+    T("views: no user info in the answer", !models_test("http://user:secret@x/v1", stub_models_none,
+                                                       out, sizeof out) && !strstr(out, "secret") &&
+      !strstr(out, "user"));
     T("views: engine test, bad URL", !models_test("ftp://x", stub_models_ok, out, sizeof out) &&
       !models_test("", stub_models_ok, out, sizeof out));
 }
@@ -9891,6 +9919,12 @@ static void test_sched_views(void) {
             T("views: stopped twice", !sched_stop_task(c.s, "T1", err, sizeof err));
             T("views: a paused task is not restarted", sched_step(c.s) != SCHED_DONE &&
               sc_t(&c, 0)->state == TS_PAUSED);
+            sc_close(&c);
+            T("views: reopened", sc_open(&c));
+            T("views: a stopped task stays stopped across a restart",
+              sc_t(&c, 0)->state == TS_PAUSED && sched_step(c.s) != SCHED_DONE &&
+              sc_t(&c, 0)->state == TS_PAUSED);
+            T("views: and across a continue", sched_continue(c.s) && sc_t(&c, 0)->state == TS_PAUSED);
             diff = sched_task_diff(c.s, "T1");
             T("views: diff of a paused task", diff && strstr(diff, "+half"));
             free(diff);
@@ -9900,6 +9934,32 @@ static void test_sched_views(void) {
         }
         sc_close(&c);
         T("find: a finished run is not offered", !sched_find_run(c.w.proj, err, sizeof err));
+    }
+    /* dropping removes the worktrees and the branches, not only marks the run */
+    host(c.w.proj, "git branch -qD fw/do-the-thing 2>/dev/null; git worktree prune; true");
+    if (sc_plan(&c, task, NULL, NULL)) {
+        if (c.srv) stop(c.srv);          /* the script is copied when the server starts */
+        wk_forget();
+        sc_say("bash", "{\"command\":\"echo half > a.txt; sleep 40\"}");
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char br[200], what[300], wt[PATH_MAX];
+            snprintf(br, sizeof br, "%s", sched_branch(c.s));
+            sched_step(c.s);
+            T("drop: worker busy", wait_file(c.w.proj, ".fw/wt/T1/a.txt"));
+            T("drop: refused while a worker runs", !sched_drop(c.s, err, sizeof err) && *err);
+            T("drop: stopped", sched_stop_task(c.s, "T1", err, sizeof err));
+            snprintf(wt, sizeof wt, "%s/.fw/wt/T1", c.w.proj);
+            T("drop: the worktree is there", access(wt, F_OK) == 0);
+            T("drop: dropped", sched_drop(c.s, err, sizeof err));
+            snprintf(what, sizeof what, "rev-parse --verify -q refs/heads/%s", br);
+            T("drop: the worktree is gone", access(wt, F_OK) != 0);
+            T("drop: the run branch is gone", !*git_says(c.w.proj, what));
+            T("drop: the task branch is gone", !*git_says(c.w.proj, "rev-parse --verify -q refs/heads/fw/T1"));
+            T("drop: not twice", !sched_drop(c.s, err, sizeof err) && strstr(err, "undone"));
+        }
+        sc_close(&c);
+        T("drop: a dropped run is not offered", !sched_find_run(c.w.proj, err, sizeof err));
     }
     sc_done(&c);
 }

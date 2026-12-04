@@ -337,10 +337,22 @@ void models_engine_label(const char *endpoint, char *out, size_t cap) {
     }
     const char *host = strstr(endpoint, "://");
     host = host ? host + 3 : endpoint;
-    size_t n = strcspn(host, "/");
-    bool local = (n >= 9 && !strncmp(host, "127.0.0.1", 9) && (n == 9 || host[9] == ':'))
+    size_t n = strcspn(host, "/?#");
+    /* user:pass@host: the host is what follows the last @, and it is never "local" */
+    const char *at = memchr(host, '@', n);
+    bool userinfo = at != NULL;
+    while (at) {
+        const char *more = memchr(at + 1, '@', n - (size_t)(at + 1 - host));
+        if (!more) break;
+        at = more;
+    }
+    if (at) {
+        n -= (size_t)(at + 1 - host);
+        host = at + 1;
+    }
+    bool local = !userinfo && ((n >= 9 && !strncmp(host, "127.0.0.1", 9) && (n == 9 || host[9] == ':'))
               || (n >= 9 && !strncasecmp(host, "localhost", 9) && (n == 9 || host[9] == ':'))
-              || (n >= 5 && !strncmp(host, "[::1]", 5) && (n == 5 || host[5] == ':'));
+              || (n >= 5 && !strncmp(host, "[::1]", 5) && (n == 5 || host[5] == ':')));
     snprintf(out, cap, "%.*s · %s", (int)n, host, local ? "local" : "remote");
 }
 
@@ -362,7 +374,9 @@ bool models_test(const char *endpoint, ModelsFetch fetch, char *out, size_t cap)
     const cJSON *data = cJSON_GetObjectItemCaseSensitive(doc, "data");
     if (!cJSON_IsArray(data)) {
         cJSON_Delete(doc);
-        snprintf(out, cap, "no answer from %s", endpoint);
+        char label[MAX_ENDPOINT + 16];
+        models_engine_label(endpoint, label, sizeof label);
+        snprintf(out, cap, "no answer from %s", label);
         return false;
     }
     int n = cJSON_GetArraySize(data);

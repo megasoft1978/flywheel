@@ -1071,9 +1071,16 @@ static void put_cell(Out *o, const char *s, int w) {
     free(c);
 }
 
+static int out_lines(const Out *o) {
+    int n = 0;
+    for (size_t k = 0; o->s && k < o->n; k++) n += o->s[k] == '\n';
+    return n;
+}
+
 char *board_full(const Plan *p, const SchedEngine *e, const char *name, int cols,
-                 int sel, const BoardCell *cells) {
+                 int sel, const BoardCell *cells, int *sel_row) {
     Out o = {0};
+    if (sel_row) *sel_row = 0;
     char *proj = line_of(name ? name : "");
     char head[400];
     snprintf(head, sizeof head, "◆ %s · board  %d/%d", proj, done_count(p), p->n);
@@ -1098,6 +1105,7 @@ char *board_full(const Plan *p, const SchedEngine *e, const char *name, int cols
                 char *title = line_of(p->t[i].title), *d0 = card_detail(p, i, cells ? &cells[i] : NULL, 0),
                      *d1 = card_detail(p, i, cells ? &cells[i] : NULL, 1);
                 char line[600];
+                if (i == sel && sel_row) *sel_row = out_lines(&o);
                 snprintf(line, sizeof line, "%s%s %s %s%s%s%s%s", i == sel ? "› " : "  ",
                          board_icon(p, i), p->t[i].id, title, *d0 ? " · " : "", d0,
                          *d1 ? " · " : "", d1);
@@ -1111,7 +1119,7 @@ char *board_full(const Plan *p, const SchedEngine *e, const char *name, int cols
         }
         return out_done(&o);
     }
-    int w = (cols - 4 * 3) / 5;
+    int w = (cols - 1 - 4 * 3) / 5;
     if (w < 6) w = 6;
     out_str(&o, " ");
     for (int g = 0; g < G_COUNT; g++) {
@@ -1139,6 +1147,7 @@ char *board_full(const Plan *p, const SchedEngine *e, const char *name, int cols
             char buf[400] = "";
             if (k < counts[g] && line < 4) {
                 int i = lists[g][k];
+                if (i == sel && line == 0 && sel_row) *sel_row = out_lines(&o);
                 const BoardCell *c = cells ? &cells[i] : NULL;
                 if (line == 0)
                     snprintf(buf, sizeof buf, "%s%s %s", i == sel ? "›" : " ", board_icon(p, i),
@@ -1330,7 +1339,11 @@ char *board_tail(const char *transcript, int max_lines, int cols, long *prompt_t
                         size_t len = nl ? (size_t)(nl - q) : strlen(q);
                         bool blank = true;
                         for (size_t k = 0; k < len; k++) blank &= q[k] == ' ' || q[k] == '\t';
-                        if (!blank) { free(text); text = strndup(q, len); }
+                        if (!blank) {
+                            free(text);
+                            text = strndup(q, len);
+                            for (char *t = text; t && *t; t++) if (*t == '\t') *t = ' ';
+                        }
                         q = nl ? nl + 1 : q + len;
                     }
                     free(clean);

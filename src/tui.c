@@ -1545,15 +1545,11 @@ static char *view_build(const Plan *p, int avail, char **footer) {
             cell[i].why = sched_task_why(orch.sched, p->t[i].id);
             cell[i].ctx = ctx_pct(i, 0);
         }
+        int sel_line = 0;
         char *full = board_full(p, orch.has_engine ? &orch.engine : NULL, g_stat.proj_name, w,
-                                orch.sel, cell);
-        int total, sel_line = 0, at = 0;
+                                orch.sel, cell, &sel_line);
+        int total;
         char *all = lines_of(full, 0, 1 << 20, &total);
-        for (const char *l = full; *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : l + strlen(l), at++)
-            if (strstr(l, "›") && strstr(l, "›") < (strchr(l, '\n') ? strchr(l, '\n') : l + strlen(l))) {
-                sel_line = at;
-                break;
-            }
         free(all);
         if (sel_line < orch.vscroll) orch.vscroll = sel_line;
         if (sel_line >= orch.vscroll + avail) orch.vscroll = sel_line - avail + 1;
@@ -1563,7 +1559,9 @@ static char *view_build(const Plan *p, int avail, char **footer) {
         *footer = str_dup(w < 60 ? (done ? "←→↑↓ · enter · a r · m p d u · esc"
                                          : "←→↑↓ move · enter detail · a r · esc")
                           : done ? "←→↑↓ move · enter worker detail · a answer · r review · m merge · p PR · d diff · u undo · esc back"
-                                 : "←→↑↓ move · enter worker detail · a answer · r review · ctrl-b or esc back to chat");
+                                 : sched_can_undo(orch.sched)
+                                     ? "←→↑↓ move · enter worker detail · a answer · r review · u undo · esc back"
+                                     : "←→↑↓ move · enter worker detail · a answer · r review · ctrl-b or esc back to chat");
         return out;
     }
     const PlanTask *t = &p->t[orch.sel];
@@ -1611,13 +1609,16 @@ static char *view_build(const Plan *p, int avail, char **footer) {
     free(head);
     free(tail);
     char f[300];
-    snprintf(f, sizeof f, w < 60 ? "esc · ←→ task · ↑↓ · d diff%s"
-                                 : "esc back · ←→ previous / next · ↑↓ scroll · d diff so far%s",
-             t->state == TS_RUNNING ? (w < 60 ? " · x stop" : " · x stop task")
-             : t->state == TS_PAUSED ? (w < 60 ? " · c resume" : " · c resume task") : "");
-    size_t n = strlen(f);
-    snprintf(f + n, sizeof f - n, w < 60 ? " · @%s" : " · send a hint with @%s text", t->id);
-    *footer = str_dup(f);
+    for (int compact = w < 60; ; compact = 1) {
+        snprintf(f, sizeof f, compact ? "esc ←→↑↓ d diff%s"
+                                      : "esc back · ←→ previous / next · ↑↓ scroll · d diff so far%s",
+                 t->state == TS_RUNNING ? (compact ? " x stop" : " · x stop task")
+                 : t->state == TS_PAUSED ? (compact ? " c resume" : " · c resume task") : "");
+        size_t n = strlen(f);
+        snprintf(f + n, sizeof f - n, compact ? " @%s" : " · send a hint with @%s text", t->id);
+        if (compact || board_width(f) <= w) break;   /* a wide one that does not fit: the short one */
+    }
+    *footer = board_clip(f, w);
     return out;
 }
 
@@ -3924,6 +3925,20 @@ static void card_pr(void) {
     push_with(ok ? "  %s" : YELLOW "  ✗ %s" RESET, err);
 }
 
+/* undo; a worktree with the owner's own changes is only removed when they say so */
+static bool undo_asking(Sched *sc, char *err, size_t cap) {
+    if (sched_undo(sc, err, cap)) return true;
+    if (!strstr(err, "has changes of yours")) return false;
+    MdBuf body = {0};
+    cat_line(&body, err);
+    md_cat(&body, "\n\nUndoing now removes that worktree and those changes for good.");
+    const char *opts[] = {"Undo and discard them", "No"};
+    int pick = tui_choose_menu("⚠ Changes in a worktree", body.b, "Discard them too?", opts, 2, "yn", true);
+    free(body.b);
+    if (pick != 0) return false;
+    return sched_undo_force(sc, err, cap);
+}
+
 static void card_undo(const char *from, bool merged) {
     MdBuf body = {0};
     if (merged) {
@@ -3941,7 +3956,7 @@ static void card_undo(const char *from, bool merged) {
     free(body.b);
     if (pick != 0) return;
     char err[600] = "";
-    if (!sched_undo(orch.sched, err, sizeof err)) push_with(YELLOW "  ✗ not undone: %s" RESET, err);
+    if (!undo_asking(orch.sched, err, sizeof err)) push_with(YELLOW "  ✗ not undone: %s" RESET, err);
     else if (merged) {
         orch.card = false;
         push_with(GREEN "  ✓ undone: a revert commit is on %s" RESET, from);
@@ -3975,6 +3990,25 @@ static void card_key(int key) {
         free(diff);
     }
     render_screen();
+}
+
+/* the task's worktree and branch go; changes the parent has not seen are only
+   thrown away when the owner says so */
+static bool split_discard(const char *id, char *err, size_t cap) {
+    if (sched_discard(orch.sched, id, err, cap)) return true;
+    if (strncmp(err, SCHED_DIRTY, strlen(SCHED_DIRTY))) return false;
+    char wt[PATH_MAX + 64];
+    snprintf(wt, sizeof wt, "%s/.fw/wt/%s", run_root(orch.run), id);
+    MdBuf body = {0};
+    cat_line(&body, id);
+    md_cat(&body, ": its worktree has changes: discard them too?\n");
+    cat_line(&body, wt);
+    md_cat(&body, "\n\nThey are not in any commit. Splitting deletes them.");
+    const char *opts[] = {"Discard them", "No"};
+    int pick = tui_choose_menu("⚠ Changes in a worktree", body.b, "Discard them too?", opts, 2, "yn", true);
+    free(body.b);
+    if (pick != 0) return false;
+    return sched_discard_force(orch.sched, id, err, cap);
 }
 
 /* the task is replaced by the planner's smaller ones; they start only after the
@@ -4034,7 +4068,7 @@ static void split_task(const char *id) {
     free(body);
     if (pick != 0) {
         push_raw("  the plan is unchanged");
-    } else if (!sched_discard(orch.sched, id, err, sizeof err)) {
+    } else if (!split_discard(id, err, sizeof err)) {
         push_with(YELLOW "  ✗ not split: %s" RESET, err);
     } else {
         sched_close(orch.sched);
@@ -4144,6 +4178,7 @@ static bool plan_key_wanted(int key) {
     }
     if (key == 'a') return orch_needs_answer();
     if (key == 'r') return review_waiting() >= 0;
+    if (key == 'u' && orch.view == VIEW_BOARD && sched_can_undo(orch.sched)) return true;
     return card_keys_on() && (key == 'm' || key == 'p' || key == 'd' || key == 'u');
 }
 
@@ -4186,11 +4221,24 @@ static void task_key(int key) {
     render_screen();
 }
 
+/* u on the board of a plan that is settled but not done (a task was skipped) */
+static void undo_key(void) {
+    cJSON *sum = sched_summary(orch.sched);
+    const char *f = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(sum, "from"));
+    char from[300];
+    snprintf(from, sizeof from, "%s", f ? f : "");
+    bool merged = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sum, "merged"));
+    cJSON_Delete(sum);
+    card_undo(from, merged);
+    render_screen();
+}
+
 static void plan_key(int key) {
     if (!plan_key_wanted(key)) return;
     if (orch.view == VIEW_TASK && (key == 'd' || key == 'x' || key == 'c')) task_key(key);
     else if (key == 'a') plan_answer();
     else if (key == 'r') review_open();
+    else if (key == 'u' && !card_keys_on()) undo_key();
     else card_key(key);
 }
 
@@ -4283,7 +4331,7 @@ static void resume_drop(Run *run, Plan *p) {
     if (!g_cfg.unsafe && !g_cfg.outside_writes && sandbox_available()) {
         Sched *s = plan_open(run, p, err, sizeof err);
         if (s) {
-            gone = sched_undo(s, err, sizeof err);
+            gone = sched_drop(s, err, sizeof err);
             sched_close(s);
         }
     }
@@ -4332,7 +4380,7 @@ static bool resume_offer(void) {
         int pick = tui_choose_menu(title, body, "What now?", opts, 4, NULL, false);
         free(body);
         if (pick == 1) {
-            char *board = board_full(p, NULL, g_stat.proj_name, cols - 5, -1, NULL);
+            char *board = board_full(p, NULL, g_stat.proj_name, cols - 5, -1, NULL, NULL);
             view_text("Board of the unfinished plan", board);
             free(board);
             continue;
@@ -4355,7 +4403,7 @@ static bool resume_offer(void) {
         } else if (pick == 3) {
             const char *no[] = {"Drop the plan", "No"};
             int sure = tui_choose_menu("⚠ Drop the plan",
-                                       "The plan's run branch and task worktrees are removed. "
+                                       "The plan's run branch and task worktrees, with any changes in them, are removed. "
                                        "What was merged into your branch stays. This cannot be "
                                        "undone.",
                                        "Drop it?", no, 2, "yn", true);

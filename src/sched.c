@@ -36,6 +36,7 @@ typedef struct {
     char snap_base[OID_MAX], snap_tree[OID_MAX];   /* what the parent last saw in the worktree */
     char commit[OID_MAX], tip[OID_MAX]; /* its branch if committed; tip: merge fix against */
     bool stale;                         /* committed under another plan */
+    bool held;                          /* the owner stopped it: only they start it again */
     char onto[OID_MAX];                 /* sent back: the files are changes to this */
     cJSON *verdict;                     /* the last second review, or NULL */
     char unreviewed[OID_MAX];           /* its review was stopped, in this life */
@@ -338,6 +339,9 @@ static void replay_one(Sched *s, const cJSON *ev) {
         s->reverted = true;
     } else if (!strcmp(e, "run_undone") || !strcmp(e, "run_dropped")) {
         s->undone = true;
+    } else if (!strcmp(e, "task_held") || !strcmp(e, "task_unheld")) {
+        PlanTask *t = plan_task(s->plan, id);
+        if (t) s->t[t - s->plan->t].held = !strcmp(e, "task_held");
     } else if (!strcmp(e, "worker")) {
         const cJSON *pid = cJSON_GetObjectItemCaseSensitive(ev, "pid"),
                     *start = cJSON_GetObjectItemCaseSensitive(ev, "start");
@@ -2625,6 +2629,8 @@ bool sched_stop_task(Sched *s, const char *id, char *err, size_t cap) {
         while (waitpid(l->pid, NULL, ok ? 0 : WNOHANG) < 0 && errno == EINTR) {}
         lane_events(s, l);
         lane_clear(l);
+        s->t[i].held = true;
+        record(s, ev_new("task_held", s->plan->t[i].id));
         set_state(s, i, TS_PAUSED, ok ? "stopped by you" : "its processes could not all be stopped");
         engine_tell(s);
         return true;
@@ -2645,6 +2651,10 @@ bool sched_resume_task(Sched *s, const char *id, char *err, size_t cap) {
         snprintf(err, cap, "the run is paused: continue it first");
         return false;
     }
+    if (s->t[i].held) {
+        s->t[i].held = false;
+        record(s, ev_new("task_unheld", s->plan->t[i].id));
+    }
     set_state(s, i, TS_QUEUED, NULL);
     return true;
 }
@@ -2663,7 +2673,7 @@ bool sched_continue(Sched *s) {
     *s->paused = 0;
     if (!run_intact(s) || !record(s, ev_new("continued", NULL))) return false;
     for (int i = 0; i < s->plan->n; i++)
-        if (s->plan->t[i].state == TS_PAUSED) set_state(s, i, TS_QUEUED, NULL);
+        if (s->plan->t[i].state == TS_PAUSED && !s->t[i].held) set_state(s, i, TS_QUEUED, NULL);
     drop_stale(s);
     engine_tell(s);
     return !*s->paused;
@@ -3817,6 +3827,8 @@ static bool revert_merge(Sched *s, char *err, size_t cap) {
     return true;
 }
 
+static bool remove_run_refs(Sched *s, char *err, size_t cap);
+
 static bool undo(Sched *s, bool force, char *err, size_t cap) {
     if (cap) err[0] = 0;
     if (s->undone) snprintf(err, cap, "this run was undone");
@@ -3848,6 +3860,16 @@ static bool undo(Sched *s, bool force, char *err, size_t cap) {
             return false;
         }
     }
+    if (!remove_run_refs(s, err, cap)) return false;
+    s->undone = true;
+    record(s, ev_new("run_undone", NULL));
+    return true;
+}
+
+/* the task worktrees and branches, then the run branch */
+static bool remove_run_refs(Sched *s, char *err, size_t cap) {
+    char run[96];
+    snprintf(run, sizeof run, "refs/heads/%s", s->branch);
     for (int i = 0; i < s->plan->n; i++) {
         const Task *k = &s->t[i];
         if (!k->tree) continue;
@@ -3872,8 +3894,26 @@ static bool undo(Sched *s, bool force, char *err, size_t cap) {
         snprintf(err, cap, "the run branch could not be removed: %.200s", s->giterr);
         return false;
     }
+    return true;
+}
+
+/* the owner drops an unfinished plan: its worktrees and branches go, whatever
+   the state of its tasks (never after a merge: that is an undo) */
+bool sched_drop(Sched *s, char *err, size_t cap) {
+    if (cap) err[0] = 0;
+    char run[96];
+    snprintf(run, sizeof run, "refs/heads/%s", s->branch);
+    if (s->undone) snprintf(err, cap, "this run was undone");
+    else if (*s->merged) snprintf(err, cap, "it is merged: undo it instead");
+    else if (lanes_busy(s)) snprintf(err, cap, "a worker is still running");
+    else if (!refs_record(s)) snprintf(err, cap, "%.200s", s->paused);
+    else if (checked_out(s, run))
+        snprintf(err, cap, "the run branch %s is checked out: switch to another one", s->branch);
+    else if (!programs_still_off(s)) snprintf(err, cap, "%.200s", s->paused);
+    if (*err) return false;
+    if (!remove_run_refs(s, err, cap)) return false;
     s->undone = true;
-    record(s, ev_new("run_undone", NULL));
+    record(s, ev_new("run_dropped", NULL));
     return true;
 }
 
@@ -4157,7 +4197,7 @@ static bool open_run(Sched *s, char *err, size_t cap) {
     }
     if (!*s->paused) run_intact(s);
     for (int i = 0; i < s->plan->n && !*s->paused; i++) {
-        if (s->plan->t[i].state == TS_PAUSED) set_state(s, i, TS_QUEUED, NULL);
+        if (s->plan->t[i].state == TS_PAUSED && !s->t[i].held) set_state(s, i, TS_QUEUED, NULL);
         /* merged, but stopped before its branch went */
         char ref[32];
         task_ref(s, i, ref);
