@@ -10015,6 +10015,25 @@ static void test_sched_ignored_discard(void) {
     sc_done(&c);
 }
 
+/* a worker that cannot write the index must not see a file that setup only touched
+   as changed (git diff-files does not refresh the index in memory) */
+static void test_sched_index_refreshed(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_say("bash", "{\"command\":\"if git diff-files --quiet; then echo clean > a.txt; else echo dirty > a.txt; fi\"}");
+    sc_ends();
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"),
+                "{\"dirs\":[],\"setup\":\"sleep 1; touch base.txt\"}", NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("index: done", sc_drive(&c) == SCHED_DONE);
+            T("index: a touched file is not changed to the worker",
+              !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "clean\n"));
+        }
+    }
+    sc_done(&c);
+}
+
 static void test_sched_discard_dirty(void) {
     Sc c;
     if (!sc_setup(&c)) return;
@@ -10102,6 +10121,7 @@ static void test_sched(void) {
     test_sched_ignored_owner();
     test_sched_ignored_built();
     test_sched_ignored_discard();
+    test_sched_index_refreshed();
     test_sched_undo_force();
     test_sched_discard_died();
 }

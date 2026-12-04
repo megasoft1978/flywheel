@@ -2164,6 +2164,10 @@ static void start_worker(Sched *s, Lane *l, int i) {
     }
     struct stat st;
     l->at = lstat(l->transcript, &st) ? 0 : st.st_size;
+    /* the worker cannot write the index, and git diff-files never refreshes it in
+       memory: a file that was only touched (setup, a checkout) would read as
+       changed for the whole run. The parent refreshes it here. Not fatal. */
+    GIT(s, wt, NULL, "update-index", "-q", "--refresh");
     char *text = brief(s, i, wt, &l->carried);
     bool ok = text && write_state_file(bf, text) && write_state_file(l->steer, "");
     free(text);
