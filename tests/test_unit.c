@@ -9845,6 +9845,79 @@ static void test_sched_discard_died(void) {
 }
 
 /* a failed task's worktree with the owner's hand fixes is not discarded by mistake */
+/* a worktree is not removed with ignored files nobody provisioned (build outputs,
+   the owner's local files); what provisioning made there is ours to remove */
+static void test_sched_ignored_owner(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "printf '*.out\ncache/\n' >> .git/info/exclude");
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "high"),
+                "{\"dirs\":[],\"setup\":\"mkdir -p cache && echo x > cache/f\"}", NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c) && sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_REVIEW) {
+            char err[900] = "", commit[96];
+            T("ignored: setup output is there", wk_file(c.w.proj, ".fw/wt/T1/cache/f"));
+            host(c.w.proj, "echo mine > .fw/wt/T1/build.out");
+            snprintf(commit, sizeof commit, "%s", sched_commit(c.s, "T1"));
+            T("ignored: approved", sched_approve(c.s, "T1", commit, err, sizeof err)
+              && sc_drive(&c) == SCHED_DONE);
+            T("ignored: the worktree stays with the owner's file", wk_file(c.w.proj, ".fw/wt/T1/build.out"));
+            T("ignored: undo refused, naming it", sched_can_undo(c.s) && !sched_undo(c.s, err, sizeof err)
+              && strstr(err, "build.out") && wk_file(c.w.proj, ".fw/wt/T1/build.out")
+              && *git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
+            host(c.w.proj, "rm .fw/wt/T1/build.out");
+            T("ignored: what setup made does not stop it",
+              sched_undo(c.s, err, sizeof err) && !wk_file(c.w.proj, ".fw/wt/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* a task that built something ignored keeps its worktree after the merge */
+static void test_sched_ignored_built(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "echo '*.out' >> .git/info/exclude");
+    sc_say("bash", "{\"command\":\"echo built > build.out\"}");
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("ignored built: done", sc_drive(&c) == SCHED_DONE);
+            T("ignored built: merged", !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "x"));
+            T("ignored built: the build output is not deleted", wk_file(c.w.proj, ".fw/wt/T1/build.out"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* discard of a failed task: the owner's ignored file is asked about, then force */
+static void test_sched_ignored_discard(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "echo '*.out' >> .git/info/exclude");
+    for (int n = 1; n <= 3; n++) {
+        char text[8];
+        snprintf(text, sizeof text, "no%d", n);
+        sc_writes("a.txt", text);
+    }
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "grep ok a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[600] = "";
+            T("ignored discard: the task failed", sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_FAILED);
+            host(c.w.proj, "echo mine > .fw/wt/T1/build.out");
+            T("ignored discard: refused, naming the file", !sched_discard(c.s, "T1", err, sizeof err)
+              && !strncmp(err, SCHED_DIRTY, strlen(SCHED_DIRTY)) && strstr(err, "build.out")
+              && wk_file(c.w.proj, ".fw/wt/T1/build.out"));
+            T("ignored discard: forced", sched_discard_force(c.s, "T1", err, sizeof err)
+              && !wk_file(c.w.proj, ".fw/wt/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
 static void test_sched_discard_dirty(void) {
     Sc c;
     if (!sc_setup(&c)) return;
@@ -9929,6 +10002,9 @@ static void test_sched(void) {
     test_sched_includeif();
     test_sched_undo_kept();
     test_sched_discard_dirty();
+    test_sched_ignored_owner();
+    test_sched_ignored_built();
+    test_sched_ignored_discard();
     test_sched_undo_force();
     test_sched_discard_died();
 }
