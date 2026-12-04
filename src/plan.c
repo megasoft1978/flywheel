@@ -652,7 +652,15 @@ static int runs_dir(const char *root, bool make, char real_root[PATH_MAX], char 
         snprintf(err, cap, "cannot use %s", base);
         return -1;
     }
-    if (fw_path_within(real, &rs)) {
+    /* The owner's home as the project is fine: the state is under
+       ~/.config/flywheel, which the sandbox closes to commands (SBX_SECRETS) and
+       the file tools refuse as a credential store, and the hash names the real
+       directory, so no other project's state is in the way. Any other project
+       that holds it, "/" above all, is refused. */
+    struct stat hs;
+    bool is_home = strcmp(real_root, "/") && !stat(home, &hs) && hs.st_dev == rs.st_dev
+                   && hs.st_ino == rs.st_ino;
+    if (!is_home && fw_path_within(real, &rs)) {
         snprintf(err, cap, "run state would be inside the project, where the model can write it");
         return -1;
     }

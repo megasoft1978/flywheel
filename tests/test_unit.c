@@ -6242,7 +6242,27 @@ static void test_run_state(void) {
     T("moved", !rename(path, other) && !symlink(other, path));
     T("linked runs dir refused", !run_create(root, err, sizeof err));
     unlink(path);
-    T("state inside the project refused", !run_create(home, err, sizeof err) &&
+    snprintf(path, sizeof path, "%s/.config", home);
+    T("state inside the project refused", !run_create(path, err, sizeof err) &&
+      strstr(err, "inside the project"));
+    T("the root as the project is refused", !run_create("/", err, sizeof err) &&
+      strstr(err, "inside the project"));
+    /* HOME itself is allowed: its state is under .config/flywheel, which commands cannot reach */
+    Run *hr = run_create(home, err, sizeof err);
+    T("the home as the project", hr && strstr(run_dir(hr), "/.config/flywheel/runs/"));
+    if (hr) {
+        char hid[64];
+        snprintf(hid, sizeof hid, "%s", run_id(hr));
+        run_close(hr);
+        hr = run_open(home, hid, err, sizeof err);
+        T("home project: the run opens again", hr != NULL);
+        run_close(hr);
+    }
+    /* a project that is a parent of HOME holds the state too */
+    char up[1200];
+    snprintf(up, sizeof up, "%s", home);
+    *strrchr(up, '/') = 0;
+    T("a parent of the home is refused", !run_create(up, err, sizeof err) &&
       strstr(err, "inside the project"));
 
 out:
