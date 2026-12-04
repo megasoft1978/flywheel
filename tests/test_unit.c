@@ -6242,7 +6242,27 @@ static void test_run_state(void) {
     T("moved", !rename(path, other) && !symlink(other, path));
     T("linked runs dir refused", !run_create(root, err, sizeof err));
     unlink(path);
-    T("state inside the project refused", !run_create(home, err, sizeof err) &&
+    snprintf(path, sizeof path, "%s/.config", home);
+    T("state inside the project refused", !run_create(path, err, sizeof err) &&
+      strstr(err, "inside the project"));
+    T("the root as the project is refused", !run_create("/", err, sizeof err) &&
+      strstr(err, "inside the project"));
+    /* HOME itself is allowed: its state is under .config/flywheel, which commands cannot reach */
+    Run *hr = run_create(home, err, sizeof err);
+    T("the home as the project", hr && strstr(run_dir(hr), "/.config/flywheel/runs/"));
+    if (hr) {
+        char hid[64];
+        snprintf(hid, sizeof hid, "%s", run_id(hr));
+        run_close(hr);
+        hr = run_open(home, hid, err, sizeof err);
+        T("home project: the run opens again", hr != NULL);
+        run_close(hr);
+    }
+    /* a project that is a parent of HOME holds the state too */
+    char up[1200];
+    snprintf(up, sizeof up, "%s", home);
+    *strrchr(up, '/') = 0;
+    T("a parent of the home is refused", !run_create(up, err, sizeof err) &&
       strstr(err, "inside the project"));
 
 out:
@@ -6252,6 +6272,83 @@ out:
     g_cfg.cwd = cwd;
     snprintf(path, sizeof path, "rm -rf '%s' '%s'", home, root);   /* our own temp dirs */
     T("cleanup", !system(path));
+}
+
+/* a read of the run state that fails, or ends early, is an error: never a
+   shorter state that parses */
+static int rd_mode, rd_calls;
+static ssize_t rd_hook(int fd, void *buf, size_t n) {
+    int call = rd_calls++;
+    if (rd_mode == 1) { errno = EIO; return -1; }                 /* a read error */
+    if (rd_mode == 2) return call ? 0 : read(fd, buf, n / 2);     /* half, then the end */
+    if (rd_mode == 3 && !call) { errno = EINTR; return -1; }      /* interrupted: tried again */
+    return read(fd, buf, n);
+}
+
+static void test_run_state_reads(void) {
+    char home[] = "/tmp/fwrdhomeXXXXXX", root[] = "/tmp/fwrdprojXXXXXX";
+    char err[300];
+    if (!mkdtemp(home) || !mkdtemp(root)) { T("mkdtemp", false); return; }
+    char *was = str_dup(getenv("HOME")), *cwd = g_cfg.cwd;
+    setenv("HOME", home, 1);
+    g_cfg.cwd = str_dup(root);
+    Run *r = run_create(root, err, sizeof err);
+    Plan *p = plan_parse(PLAN(PT("T1", "a", "") "," PT("T2", "b", "")), root, err, sizeof err);
+    if (!r || !p || !run_save_plan(r, p) || !run_approve(r, p)) {
+        T("reads: set up", false);
+        goto out;
+    }
+    cJSON *doc = cJSON_Parse("{\"text\":\"goal\"}");
+    T("reads: goal written", run_write_json(r, "goal.json", doc));
+    cJSON_Delete(doc);
+    T("reads: every way works at first", run_load_plan(r, err, sizeof err) != NULL);
+    plan_read_fn = rd_hook;
+
+    rd_mode = 1;
+    rd_calls = 0;
+    Plan *q = run_load_plan(r, err, sizeof err);
+    T("reads: a read error is an error", !q && strstr(err, "cannot read plan.json") &&
+      strstr(err, strerror(EIO)));
+    cJSON *all = run_events(r, err, sizeof err);
+    T("reads: events with a read error are not an empty run", !all && strstr(err, "cannot read events.jsonl"));
+    cJSON_Delete(all);
+    T("reads: json with a read error", !run_read_json(r, "goal.json"));
+    T("reads: approval with a read error is not approval", !run_approved(r, p));
+
+    rd_mode = 2;
+    rd_calls = 0;
+    q = run_load_plan(r, err, sizeof err);
+    T("reads: a short read is an error", !q && strstr(err, "cannot read plan.json"));
+    rd_calls = 0;
+    all = run_events(r, err, sizeof err);
+    T("reads: short events are an error", !all && err[0]);
+    cJSON_Delete(all);
+    rd_calls = 0;
+    T("reads: a short json is none", !run_read_json(r, "goal.json"));
+    rd_calls = 0;
+    T("reads: a short approval is none", !run_approved(r, p));
+
+    rd_mode = 3;
+    rd_calls = 0;
+    q = run_load_plan(r, err, sizeof err);
+    T("reads: an interrupted read is tried again", q && q->n == 2);
+    plan_free(q);
+    rd_mode = 0;
+    plan_read_fn = read;
+    q = run_load_plan(r, err, sizeof err);
+    T("reads: and all is as before", q && q->n == 2 && run_approved(r, q));
+    plan_free(q);
+out:
+    plan_read_fn = read;
+    plan_free(p);
+    run_close(r);
+    setenv("HOME", was, 1);
+    free(was);
+    free(g_cfg.cwd);
+    g_cfg.cwd = cwd;
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", home, root);   /* our own temp dirs */
+    T("cleanup", !system(cmd));
 }
 
 /* ---------- planner.c and the read-only tools ---------- */
@@ -7124,6 +7221,120 @@ static void test_worker_prefix(void) {
     free(sent);
     free(a);
     free(b);
+    wk_done(&w);
+}
+
+/* a worker's project instructions come from the commit the run started at, not
+   from files it can change in its worktree */
+static void test_worker_start_at(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    host(w.proj, "echo ORIGINAL-RULES > AGENTS.md && git add AGENTS.md && git commit -qm rules");
+    char oid[80];
+    snprintf(oid, sizeof oid, "%s", git_says(w.proj, "rev-parse HEAD"));
+    oid[strcspn(oid, "\n")] = 0;
+    host(w.proj, "rm AGENTS.md && ln -s LINKTARGET-X AGENTS.md && git add -A . && git commit -qm link");
+    char linked[80];
+    snprintf(linked, sizeof linked, "%s", git_says(w.proj, "rev-parse HEAD"));
+    linked[strcspn(linked, "\n")] = 0;
+    /* the task worktree was made earlier: what is in it now is the worker's to change */
+    put(under(w.wt, "AGENTS.md"), "TAMPERED-RULES\n");
+    put(under(w.wt, ".flywheel.md"), "TAMPERED-FLY\n");
+
+    char *const at[] = {"-T", "1", "--start-at", oid, NULL};
+    cJSON_Delete(wk_run(&w, at));
+    char *sent = slurp(w.dump);
+    T("start-at: instructions of the start commit", sent && strstr(sent, "ORIGINAL-RULES") &&
+      strstr(sent, "Project instructions"));
+    T("start-at: nothing of the worktree's own files", sent && !strstr(sent, "TAMPERED"));
+    free(sent);
+    char *const none[] = {"-T", "1", NULL};
+    cJSON_Delete(wk_run(&w, none));
+    sent = slurp(w.dump);
+    T("start-at: without it a worker reads none", sent && !strstr(sent, "TAMPERED") &&
+      !strstr(sent, "ORIGINAL-RULES") && !strstr(sent, "Project instructions"));
+    free(sent);
+    char *const lk[] = {"-T", "1", "--start-at", linked, NULL};
+    cJSON_Delete(wk_run(&w, lk));
+    sent = slurp(w.dump);
+    T("start-at: a link in the commit is not read", sent && !strstr(sent, "LINKTARGET-X") &&
+      !strstr(sent, "TAMPERED") && !strstr(sent, "Project instructions"));
+    free(sent);
+    char *const gone[] = {"-T", "1", "--start-at", "0123456789012345678901234567890123456789", NULL};
+    cJSON_Delete(wk_run(&w, gone));
+    sent = slurp(w.dump);
+    T("start-at: an unknown commit gives none", sent && !strstr(sent, "TAMPERED") &&
+      !strstr(sent, "Project instructions"));
+    free(sent);
+    char *bad[] = {"flywheel", "--worker", "--start-at", "main", NULL};
+    run_flywheel(false, bad);
+    T("start-at: a name is not a commit id", run_status == 2);
+    char *loose[] = {"flywheel", "--start-at", oid, "hi", NULL};
+    run_flywheel(false, loose);
+    T("start-at: only with --worker", run_status != 0);
+    wk_done(&w);
+}
+
+/* --allow-localhost: the sandbox lets a command reach this machine's loopback, and only then */
+static void test_localhost_net(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    if (g_cfg.unsafe || !sandbox_available()) { T("localhost: no sandbox, skipped", true); wk_done(&w); return; }
+    in_dir(w.proj);
+    pid_t srv = serve(reply_wk);
+    const char *colon = strrchr(g_cfg.endpoint, ':');
+    char cmd[200];
+    snprintf(cmd, sizeof cmd, "/usr/bin/nc -z -w 2 127.0.0.1 %d", colon ? atoi(colon + 1) : 0);
+    int code = -1;
+    free(run_bash_status(cmd, w.proj, 30, &code));
+    T("localhost: off by default", code != 0);
+    g_cfg.localhost_net = true;
+    free(run_bash_status(cmd, w.proj, 30, &code));
+    T("localhost: reachable with the flag", code == 0);
+    free(run_bash_status("/usr/bin/nc -z -w 2 192.0.2.1 80", w.proj, 30, &code));
+    T("localhost: another host is not", code != 0);
+    g_cfg.localhost_net = false;
+    free(run_bash_status(cmd, w.proj, 30, &code));
+    T("localhost: and off again", code != 0);
+    stop(srv);
+    wk_done(&w);
+}
+
+/* --max-tokens and FW_MAX_TOKENS: what the request carries */
+static void test_max_tokens(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    char *const one[] = {"-T", "1", NULL};
+    cJSON_Delete(wk_run(&w, one));
+    char *sent = slurp(w.dump);
+    T("max tokens: 12000 by default", sent && strstr(sent, "\"max_tokens\":12000"));
+    free(sent);
+    char *const flag[] = {"-T", "1", "--max-tokens", "345", NULL};
+    cJSON_Delete(wk_run(&w, flag));
+    sent = slurp(w.dump);
+    T("max tokens: the flag", sent && strstr(sent, "\"max_tokens\":345"));
+    free(sent);
+    setenv("FW_MAX_TOKENS", "777", 1);
+    cJSON_Delete(wk_run(&w, one));
+    sent = slurp(w.dump);
+    T("max tokens: the environment", sent && strstr(sent, "\"max_tokens\":777"));
+    free(sent);
+    cJSON_Delete(wk_run(&w, flag));
+    sent = slurp(w.dump);
+    T("max tokens: the flag wins", sent && strstr(sent, "\"max_tokens\":345"));
+    free(sent);
+    static const char *const bad[] = {"0", "-5", "abc", "12x", "1000001", ""};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        char *av[] = {"flywheel", "--max-tokens", (char *)bad[i], "hi", NULL};
+        unsetenv("FW_MAX_TOKENS");
+        run_flywheel(false, av);
+        T("max tokens: a bad value is refused", run_status == 2);
+    }
+    setenv("FW_MAX_TOKENS", "zero", 1);
+    char *av[] = {"flywheel", "hi", NULL};
+    run_flywheel(false, av);
+    T("max tokens: a bad environment value", run_status == 2);
+    unsetenv("FW_MAX_TOKENS");
     wk_done(&w);
 }
 
@@ -9794,6 +10005,98 @@ static void test_sched_discard_died(void) {
 }
 
 /* a failed task's worktree with the owner's hand fixes is not discarded by mistake */
+/* a worktree is not removed with ignored files nobody provisioned (build outputs,
+   the owner's local files); what provisioning made there is ours to remove */
+static void test_sched_ignored_owner(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "printf '*.out\ncache/\n' >> .git/info/exclude");
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "high"),
+                "{\"dirs\":[],\"setup\":\"mkdir -p cache && echo x > cache/f\"}", NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c) && sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_REVIEW) {
+            char err[900] = "", commit[96];
+            T("ignored: setup output is there", wk_file(c.w.proj, ".fw/wt/T1/cache/f"));
+            host(c.w.proj, "echo mine > .fw/wt/T1/build.out");
+            snprintf(commit, sizeof commit, "%s", sched_commit(c.s, "T1"));
+            T("ignored: approved", sched_approve(c.s, "T1", commit, err, sizeof err)
+              && sc_drive(&c) == SCHED_DONE);
+            T("ignored: the worktree stays with the owner's file", wk_file(c.w.proj, ".fw/wt/T1/build.out"));
+            T("ignored: undo refused, naming it", sched_can_undo(c.s) && !sched_undo(c.s, err, sizeof err)
+              && strstr(err, "build.out") && wk_file(c.w.proj, ".fw/wt/T1/build.out")
+              && *git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
+            host(c.w.proj, "rm .fw/wt/T1/build.out");
+            T("ignored: what setup made does not stop it",
+              sched_undo(c.s, err, sizeof err) && !wk_file(c.w.proj, ".fw/wt/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* a task that built something ignored keeps its worktree after the merge */
+static void test_sched_ignored_built(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "echo '*.out' >> .git/info/exclude");
+    sc_say("bash", "{\"command\":\"echo built > build.out\"}");
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("ignored built: done", sc_drive(&c) == SCHED_DONE);
+            T("ignored built: merged", !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "x"));
+            T("ignored built: the build output is not deleted", wk_file(c.w.proj, ".fw/wt/T1/build.out"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* discard of a failed task: the owner's ignored file is asked about, then force */
+static void test_sched_ignored_discard(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "echo '*.out' >> .git/info/exclude");
+    for (int n = 1; n <= 3; n++) {
+        char text[8];
+        snprintf(text, sizeof text, "no%d", n);
+        sc_writes("a.txt", text);
+    }
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "grep ok a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[600] = "";
+            T("ignored discard: the task failed", sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_FAILED);
+            host(c.w.proj, "echo mine > .fw/wt/T1/build.out");
+            T("ignored discard: refused, naming the file", !sched_discard(c.s, "T1", err, sizeof err)
+              && !strncmp(err, SCHED_DIRTY, strlen(SCHED_DIRTY)) && strstr(err, "build.out")
+              && wk_file(c.w.proj, ".fw/wt/T1/build.out"));
+            T("ignored discard: forced", sched_discard_force(c.s, "T1", err, sizeof err)
+              && !wk_file(c.w.proj, ".fw/wt/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* a worker that cannot write the index must not see a file that setup only touched
+   as changed (git diff-files does not refresh the index in memory) */
+static void test_sched_index_refreshed(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_say("bash", "{\"command\":\"if git diff-files --quiet; then echo clean > a.txt; else echo dirty > a.txt; fi\"}");
+    sc_ends();
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"),
+                "{\"dirs\":[],\"setup\":\"sleep 1; touch base.txt\"}", NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("index: done", sc_drive(&c) == SCHED_DONE);
+            T("index: a touched file is not changed to the worker",
+              !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "clean\n"));
+        }
+    }
+    sc_done(&c);
+}
+
 static void test_sched_discard_dirty(void) {
     Sc c;
     if (!sc_setup(&c)) return;
@@ -9878,6 +10181,10 @@ static void test_sched(void) {
     test_sched_includeif();
     test_sched_undo_kept();
     test_sched_discard_dirty();
+    test_sched_ignored_owner();
+    test_sched_ignored_built();
+    test_sched_ignored_discard();
+    test_sched_index_refreshed();
     test_sched_undo_force();
     test_sched_discard_died();
 }
@@ -10057,6 +10364,7 @@ int main(int argc, char **argv) {
     test_unicode_stores();
     test_keeps_user_files();
     test_plan_parse();
+    test_run_state_reads();
     test_plan_paths();
     test_run_state();
     test_worker_events_read();
@@ -10096,6 +10404,9 @@ int main(int argc, char **argv) {
         test_worker_refusals();
         test_worker_run();
         test_worker_prefix();
+        test_worker_start_at();
+        test_localhost_net();
+        test_max_tokens();
         test_worker_questions();
         test_worker_steer();
         test_worker_stop();

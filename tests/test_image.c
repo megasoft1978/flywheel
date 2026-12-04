@@ -645,7 +645,7 @@ static void stub(int ls, int mode, const char *logf) {
     }
 }
 
-typedef struct { int code; char out[16384], err[4096], log[1 << 18]; } Run;
+typedef struct { int code; char out[16384], err[4096], log[1 << 18]; } Exec;
 
 static void slurp(const char *name, char *buf, size_t cap) {
     char p[800];
@@ -658,7 +658,7 @@ static void slurp(const char *name, char *buf, size_t cap) {
 
 /* run the binary against the stub; extra is a NULL-terminated argument list,
    input (may be NULL) is piped to stdin */
-static bool run_bin(const char *bin, int mode, const char *const *extra, const char *input, Run *r) {
+static bool run_bin(const char *bin, int mode, const char *const *extra, const char *input, Exec *r) {
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t al = sizeof a;
@@ -708,7 +708,7 @@ static bool run_bin(const char *bin, int mode, const char *const *extra, const c
 static void test_oneshot(void) {
     const char *bin = getenv("FW_BIN");
     if (!bin) { printf("SKIP one-shot image test: FW_BIN not set\n"); return; }
-    static Run r;
+    static Exec r;
     put("shot.png", TINY, sizeof TINY);
     put("bad.png", "not an image", 12);
 

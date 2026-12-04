@@ -39,6 +39,9 @@ typedef struct {
     char *effort;        /* with a role; NULL: the profile's default */
     bool  worker;        /* --worker: one task of a plan (worker.c) */
     bool  resumed;       /* --resumed: the worker's earlier edits are there */
+    char *start_at;      /* --start-at: the commit a worker reads project instructions from */
+    int   max_tokens;    /* --max-tokens, FW_MAX_TOKENS: output tokens per reply, 0 = 12000 */
+    bool  localhost_net; /* --allow-localhost only: sandboxed commands may use the loopback */
     bool  strict_box;    /* workers and gates: git data read-only, sandbox required,
                             nothing outlives a command (a worker: its run) */
 } Cfg;
@@ -320,6 +323,7 @@ const char *plan_schema(void);    /* JSON schema for the server */
 /* json is untrusted. root (the project) also checks its paths on disk; NULL
    skips that. NULL with err saying why */
 Plan *plan_parse(const char *json, const char *root, char *err, size_t cap);
+extern ssize_t (*plan_read_fn)(int, void *, size_t);   /* run state reads; tests replace it */
 char *plan_json(const Plan *);    /* canonical, without runtime fields; malloc'd */
 bool  plan_hash(const Plan *, char out[65]);  /* SHA-256 of plan_json */
 void  plan_free(Plan *);

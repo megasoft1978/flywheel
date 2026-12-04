@@ -44,6 +44,7 @@ typedef struct {
     char *why, *failure, *review;       /* review: why the commit waits for one */
     cJSON *question;                    /* open, or NULL */
     cJSON *answers;                     /* [{"question","answer"}] */
+    cJSON *pign;                        /* ignored entries there when provisioned, or NULL */
 } Task;
 
 typedef struct { int id; char task[8]; char *text; bool done, review; } Steer;
@@ -108,6 +109,7 @@ struct Sched {
     bool reverted, undone;
     char handed[PATH_MAX];      /* sched_hand_over's answer */
     char giterr[400];
+    char foreign[300];          /* wt_foreign: the first ignored file nobody provisioned */
 };
 
 static void pause_run(Sched *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -299,6 +301,8 @@ static void tree_keep(Task *k) {
     k->onto[0] = 0;
     k->stale = false;
     set_str(&k->review, NULL);
+    cJSON_Delete(k->pign);
+    k->pign = NULL;
 }
 
 static void commit_drop(Task *k) {
@@ -373,6 +377,8 @@ static void replay_one(Sched *s, const cJSON *ev) {
     else if (!strcmp(e, "task_base")) {
         set_oid(k->base, str_of(ev, "base"));
         set_oid(k->ptree, str_of(ev, "ptree"));
+        cJSON_Delete(k->pign);
+        k->pign = cJSON_Duplicate(cJSON_GetObjectItemCaseSensitive(ev, "ignored"), true);
     } else if (!strcmp(e, "task_commit")) {
         commit_keep(k, str_of(ev, "commit"), str_of(ev, "review"));
         k->stale = strcmp(str_of(ev, "plan"), s->hash) != 0;
@@ -1337,6 +1343,68 @@ static void attempt_failed(Sched *s, int i, const char *why) {
     free(text);
 }
 
+/* ---- ignored files ----
+   A worktree is removed with everything git ignores in it: build outputs, and
+   anything the owner put there. The snapshot never sees those, so they are
+   checked here. What provisioning put there (the approved directories, and what
+   was ignored when it was over) is ours to delete; any other ignored file is
+   not, and the worktree stays. */
+
+#define IGNORED_MAX 200   /* entries recorded at provisioning; more are not trusted */
+
+/* the ignored entries of wt: files, or a directory (trailing /) that holds
+   nothing else. NULL: the list could not be made */
+static cJSON *wt_ignored(Sched *s, const char *wt) {
+    char *list = NULL;
+    size_t len = 0;
+    if (GITX(s, wt, NULL, NULL, &list, &len, "ls-files", "-z", "--others", "--ignored",
+             "--exclude-standard", "--directory") || !list) {
+        free(list);
+        return NULL;
+    }
+    cJSON *all = cJSON_CreateArray();
+    for (size_t at = 0; all && at < len; at += strlen(list + at) + 1)
+        if (list[at]) cJSON_AddItemToArray(all, cJSON_CreateString(list + at));
+    free(list);
+    return all;
+}
+
+static bool entry_under(const char *entry, const char *dir) {
+    size_t n = strlen(dir);
+    while (n > 1 && dir[n - 1] == '/') n--;
+    return !strncmp(entry, dir, n) && (entry[n] == '/' || !entry[n]);
+}
+
+/* how many ignored entries of the task's worktree nobody provisioned; the first
+   goes to s->foreign. -1: they cannot be listed, which counts as some */
+static int wt_foreign(Sched *s, int i, const char *wt) {
+    const Task *k = &s->t[i];
+    *s->foreign = 0;
+    cJSON *all = wt_ignored(s, wt);
+    if (!all) {
+        snprintf(s->foreign, sizeof s->foreign, "ignored files could not be listed");
+        return -1;
+    }
+    int n = 0;
+    const cJSON *e;
+    cJSON_ArrayForEach(e, all) {
+        const char *entry = e->valuestring;
+        bool ours = false;
+        for (int d = 0; !ours && d < s->plan->ndirs; d++) ours = entry_under(entry, s->plan->dirs[d]);
+        const cJSON *p;
+        cJSON_ArrayForEach(p, k->pign) {
+            if (ours || !cJSON_IsString(p)) continue;
+            size_t pn = strlen(p->valuestring);
+            ours = !strcmp(entry, p->valuestring)
+                   || (pn && p->valuestring[pn - 1] == '/' && !strncmp(entry, p->valuestring, pn));
+        }
+        if (ours) continue;
+        if (!n++) snprintf(s->foreign, sizeof s->foreign, "%.250s", entry);
+    }
+    cJSON_Delete(all);
+    return n;
+}
+
 /* the task's worktree holds its commit and nothing else but what provisioning
    left there: removing it loses nothing */
 static bool wt_clean(Sched *s, int i, const char *wt, const char *ref) {
@@ -1350,7 +1418,8 @@ static bool wt_clean(Sched *s, int i, const char *wt, const char *ref) {
            && !snapshot(s, wt, k->commit, &s->plan->t[i], now)
            && drop_provisioned(s, k->base, k->ptree, k->commit, now)
            && LINE(s, s->root, want, sizeof want, "rev-parse", "--verify", "-q", spec)
-           && !strcmp(now, want);
+           && !strcmp(now, want)
+           && !wt_foreign(s, i, wt);
 }
 
 /* the worktree holds what the parent last saw there (a worker's work, or
@@ -1364,10 +1433,10 @@ static bool wt_untouched(Sched *s, int i) {
     const char *base = *k->snap_base ? k->snap_base : k->base;
     if (snapshot(s, wt, base, &s->plan->t[i], now)
         || (*k->ptree && !drop_provisioned(s, k->base, k->ptree, base, now))) return false;
-    if (*k->snap_tree) return !strcmp(now, k->snap_tree);
+    if (*k->snap_tree) return !strcmp(now, k->snap_tree) && !wt_foreign(s, i, wt);
     snprintf(spec, sizeof spec, "%s^{tree}", base);
     return LINE(s, s->root, want, sizeof want, "rev-parse", "--verify", "-q", spec)
-           && !strcmp(now, want);
+           && !strcmp(now, want) && !wt_foreign(s, i, wt);
 }
 
 static void task_done(Sched *s, int i) {
@@ -1377,7 +1446,12 @@ static void task_done(Sched *s, int i) {
     if (!task_wt(s, i, wt)) return;
     struct stat st;
     if (!lstat(wt, &st) && !wt_clean(s, i, wt, ref)) {
-        status(s, "a merged task's worktree has other changes: kept");
+        char note[400];
+        if (*s->foreign)
+            snprintf(note, sizeof note, "a merged task's worktree is kept: it holds ignored files "
+                     "nobody provisioned (%.250s)", s->foreign);
+        else snprintf(note, sizeof note, "a merged task's worktree has other changes: kept");
+        status(s, note);
         return;
     }
     remove_checkout(s, wt);
@@ -2090,15 +2164,22 @@ static void start_worker(Sched *s, Lane *l, int i) {
     }
     struct stat st;
     l->at = lstat(l->transcript, &st) ? 0 : st.st_size;
+    /* the worker cannot write the index, and git diff-files never refreshes it in
+       memory: a file that was only touched (setup, a checkout) would read as
+       changed for the whole run. The parent refreshes it here. Not fatal. */
+    GIT(s, wt, NULL, "update-index", "-q", "--refresh");
     char *text = brief(s, i, wt, &l->carried);
     bool ok = text && write_state_file(bf, text) && write_state_file(l->steer, "");
     free(text);
 
     char turns[16], wall[16], cmd[16];
-    const char *argv[32];
+    const char *argv[40];
     int n = 0;
     argv[n++] = s->bin;
     argv[n++] = "--worker";
+    /* its project instructions come from here, not from what it can edit */
+    argv[n++] = "--start-at";
+    argv[n++] = s->start_at;
     argv[n++] = "-C";
     argv[n++] = wt;
     argv[n++] = "-f";
@@ -2123,6 +2204,13 @@ static void start_worker(Sched *s, Lane *l, int i) {
         }
     argv[n++] = "--role";
     argv[n++] = "worker";
+    char maxtok[16];
+    if (g_cfg.max_tokens > 0) {
+        snprintf(maxtok, sizeof maxtok, "%d", g_cfg.max_tokens);
+        argv[n++] = "--max-tokens";
+        argv[n++] = maxtok;
+    }
+    if (g_cfg.localhost_net) argv[n++] = "--allow-localhost";
     if (g_cfg.endpoint_flag) {
         argv[n++] = "-e";
         argv[n++] = g_cfg.endpoint;
@@ -2239,6 +2327,13 @@ static bool make_worktree(Sched *s, int i) {
     cJSON *ev = ev_new("task_base", t->id);
     cJSON_AddStringToObject(ev, "base", tip);
     cJSON_AddStringToObject(ev, "ptree", ptree);
+    /* what git ignores there now is ours: setup made it. Too many to list: none is */
+    cJSON *ign = wt_ignored(s, wt);
+    if (ign && cJSON_GetArraySize(ign) <= IGNORED_MAX) {
+        cJSON_Delete(k->pign);
+        k->pign = cJSON_Duplicate(ign, true);
+        cJSON_AddItemToObject(ev, "ignored", ign);
+    } else cJSON_Delete(ign);
     return record(s, ev) && task_refs_ok(s, i);
 }
 
@@ -3221,7 +3316,10 @@ static bool discard(Sched *s, const char *id, bool force, char *err, size_t cap)
     if (!task_still(s, i, err, cap)) return false;
     Task *k = &s->t[i];
     if (k->tree && !force && !wt_untouched(s, i)) {
-        snprintf(err, cap, SCHED_DIRTY " since the parent last looked: they may be yours");
+        if (*s->foreign)
+            snprintf(err, cap, SCHED_DIRTY ": ignored files nobody provisioned, they may be yours (%.250s)",
+                     s->foreign);
+        else snprintf(err, cap, SCHED_DIRTY " since the parent last looked: they may be yours");
         return false;
     }
     if (k->tree) {
@@ -3855,8 +3953,9 @@ static bool undo(Sched *s, bool force, char *err, size_t cap) {
         if (!s->t[i].tree || !task_wt(s, i, wt) || lstat(wt, &st)) continue;
         bool done = s->plan->t[i].state == TS_DONE;
         if (!force && (done ? !wt_clean(s, i, wt, ref) : !wt_untouched(s, i))) {
-            snprintf(err, cap, "%s: its worktree %.300s has changes of yours: move them, then undo",
-                     s->plan->t[i].id, wt);
+            snprintf(err, cap, "%s: its worktree %.300s has changes of yours%s%.200s%s: move them, then undo",
+                     s->plan->t[i].id, wt, *s->foreign ? " (ignored: " : "", s->foreign,
+                     *s->foreign ? ")" : "");
             return false;
         }
     }
@@ -3936,6 +4035,7 @@ void sched_close(Sched *s) {
         cJSON_Delete(k->verdict);
         cJSON_Delete(k->question);
         cJSON_Delete(k->answers);
+        cJSON_Delete(k->pign);
     }
     for (int i = 0; i < s->nover; i++) free(s->over[i]);
     for (int i = 0; i < s->nfilters; i++) free(s->filters[i]);

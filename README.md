@@ -55,7 +55,8 @@ flywheel setup                # engine + model
 ```
 
 Options: `-C DIR` working directory, `-m MODEL`, `-e URL` endpoint, `--unsafe`, `--version`,
-`--help` (`--help all` lists more). Images: drag a file in, type its path (`./shot.png`, not a bare
+`--help` (`--help all` lists more). `--max-tokens N` (or `FW_MAX_TOKENS`) sets the most tokens the model
+may write in one reply; the default is 12000. Images: drag a file in, type its path (`./shot.png`, not a bare
 name) or URL, or paste the clipboard's with `^V` or `/paste`; click one to preview it
 ([details](docs/advanced.md#images)).
 
@@ -115,6 +116,12 @@ Everything you can read outside your home directory stays readable and can reach
 Start flywheel in a project directory, not in your home directory. `--unsafe` turns off the sandbox
 (on macOS too) and environment filtering; where there is no sandbox, one-shot and `bench` refuse to
 run without it.
+
+`--allow-localhost` (command line only, off by default) lets sandboxed commands use this machine's
+own network addresses (`127.0.0.1`, `::1`), for a test that starts a local server or talks to a
+database. It grants no other host and no unix socket (Docker, ssh-agent). It applies to every sandboxed
+command, plans' workers and gates included, so any service listening on the machine, the model
+server too, is then open to them. macOS only: where there is no sandbox there is nothing to open.
 [Full safety page](docs/safety.md): every rule, exception and known gap.
 
 ## Limits

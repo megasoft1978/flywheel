@@ -558,7 +558,7 @@ ChatResp *chat_ask(Msgs *msgs, StreamCb *cb, const ChatAsk *ask) {
     if (!ask) cJSON_AddItemToObject(body, "tools", builtin_tools());
     else if (cJSON_GetArraySize(ask->tools))
         cJSON_AddItemToObject(body, "tools", cJSON_Duplicate(ask->tools, 1));
-    cJSON_AddNumberToObject(body, "max_tokens", MAX_TOKENS);
+    cJSON_AddNumberToObject(body, "max_tokens", g_cfg.max_tokens > 0 ? g_cfg.max_tokens : MAX_TOKENS);
     const ModelProfile *prof = g_cfg.role ? model_profile(g_cfg.model) : NULL;
     if (prof) {
         profile_request(prof, g_cfg.effort, body);
