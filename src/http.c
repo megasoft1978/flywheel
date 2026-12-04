@@ -324,14 +324,8 @@ static bool no_server(CURLcode rc) {
 #define LOOP_TOP_P 0.95
 #define LOOP_PENALTY 0.25
 
-ChatResp *chat(Msgs *msgs, StreamCb *cb) {
-    http_unreachable = false;
-    char url[512];
-    snprintf(url, sizeof url, "%s/chat/completions", g_cfg.endpoint);
-
-    cJSON *body = cJSON_CreateObject();
-    cJSON_AddStringToObject(body, "model", g_cfg.model);
-    cJSON_AddItemToObject(body, "messages", msgs_to_json(msgs));
+/* the tools of chat(): bash, write_file, edit_file */
+static cJSON *builtin_tools(void) {
     cJSON *tools = cJSON_CreateArray();
     cJSON *tool = cJSON_CreateObject();
     cJSON_AddStringToObject(tool, "type", "function");
@@ -413,7 +407,22 @@ ChatResp *chat(Msgs *msgs, StreamCb *cb) {
     cJSON_AddItemToObject(te, "function", fe);
     cJSON_AddItemToArray(tools, te);
 
-    cJSON_AddItemToObject(body, "tools", tools);
+    return tools;
+}
+
+ChatResp *chat(Msgs *msgs, StreamCb *cb) { return chat_ask(msgs, cb, NULL); }
+
+ChatResp *chat_ask(Msgs *msgs, StreamCb *cb, const ChatAsk *ask) {
+    http_unreachable = false;
+    char url[512];
+    snprintf(url, sizeof url, "%s/chat/completions", g_cfg.endpoint);
+
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "model", g_cfg.model);
+    cJSON_AddItemToObject(body, "messages", msgs_to_json(msgs));
+    if (!ask) cJSON_AddItemToObject(body, "tools", builtin_tools());
+    else if (cJSON_GetArraySize(ask->tools))
+        cJSON_AddItemToObject(body, "tools", cJSON_Duplicate(ask->tools, 1));
     cJSON_AddNumberToObject(body, "max_tokens", MAX_TOKENS);
     const ModelProfile *prof = g_cfg.role ? model_profile(g_cfg.model) : NULL;
     if (prof) {
@@ -430,6 +439,16 @@ ChatResp *chat(Msgs *msgs, StreamCb *cb) {
             cJSON_AddNumberToObject(body, "top_p", LOOP_TOP_P);
             cJSON_AddNumberToObject(body, "presence_penalty", LOOP_PENALTY);
         }
+    }
+    if (ask && ask->schema) {
+        cJSON *schema = cJSON_Parse(ask->schema);
+        if (!schema) { cJSON_Delete(body); return chat_failed("bad response schema"); }
+        cJSON *rf = cJSON_AddObjectToObject(body, "response_format");
+        cJSON_AddStringToObject(rf, "type", "json_schema");
+        cJSON *js = cJSON_AddObjectToObject(rf, "json_schema");
+        cJSON_AddStringToObject(js, "name", ask->schema_name ? ask->schema_name : "reply");
+        cJSON_AddTrueToObject(js, "strict");
+        cJSON_AddItemToObject(js, "schema", schema);
     }
     if (cb && cb->stream) {
         cJSON_AddTrueToObject(body, "stream");

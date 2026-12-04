@@ -536,6 +536,7 @@ struct Run {
 };
 
 const char *run_id(const Run *r) { return r->id; }
+const char *run_root(const Run *r) { return r->root; }
 const char *run_dir(const Run *r) { return r->path; }
 
 /* a directory of ours below dfd, never through a link */

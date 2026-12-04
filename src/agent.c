@@ -14,6 +14,13 @@ static void event(Ui *ui, const char *kind, const char *detail) {
     if (ui->emit_event) ui->emit_event(kind, detail, ui->ud);
 }
 
+bool chat_error_transient(const char *error) {
+    return strcmp(error, "aborted") &&
+        (!strncmp(error, "http:", 5) || !strncmp(error, "curl:", 5) ||
+         strstr(error, "connect") || strstr(error, "timeout") ||
+         strstr(error, "read failed") || strstr(error, "closed") != NULL);
+}
+
 static bool timed_out(const char *gate_output) {
     return !strncmp(gate_output, "[timeout after", 14);
 }
@@ -152,11 +159,7 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
             g_cfg.req_timeout = g_cfg.wall ? (left > 1 ? (int)left : 1) : 0;
             r = chat(msgs, &scb);
             if (!r || !r->error) break;
-            int transient = !strcmp(r->error, "aborted") ? 0 :
-                (!strncmp(r->error, "http:", 5) || !strncmp(r->error, "curl:", 5) ||
-                 strstr(r->error, "connect") || strstr(r->error, "timeout") ||
-                 strstr(r->error, "read failed") || strstr(r->error, "closed") != NULL);
-            if (!transient || attempt == 3 || wall_over(wall0)) break;
+            if (!chat_error_transient(r->error) || attempt == 3 || wall_over(wall0)) break;
             if (ui->emit_text) {
                 char nb[160];
                 snprintf(nb, sizeof nb, "\n[transport: %.60s — retry %d/3]\n", r->error, attempt + 1);

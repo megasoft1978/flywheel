@@ -283,7 +283,7 @@ void fw_no_server(char *out, size_t cap) {
 
 /* The role's endpoint and model replace those of the environment and config
    file; -e, -m and --effort replace the role's. Unset keeps the current one. */
-static bool apply_role(const char *effort, bool model_flag) {
+static bool apply_role(const char *effort) {
     RoleTable t;
     char err[PATH_MAX + 400];
     if (!roles_load(&t, g_cfg.cwd, err, sizeof err)) {
@@ -297,13 +297,14 @@ static bool apply_role(const char *effort, bool model_flag) {
         free(g_cfg.endpoint);
         g_cfg.endpoint = str_dup(c->endpoint);
     }
-    if (c->model && !model_flag) {
+    if (c->model && !g_cfg.model_flag) {
         free(g_cfg.model);
         g_cfg.model = str_dup(c->model);
         g_cfg.pick_model = false;
     }
     /* the role's effort belongs to its model: a -m naming another one does not take it */
-    if (!effort && !(model_flag && c->model && strcmp(c->model, g_cfg.model))) effort = c->effort;
+    if (!effort && !(g_cfg.model_flag && c->model && strcmp(c->model, g_cfg.model)))
+        effort = c->effort;
     g_cfg.effort = effort ? str_dup(effort) : NULL;
     roles_free(&t);
     return true;
@@ -544,7 +545,6 @@ int main(int argc, char **argv) {
     }
 
     const char *subcmd = NULL, *effort = NULL;
-    bool model_flag = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         #define REQ (i + 1 < argc ? argv[++i] : NULL)
@@ -566,7 +566,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-m")) {
             g_cfg.model = str_dup(REQ);
             g_cfg.pick_model = false;
-            model_flag = true;
+            g_cfg.model_flag = true;
         }
         else if (!strcmp(a, "-C")) {
             const char *dir = REQ;
@@ -644,7 +644,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "flywheel: --role does not apply to %s\n", subcmd);
         return 2;
     }
-    if (g_cfg.role && !apply_role(effort, model_flag)) return 2;
+    if (g_cfg.role && !apply_role(effort)) return 2;
 
     signal(SIGINT, on_sigint);
     #ifndef FW_MINI_HTTP

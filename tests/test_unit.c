@@ -5943,6 +5943,582 @@ out:
     T("cleanup", !system(path));
 }
 
+/* ---------- planner.c and the read-only tools ---------- */
+
+/* out holds none of the marker, and is an error */
+static bool ro_refused(char *out, const char *what) {
+    bool ok = out && !strncmp(out, "error:", 6) && !strstr(out, "TOPSECRET") &&
+              (!what || strstr(out, what));
+    free(out);
+    return ok;
+}
+
+static bool ro_shows(char *out, const char *want) {
+    bool ok = out && strstr(out, want) && !strstr(out, "TOPSECRET");
+    free(out);
+    return ok;
+}
+
+static void put_in(const char *dir, const char *name, const char *data) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    put(p, data);
+}
+
+static void dir_in(const char *dir, const char *name) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    mkdir(p, 0755);
+}
+
+static void link_in(const char *dir, const char *target, const char *name, bool hard) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    T("link made", hard ? !link(target, p) : !symlink(target, p));
+}
+
+static void test_ro_tools(void) {
+    char root[] = "/tmp/fwroprojXXXXXX", outside[] = "/tmp/fwrooutXXXXXX";
+    if (!mkdtemp(root) || !mkdtemp(outside)) { T("mkdtemp", false); return; }
+    char p[1200], q[1200];
+    put_in(outside, "secret.txt", "TOPSECRET outside\n");
+    dir_in(root, "src");
+    dir_in(root, ".git");
+    dir_in(root, "node_modules");
+    dir_in(root, "mirror.git");
+    put_in(root, "src/a.c", "int alpha(void);\nint beta(void);\n");
+    put_in(root, "src/credentials.go", "package a // handles logins\n");
+    put_in(root, ".env.example", "API_KEY=\n");
+    put_in(root, "node_modules/dep.js", "int alpha_dep;\n");
+    static const char *const secrets[] = {".env", ".env.local", "prod.env", ".netrc", ".npmrc",
+        "id_rsa", "server.pem", "api.key", "secrets.yaml", "credentials", "credentials.json",
+        "service-account-x.json", "main.tfstate", ".git/config",
+        "secrets.prod.yaml", "prod.secrets.json", "credentials.yml.enc", "terraform.tfvars.json",
+        ".env-local", ".env_production", "env.production", "env.local", "env.prod", "env.staging",
+        "env.development", "prod.env.bak", "application_default_credentials.json", "auth.json",
+        ".s3cfg", "mirror.git/config", NULL};
+    for (int i = 0; secrets[i]; i++) put_in(root, secrets[i], "TOPSECRET alpha\n");
+    put_in(root, "notes.txt", "-----BEGIN RSA PRIVATE KEY-----\nTOPSECRET alpha\n");
+    put_in(root, "blob.bin", "x");
+    snprintf(p, sizeof p, "%s/blob.bin", root);
+    FILE *f = fopen(p, "wb");
+    if (f) { fwrite("TOPSECRET\0alpha", 1, 15, f); fclose(f); }
+    snprintf(q, sizeof q, "%s/secret.txt", outside);
+    link_in(root, q, "out-link", false);
+    link_in(root, outside, "out-dir", false);
+    link_in(root, q, "hard.txt", true);
+    link_in(root, ".env", "env-link", false);
+    link_in(root, "src", "src-link", false);
+    /* a secret name that only links to an ordinary one */
+    dir_in(root, "sub");
+    put_in(root, "src/vars.txt", "linked-value\n");
+    link_in(root, "../src/vars.txt", "sub/.env", false);
+    snprintf(p, sizeof p, "%s/pipe", root);
+    T("fifo", !mkfifo(p, 0600));
+
+    for (int i = 0; secrets[i]; i++) T(secrets[i], ro_refused(tool_read_file(root, secrets[i], 0, 0), NULL));
+    T("ro: a secret name linked to an ordinary file",
+      ro_refused(tool_read_file(root, "sub/.env", 0, 0), NULL));
+    T("ro: search through such a link", ro_refused(tool_search(root, "linked", "sub/.env"), NULL));
+    char real[PATH_MAX], full[PATH_MAX + 16];
+    T("real root", realpath(root, real) != NULL);
+    snprintf(full, sizeof full, "%s/sub/.env", real);
+    T("ro: such a link by absolute path", ro_refused(tool_read_file(root, full, 0, 0), NULL));
+    snprintf(full, sizeof full, "%s/src/a.c", real);
+    T("ro: an absolute path inside", ro_shows(tool_read_file(root, full, 0, 0), "alpha"));
+    T("ro: another case", ro_refused(tool_read_file(root, ".ENV", 0, 0), NULL));
+    T("ro: another case of a directory", ro_refused(tool_read_file(root, "SRC/a.c", 0, 0), NULL));
+    T("ro: git directory", ro_refused(tool_list_dir(root, ".git"), NULL));
+    T("ro: git by case", ro_refused(tool_read_file(root, ".GIT/config", 0, 0), NULL));
+    T("ro: private key by content", ro_refused(tool_read_file(root, "notes.txt", 0, 0), NULL));
+    T("ro: binary", ro_refused(tool_read_file(root, "blob.bin", 0, 0), "binary"));
+    T("ro: parent", ro_refused(tool_read_file(root, "../x", 0, 0), NULL));
+    T("ro: parent listing", ro_refused(tool_list_dir(root, ".."), NULL));
+    T("ro: absolute outside", ro_refused(tool_read_file(root, q, 0, 0), NULL));
+    T("ro: link out", ro_refused(tool_read_file(root, "out-link", 0, 0), NULL));
+    T("ro: linked directory out", ro_refused(tool_read_file(root, "out-dir/secret.txt", 0, 0), NULL));
+    T("ro: list through a link out", ro_refused(tool_list_dir(root, "out-dir"), NULL));
+    T("ro: search through a link out", ro_refused(tool_search(root, "TOP", "out-dir"), NULL));
+    T("ro: hard link", ro_refused(tool_read_file(root, "hard.txt", 0, 0), "hard link"));
+    T("ro: link to a secret", ro_refused(tool_read_file(root, "env-link", 0, 0), NULL));
+    T("ro: fifo does not block", ro_refused(tool_read_file(root, "pipe", 0, 0), "regular"));
+    T("ro: missing", ro_refused(tool_read_file(root, "src/none.c", 0, 0), "no such file"));
+
+    T("ro: read with numbers", ro_shows(tool_read_file(root, "src/a.c", 0, 0),
+                                     "1\tint alpha(void);\n2\tint beta(void);\n"));
+    T("ro: offset and limit", ro_shows(tool_read_file(root, "src/a.c", 2, 1), "2\tint beta"));
+    T("ro: a link inside the project", ro_shows(tool_read_file(root, "src-link/a.c", 0, 0), "alpha"));
+    T("ro: source named credentials", ro_shows(tool_read_file(root, "src/credentials.go", 0, 0), "logins"));
+    T("ro: env template", ro_shows(tool_read_file(root, ".env.example", 0, 0), "API_KEY"));
+
+    char *list = tool_list_dir(root, NULL);
+    T("ro: list", strstr(list, "src/\n") && strstr(list, "out-link (symbolic link)") &&
+      strstr(list, "not shown: git data or secrets"));
+    for (int i = 0; secrets[i]; i++) {
+        snprintf(p, sizeof p, "\n%s (", secrets[i]);
+        T("ro: secrets not listed", !strstr(list, p));
+    }
+    T("ro: git not listed", !strstr(list, ".git"));
+    free(list);
+
+    char *hits = tool_search(root, "alpha|TOPSECRET", NULL);
+    T("ro: search", strstr(hits, "src/a.c:1: int alpha") && !strstr(hits, "TOPSECRET") &&
+      !strstr(hits, "node_modules"));
+    free(hits);
+    T("ro: search a bulk directory by name", ro_shows(tool_search(root, "alpha", "node_modules"),
+                                                   "node_modules/dep.js:1:"));
+    T("ro: search a secret", ro_refused(tool_search(root, "alpha", ".env"), NULL));
+    T("ro: a pattern that is not a regex", ro_shows(tool_search(root, "alpha(", "src"), "src/a.c:1:"));
+    T("ro: repetition is taken literally", ro_shows(tool_search(root, "a{9}{9}{9}", NULL), "no matches"));
+
+    /* many BEGIN lines and no key: looked at once, not once per line */
+    size_t many = 1 << 20;
+    char *begins = malloc(many + 16);
+    size_t at = 0;
+    while (at < many) { memcpy(begins + at, "-----BEGIN \n", 12); at += 12; }
+    begins[at] = 0;
+    put_in(root, "begins.txt", begins);
+    free(begins);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    T("ro: BEGIN lines are not a key", ro_shows(tool_read_file(root, "begins.txt", 1, 1), "1\t-----BEGIN"));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    T("ro: the key check is linear", (double)(t1.tv_sec - t0.tv_sec) +
+      (double)(t1.tv_nsec - t0.tv_nsec) / 1e9 < 2.0);
+    snprintf(p, sizeof p, "%s/begins.txt", root);
+    unlink(p);
+
+    /* the dispatch has these three and nothing else */
+    snprintf(p, sizeof p, "{\"cmd\":\"touch %s/PWNED\",\"path\":\"PWNED\",\"content\":\"x\"}", root);
+    static const char *const others[] = {"bash", "write_file", "edit_file", "remember", "", NULL};
+    for (int i = 0; others[i]; i++)
+        T("ro: other tools refused", ro_refused(ro_tool_run(root, others[i], p), "read-only"));
+    snprintf(p, sizeof p, "%s/PWNED", root);
+    T("ro: nothing was run or written", access(p, F_OK) != 0);
+    T("ro: dispatch list", ro_shows(ro_tool_run(root, "list_dir", "{}"), "src/"));
+    T("ro: dispatch read", ro_shows(ro_tool_run(root, "read_file", "{\"path\":\"src/a.c\"}"), "alpha"));
+    T("ro: dispatch search", ro_shows(ro_tool_run(root, "search", "{\"pattern\":\"beta\"}"), "a.c:2:"));
+    T("ro: dispatch bad arguments", ro_refused(ro_tool_run(root, "read_file", "{\"path\":"), NULL));
+    T("ro: dispatch no path", ro_refused(ro_tool_run(root, "read_file", "{}"), NULL));
+    cJSON *defs = ro_tool_defs();
+    char *dj = cJSON_PrintUnformatted(defs);
+    T("ro: three definitions", cJSON_GetArraySize(defs) == 3 && !strstr(dj, "bash") &&
+      !strstr(dj, "write_file"));
+    free(dj);
+    cJSON_Delete(defs);
+
+    /* a credential store below the project (a project that is a home) */
+    char *was = str_dup(getenv("HOME"));
+    setenv("HOME", root, 1);
+    dir_in(root, ".config");
+    dir_in(root, ".config/gh");
+    put_in(root, ".config/gh/hosts.yml", "TOPSECRET\n");
+    T("ro: credential store", ro_refused(tool_read_file(root, ".config/gh/hosts.yml", 0, 0), NULL));
+    T("ro: search skips credential stores", ro_shows(tool_search(root, "TOPSECRET", ".config"), "no matches"));
+    setenv("HOME", was, 1);
+    free(was);
+
+    char *map = planner_repo_map(root, 2000);
+    T("map: files", strstr(map, "src/a.c (") && !strstr(map, ".env (") &&
+      !strstr(map, "node_modules") && !strstr(map, "hard.txt") && !strstr(map, "out-link") &&
+      !strstr(map, ".git/"));
+    free(map);
+    dir_in(root, "many");
+    for (int i = 0; i < 300; i++) {
+        snprintf(p, sizeof p, "many/file-number-%03d.c", i);
+        put_in(root, p, "x\n");
+    }
+    map = planner_repo_map(root, 200);
+    T("map: within the budget", strlen(map) <= 600 && strstr(map, "more files not listed") &&
+      strstr(map, "blob.bin"));
+    free(map);
+
+    /* a directory too large to read in full hides nothing beside it */
+    char wide[] = "/tmp/fwrowideXXXXXX";
+    T("mkdtemp", mkdtemp(wide) != NULL);
+    dir_in(wide, "a");
+    for (int i = 0; i <= 5000; i++) {
+        snprintf(p, sizeof p, "a/f%04d", i);
+        put_in(wide, p, "");
+    }
+    put_in(wide, "zroot.txt", "x\n");
+    map = planner_repo_map(wide, 2000);
+    T("map: the root file beside a large directory", strstr(map, "zroot.txt (") &&
+      strstr(map, "(some files not listed: "));
+    free(map);
+    char *big = tool_list_dir(wide, "a");
+    T("ro: a cut directory says so", strstr(big, "directory cut"));
+    free(big);
+    big = tool_list_dir(wide, NULL);
+    T("ro: a whole directory does not", !strstr(big, "directory cut"));
+    free(big);
+    snprintf(p, sizeof p, "rm -rf '%s'", wide);   /* our own temp dir */
+    T("cleanup", !system(p));
+
+    snprintf(p, sizeof p, "rm -rf '%s' '%s'", root, outside);   /* our own temp dirs */
+    T("cleanup", !system(p));
+}
+
+/* the planner's server: scripted replies, the last one repeats */
+static const char *script[16];
+static int nscript;
+static const char *reply_script(int n) { return script[n < nscript ? n : nscript - 1]; }
+
+static char *said(const char *content) {
+    cJSON *root = cJSON_CreateObject(), *chs = cJSON_AddArrayToObject(root, "choices");
+    cJSON *ch = cJSON_CreateObject();
+    cJSON_AddItemToArray(chs, ch);
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(ch, "delta"), "content", content);
+    cJSON_AddStringToObject(ch, "finish_reason", "stop");
+    char *j = cJSON_PrintUnformatted(root);
+    size_t n = strlen(j) + 128;
+    char *out = malloc(n);
+    snprintf(out, n, OK_HDR "data: %s\n\ndata: [DONE]\n\n", j);
+    free(j);
+    cJSON_Delete(root);
+    return out;
+}
+
+/* the bodies of the dumped requests */
+static cJSON *requests(const char *dump) {
+    cJSON *all = cJSON_CreateArray();
+    char *text = slurp(dump);
+    for (char *s = text; s && (s = strstr(s, "\r\n\r\n")); s += 4) {
+        const char *end = NULL;
+        cJSON *body = cJSON_ParseWithOpts(s + 4, &end, false);
+        if (body) cJSON_AddItemToArray(all, body);
+    }
+    free(text);
+    return all;
+}
+
+static bool has_field(const cJSON *reqs, int i, const char *field) {
+    return cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(reqs, i), field) != NULL;
+}
+
+/* does message list of request i contain text */
+static bool sent_in(const cJSON *reqs, int i, const char *text) {
+    char *s = cJSON_PrintUnformatted(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(reqs, i),
+                                                                      "messages"));
+    bool found = s && strstr(s, text);
+    free(s);
+    return found;
+}
+
+typedef struct {
+    int tools, goals, asked, bad, allow;
+    GoalChoice choice[4];
+    char bad_what[32], bad_error[400], goal[200];
+    bool edit;
+} Seen;
+
+static void seen_tool(const char *name, const char *detail, void *ud) {
+    (void)name; (void)detail;
+    ((Seen *)ud)->tools++;
+}
+
+static GoalChoice seen_goal(PlanGoal *g, void *ud) {
+    Seen *s = ud;
+    GoalChoice c = s->choice[s->goals++];
+    snprintf(s->goal, sizeof s->goal, "%s", g->text);
+    if (c == GOAL_ACCEPT && s->edit) {
+        char err[200];
+        T("goal edit parsed", plan_goal_parse(
+            "{\"text\":\"edited goal\",\"in\":[],\"out\":[],\"done\":[\"make passes\"]}",
+            g, err, sizeof err));
+        T("bad edit leaves the goal", !plan_goal_parse("{\"text\":\"x\",\"in\":[],\"out\":[],\"done\":[]}",
+            g, err, sizeof err) && strstr(err, "done") && !strcmp(g->text, "edited goal"));
+    }
+    return c;
+}
+
+static bool seen_ask(const PlanQuestion *q, int i, int n, PlanAnswer *a, void *ud) {
+    ((Seen *)ud)->asked++;
+    T("question", n == 3 && q->n >= 2 && q->question[0] && a->kind == ANSWER_PLANNER);
+    if (i == 0) { T("recommended is an index", q->recommended == 1); a->kind = ANSWER_OPTION; a->option = 0; }
+    if (i == 1) { a->kind = ANSWER_TEXT; snprintf(a->text, sizeof a->text, "my own words"); }
+    return true;
+}
+
+static bool seen_bad(const char *what, const char *error, void *ud) {
+    Seen *s = ud;
+    s->bad++;
+    snprintf(s->bad_what, sizeof s->bad_what, "%s", what);
+    snprintf(s->bad_error, sizeof s->bad_error, "%s", error);
+    return s->allow-- > 0;
+}
+
+#define GOAL_JSON "{\"text\":\"Add a flag\",\"in\":[\"cli\"],\"out\":[\"docs\"],\"done\":[\"make passes\"]}"
+#define OPT(l) "{\"label\":\"" l "\",\"detail\":\"\"}"
+#define Q(text, opts, rec) "{\"question\":\"" text "\",\"options\":[" opts "],\"recommended\":" rec "}"
+#define NO_QUESTIONS "{\"ambiguities\":[]}"
+#define GOOD_PLAN PLAN(PT("T1", "src/a.c", ""))
+
+typedef struct { PlannerResult res; Plan *plan; Seen seen; cJSON *reqs; char err[600]; Run *run; } Planned;
+
+/* one planner_run of run against the scripted server */
+static Planned planned_on(Run *run, Seen seen, const char *dump) {
+    Planned o = {.res = PLANNER_FAILED, .seen = seen, .run = run};
+    T("planner run dir", o.run != NULL);
+    if (!o.run) return o;
+    unlink(dump);
+    nreq = 0;
+    req_dump = dump;
+    pid_t srv = serve(reply_script);
+    PlannerUi ui = {.on_tool = seen_tool, .confirm_goal = seen_goal, .ask = seen_ask,
+                    .bad_reply = seen_bad, .ud = &o.seen};
+    o.res = planner_run(o.run, "add a --version flag", &ui, &o.plan, o.err, sizeof o.err);
+    stop(srv);
+    req_dump = NULL;
+    o.reqs = requests(dump);
+    return o;
+}
+
+/* the same, in a new run */
+static Planned planned(const char *root, Seen seen, const char *dump) {
+    char err[300];
+    return planned_on(run_create(root, err, sizeof err), seen, dump);
+}
+
+static void planned_free(Planned *o) {
+    plan_free(o->plan);
+    cJSON_Delete(o->reqs);
+    run_close(o->run);
+}
+
+static void test_planner(void) {
+    char home[] = "/tmp/fwplhomeXXXXXX", root[] = "/tmp/fwplprojXXXXXX", dump[1200], p[1200];
+    if (!mkdtemp(home) || !mkdtemp(root)) { T("mkdtemp", false); return; }
+    char *was = str_dup(getenv("HOME")), *cwd = g_cfg.cwd, *ep = str_dup(g_cfg.endpoint);
+    char *model = g_cfg.model;
+    setenv("HOME", home, 1);
+    g_cfg.cwd = str_dup(root);
+    g_cfg.model = str_dup("m");
+    dir_in(root, "src");
+    put_in(root, "src/a.c", "int main(void) { return 0; }\n");
+    put_in(root, ".env", "TOPSECRET\n");
+    snprintf(dump, sizeof dump, "%s/requests", home);
+    char touch[1400];
+    snprintf(touch, sizeof touch, "{\"cmd\":\"touch %s/PWNED\"}", root);
+
+    /* the whole conversation: tools, goal, questions, a bad plan, a good one */
+    const char *calls[] = {"read_file", "{\"path\":\"src/a.c\"}", "read_file", "{\"path\":\".env\"}",
+                           "bash", touch};
+    script[0] = str_dup(tool_reply("tool_calls", 3, calls));
+    script[1] = said("looked");
+    script[2] = said("<think>{\"text\":\"draft\"}</think>Here it is:\n```json\n" GOAL_JSON "\n```");
+    script[3] = said("{\"ambiguities\":[" Q("Which name?", OPT("-V") "," OPT("--version"), "2") ","
+                     Q("What to print?", OPT("number") "," OPT("name") "," OPT("both"), "1") ","
+                     Q("Exit code?", OPT("0") "," OPT("1"), "1") "]}");
+    script[4] = said("{\"tasks\":[]}");
+    script[5] = said(GOOD_PLAN);
+    nscript = 6;
+    Planned o = planned(root, (Seen){.choice = {GOAL_ACCEPT}}, dump);
+    if (!o.run) goto out;
+    T("planner: plan", o.res == PLANNER_OK && o.plan && o.plan->n == 1 &&
+      !strcmp(o.plan->t[0].id, "T1"));
+    if (o.res != PLANNER_OK) printf("planner: %s\n", o.err);
+    T("planner: callbacks", o.seen.tools == 3 && o.seen.goals == 1 && o.seen.asked == 3 &&
+      o.seen.bad == 0);
+    T("planner: requests", cJSON_GetArraySize(o.reqs) == 6);
+    for (int i = 0; i < 2; i++) {
+        const cJSON *tools = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(o.reqs, i), "tools");
+        char *s = cJSON_PrintUnformatted(tools);
+        T("planner: only read-only tools offered", cJSON_GetArraySize(tools) == 3 && s &&
+          strstr(s, "list_dir") && strstr(s, "read_file") && strstr(s, "\"search\"") &&
+          !strstr(s, "bash") && !strstr(s, "write_file") && !has_field(o.reqs, i, "response_format"));
+        free(s);
+    }
+    for (int i = 2; i < 6; i++)
+        T("planner: structured calls", !has_field(o.reqs, i, "tools") &&
+          has_field(o.reqs, i, "response_format"));
+    const cJSON *rf = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(o.reqs, 4), "response_format");
+    cJSON *want = cJSON_Parse(plan_schema());
+    T("planner: the plan schema is sent",
+      !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(rf, "type")), "json_schema") &&
+      cJSON_Compare(cJSON_GetObjectItem(cJSON_GetObjectItem(rf, "json_schema"), "schema"), want, true));
+    cJSON_Delete(want);
+    T("planner: repo map", sent_in(o.reqs, 0, "src/a.c (") && !sent_in(o.reqs, 0, ".env ("));
+    T("planner: tool results", sent_in(o.reqs, 1, "int main") && sent_in(o.reqs, 1, "read-only") &&
+      !sent_in(o.reqs, 1, "TOPSECRET"));
+    snprintf(p, sizeof p, "%s/PWNED", root);
+    T("planner: bash was not run", access(p, F_OK) != 0);
+    T("planner: the bad plan goes back with the reason",
+      sent_in(o.reqs, 5, "That plan was rejected") && !sent_in(o.reqs, 4, "was rejected"));
+    cJSON *goal = run_read_json(o.run, "goal.json");
+    cJSON *answers = cJSON_GetObjectItemCaseSensitive(goal, "answers");
+    char *gj = cJSON_PrintUnformatted(goal);
+    T("planner: goal.json", cJSON_GetArraySize(answers) == 3 && gj &&
+      strstr(gj, "\"text\":\"Add a flag\"") && strstr(gj, "\"request\":\"add a --version flag\"") &&
+      strstr(gj, "\"answer\":\"-V\",\"by\":\"option\"") &&
+      strstr(gj, "\"answer\":\"my own words\",\"by\":\"text\"") && strstr(gj, "\"by\":\"planner\""));
+    free(gj);
+    cJSON_Delete(goal);
+    char err[300];
+    Plan *loaded = run_load_plan(o.run, err, sizeof err);
+    T("planner: plan saved, not approved", loaded && loaded->n == 1 && !run_approved(o.run, loaded));
+    plan_free(loaded);
+    cJSON *events = run_events(o.run, err, sizeof err);
+    char *ej = cJSON_PrintUnformatted(events);
+    T("planner: events", ej && strstr(ej, "\"e\":\"goal\"") && strstr(ej, "\"e\":\"question\"") &&
+      strstr(ej, "\"e\":\"answer\""));
+    free(ej);
+    cJSON_Delete(events);
+    T("planner: configuration restored", g_cfg.role == ROLE_NONE && !g_cfg.effort &&
+      !strcmp(g_cfg.model, "m"));
+    cJSON_Delete(o.reqs);
+    plan_free(o.plan);
+
+    /* a run with a plan is not planned over */
+    o = planned_on(o.run, (Seen){.choice = {GOAL_ACCEPT}}, dump);
+    T("planner: a run that has a plan", o.res == PLANNER_FAILED && !o.plan &&
+      !strcmp(o.err, "this run already has a plan") && cJSON_GetArraySize(o.reqs) == 0 &&
+      o.seen.goals == 0);
+    planned_free(&o);
+
+    /* a server that refuses the schema field; the owner redrafts and edits */
+    script[0] = said("nothing to read");
+    script[1] = "HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":\"response_format is not supported\"}";
+    script[2] = said(GOAL_JSON);
+    script[3] = said(GOAL_JSON);
+    script[4] = said(NO_QUESTIONS);
+    script[5] = said("```json\n" GOOD_PLAN "\n```");
+    o = planned(root, (Seen){.choice = {GOAL_REDRAFT, GOAL_ACCEPT}, .edit = true}, dump);
+    if (!o.run) goto out;
+    T("schema refused: still a plan", o.res == PLANNER_OK && o.seen.bad == 0 && o.seen.goals == 2 &&
+      o.seen.asked == 0);
+    T("schema refused: sent once, then left out", cJSON_GetArraySize(o.reqs) == 6 &&
+      has_field(o.reqs, 1, "response_format") && !has_field(o.reqs, 2, "response_format") &&
+      !has_field(o.reqs, 4, "response_format") && !has_field(o.reqs, 5, "response_format"));
+    T("schema refused: the schema is in the prompt", sent_in(o.reqs, 5, "files_owned"));
+    goal = run_read_json(o.run, "goal.json");
+    T("goal: the owner's edit is what is kept and planned from",
+      !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(goal, "text")), "edited goal") &&
+      sent_in(o.reqs, 5, "edited goal"));
+    cJSON_Delete(goal);
+    planned_free(&o);
+
+    /* a plan that stays bad: once back to the planner, then the owner */
+    script[1] = said(GOAL_JSON);
+    script[2] = said(NO_QUESTIONS);
+    script[3] = said("I cannot produce JSON");
+    script[4] = said(PLAN(PT("T1", "../x", "")));
+    script[5] = said(GOOD_PLAN);
+    o = planned(root, (Seen){.choice = {GOAL_ACCEPT}}, dump);
+    if (!o.run) goto out;
+    T("bad plan: to the owner after one retry", o.res == PLANNER_BAD && !o.plan &&
+      o.seen.bad == 1 && !strcmp(o.seen.bad_what, "plan") && o.seen.bad_error[0] &&
+      cJSON_GetArraySize(o.reqs) == 5 && strstr(o.err, "plan was not usable"));
+    T("bad plan: nothing saved", !run_read_json(o.run, "plan.json"));
+    cJSON_Delete(o.reqs);
+    /* a goal alone does not use the run up */
+    script[3] = said(GOOD_PLAN);
+    o = planned_on(o.run, (Seen){.choice = {GOAL_ACCEPT}}, dump);
+    T("planner: a run with only a goal is used again", o.res == PLANNER_OK && o.plan);
+    planned_free(&o);
+    script[3] = said("I cannot produce JSON");
+    o = planned(root, (Seen){.choice = {GOAL_ACCEPT}, .allow = 1}, dump);
+    if (!o.run) goto out;
+    T("bad plan: the owner allows one more try", o.res == PLANNER_OK && o.seen.bad == 1 &&
+      cJSON_GetArraySize(o.reqs) == 6);
+    planned_free(&o);
+
+    /* more than four questions are refused, not cut */
+#define ONE Q("a?", OPT("x") "," OPT("y"), "1")
+    script[2] = said("{\"ambiguities\":[" ONE "," ONE "," ONE "," ONE "," ONE "]}");
+    script[3] = said("{\"ambiguities\":[" Q("a?", OPT("x") "," OPT("y"), "3") "]}");
+    nscript = 4;
+    o = planned(root, (Seen){.choice = {GOAL_ACCEPT}}, dump);
+    if (!o.run) goto out;
+    T("questions: too many, then a bad recommendation", o.res == PLANNER_BAD && o.seen.asked == 0 &&
+      !strcmp(o.seen.bad_what, "questions") && strstr(o.seen.bad_error, "recommended") &&
+      sent_in(o.reqs, 3, "at most 4"));
+    planned_free(&o);
+#undef ONE
+
+    /* a closing think tag inside the answer is part of it */
+    nscript = 2;
+    script[1] = said("{\"text\":\"Strip </think> tags\",\"in\":[],\"out\":[],\"done\":[\"d\"]}");
+    o = planned(root, (Seen){.choice = {GOAL_CANCEL}}, dump);
+    if (!o.run) goto out;
+    T("think tag in a bare reply", o.res == PLANNER_CANCELLED && o.seen.goals == 1 &&
+      !strcmp(o.seen.goal, "Strip </think> tags"));
+    planned_free(&o);
+    script[1] = said("<think>maybe {\"text\":\"draft\"} or {</think>\n"
+                     "{\"text\":\"Strip </think> tags\",\"in\":[],\"out\":[],\"done\":[\"d\"]}");
+    o = planned(root, (Seen){.choice = {GOAL_CANCEL}}, dump);
+    if (!o.run) goto out;
+    T("think tag after a think block", o.res == PLANNER_CANCELLED && o.seen.goals == 1 &&
+      !strcmp(o.seen.goal, "Strip </think> tags"));
+    planned_free(&o);
+
+    /* a server that fails on the schema without saying so */
+    static const char plain500[] = "HTTP/1.1 500 Internal Server Error\r\n\r\noops";
+    script[1] = plain500;
+    script[2] = plain500;
+    script[3] = said(GOAL_JSON);
+    nscript = 4;
+    o = planned(root, (Seen){.choice = {GOAL_CANCEL}}, dump);
+    if (!o.run) goto out;
+    T("two plain 500s: asked without the schema", o.res == PLANNER_CANCELLED && o.seen.goals == 1 &&
+      cJSON_GetArraySize(o.reqs) == 4 && has_field(o.reqs, 1, "response_format") &&
+      has_field(o.reqs, 2, "response_format") && !has_field(o.reqs, 3, "response_format"));
+    planned_free(&o);
+
+    script[1] = said(GOAL_JSON);
+    nscript = 2;
+    o = planned(root, (Seen){.choice = {GOAL_CANCEL}}, dump);
+    if (!o.run) goto out;
+    T("cancel at the goal", o.res == PLANNER_CANCELLED && !o.plan &&
+      !run_read_json(o.run, "goal.json") && cJSON_GetArraySize(o.reqs) == 2);
+    planned_free(&o);
+
+    /* the planner role of the table, for these requests only */
+    dir_in(home, ".config");
+    dir_in(home, ".config/flywheel");
+    put_in(home, ".config/flywheel/models.json",
+           "{\"roles\":{\"planner\":{\"model\":\"Qwen4-35B-A3B\",\"effort\":\"high\"}}}");
+    o = planned(root, (Seen){.choice = {GOAL_CANCEL}}, dump);
+    if (!o.run) goto out;
+    T("planner role applied", sent_in(o.reqs, 0, "planner") &&
+      !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(o.reqs, 0), "model")),
+              "Qwen4-35B-A3B"));
+    T("planner role restored", g_cfg.role == ROLE_NONE && !g_cfg.effort && !strcmp(g_cfg.model, "m"));
+    planned_free(&o);
+
+    /* -m beats the role's model; its effort goes only with its own model */
+    put_in(home, ".config/flywheel/models.json",
+           "{\"roles\":{\"planner\":{\"model\":\"Qwen4-35B-A3B\",\"effort\":\"low\"}}}");
+    static const char *const given[][2] = {{"Qwen3.8-27B", "xhigh"}, {"Qwen4-35B-A3B", "low"}};
+    g_cfg.model_flag = true;
+    for (int i = 0; i < 2; i++) {
+        free(g_cfg.model);
+        g_cfg.model = str_dup(given[i][0]);
+        o = planned(root, (Seen){.choice = {GOAL_CANCEL}}, dump);
+        if (!o.run) goto out;
+        const cJSON *first = cJSON_GetArrayItem(o.reqs, 0);
+        const char *sent = cJSON_GetStringValue(cJSON_GetObjectItem(first, "model"));
+        const char *effort = cJSON_GetStringValue(cJSON_GetObjectItem(first, "reasoning_effort"));
+        T("planner: -m beats the role's model", sent && !strcmp(sent, given[i][0]));
+        T("planner: the role's effort and -m", effort && !strcmp(effort, given[i][1]));
+        planned_free(&o);
+    }
+    g_cfg.model_flag = false;
+
+out:
+    g_cfg.model_flag = false;
+    free(g_cfg.model);
+    g_cfg.model = model;
+    free(g_cfg.endpoint);
+    g_cfg.endpoint = ep;
+    setenv("HOME", was, 1);
+    free(was);
+    free(g_cfg.cwd);
+    g_cfg.cwd = cwd;
+    snprintf(p, sizeof p, "rm -rf '%s' '%s'", home, root);   /* our own temp dirs */
+    T("cleanup", !system(p));
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -6037,6 +6613,8 @@ int main(int argc, char **argv) {
     test_plan_parse();
     test_plan_paths();
     test_run_state();
+    test_ro_tools();
+    test_planner();
     if (sandbox_available()) {
         test_detached();
         test_many_items();

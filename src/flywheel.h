@@ -34,6 +34,7 @@ typedef struct {
     bool  outside_writes;/* --allow-outside-writes only: throwaway containers */
     bool  unsafe;        /* --unsafe only: run commands without the sandbox */
     bool  endpoint_flag; /* -e was given */
+    bool  model_flag;    /* -m was given */
     Role  role;          /* --role only: send the model profile's request fields */
     char *effort;        /* with a role; NULL: the profile's default */
 } Cfg;
@@ -98,6 +99,15 @@ typedef struct {
 } ChatResp;
 
 ChatResp *chat(Msgs *, StreamCb *);   /* NULL on curl/parse error -> ->error */
+
+/* what a request differs from chat()'s in */
+typedef struct {
+    const cJSON *tools;        /* instead of the built-in tools; NULL or empty: none */
+    const char *schema_name;
+    const char *schema;        /* JSON schema, asked for as response_format; NULL: none.
+                                  A server may ignore or refuse it */
+} ChatAsk;
+ChatResp *chat_ask(Msgs *, StreamCb *, const ChatAsk *);   /* NULL ask: chat() */
 void      chat_resp_free(ChatResp *);
 char     *http_get(const char *path); /* GET endpoint+path, malloc'd body or NULL */
 char     *http_get_url(const char *url); /* GET absolute URL, malloc'd body or NULL */
@@ -178,6 +188,19 @@ void  perm_add_rule(const char *rule); /* remember + persist per project */
 bool  perm_project_file(char *out, size_t cap); /* path of this project's rules */
 char *perm_prefix(const char *cmd);    /* derived prefix rule for "always" (malloc'd) */
 void  perm_free(void);
+
+/* the planner's read-only tools (design/orchestration.md 3): confined to root,
+   no links out, no git data, no secrets. Every result is malloc'd text */
+char *tool_list_dir(const char *root, const char *path);          /* path NULL: root */
+char *tool_read_file(const char *root, const char *path, long offset, long limit); /* 0: all */
+char *tool_search(const char *root, const char *pattern, const char *path);
+cJSON *ro_tool_defs(void);                    /* their "tools" array; caller owns */
+/* the dispatch: any other name than those three is refused, nothing run */
+char *ro_tool_run(const char *root, const char *name, const char *rawargs);
+/* every file those tools would show, dependency and build trees passed over.
+   fn returns false to stop. false: not all were visited */
+typedef bool (*RoFileFn)(const char *rel, long long size, void *ud);
+bool  ro_walk(const char *root, RoFileFn fn, void *ud);
 
 /* args.c — lenient tool-call arg extraction */
 char *args_extract_command(const char *raw_args_json);  /* malloc'd, never NULL ("" on fail) */
@@ -266,6 +289,7 @@ typedef struct Run Run;
 Run  *run_create(const char *root, char *err, size_t cap);
 Run  *run_open(const char *root, const char *id, char *err, size_t cap);
 void  run_close(Run *);
+const char *run_root(const Run *);            /* the project, resolved */
 const char *run_id(const Run *);
 const char *run_dir(const Run *);
 bool  run_write_json(Run *, const char *name, const cJSON *);  /* e.g. goal.json; atomic */
@@ -320,6 +344,71 @@ typedef struct {
 
 /* runs the task to DONE/cap; returns finish string (static); out_summary filled if non-NULL */
 const char *agent_run(Msgs *, Ui *, char *out_summary, size_t);
+
+/* a request error worth sending again (server busy, connection lost) */
+bool chat_error_transient(const char *error);
+
+/* planner.c — read the project, agree the goal, ask what is unclear, emit a
+   plan (design/orchestration.md 3). It changes nothing in the project. */
+#define GOAL_MAX_ITEMS 12
+#define PLANNER_MAX_QUESTIONS 4
+#define PLANNER_MAX_OPTIONS 3           /* free text is the fourth choice */
+#define PLANNER_ANSWER_MAX 1000
+
+typedef struct {
+    char *text;
+    char *in[GOAL_MAX_ITEMS], *out[GOAL_MAX_ITEMS], *done[GOAL_MAX_ITEMS];
+    int nin, nout, ndone;               /* at least one done criterion */
+} PlanGoal;
+
+typedef struct {
+    char *question;
+    char *label[PLANNER_MAX_OPTIONS];
+    char *detail[PLANNER_MAX_OPTIONS];  /* may be "" */
+    int n, recommended;                 /* 2 or 3 options; recommended: an index */
+} PlanQuestion;
+
+typedef enum { ANSWER_PLANNER, ANSWER_OPTION, ANSWER_TEXT } AnswerKind;
+typedef struct {
+    AnswerKind kind;                    /* ANSWER_PLANNER: "let the planner decide" */
+    int option;                         /* ANSWER_OPTION: index */
+    char text[PLANNER_ANSWER_MAX];      /* ANSWER_TEXT: UTF-8 */
+} PlanAnswer;
+
+typedef enum { GOAL_ACCEPT, GOAL_REDRAFT, GOAL_CANCEL } GoalChoice;
+
+/* Every member may be NULL. Strings passed in come from the model: clean_text
+   them before a terminal sees them (on_tool's detail is already cleaned). */
+typedef struct {
+    void (*on_status)(const char *what, void *ud);   /* the step now running */
+    void (*on_tool)(const char *name, const char *detail, void *ud);
+    void (*on_text)(const char *piece, void *ud);
+    void (*on_think)(const char *piece, void *ud);
+    /* may edit *g in place (see plan_goal_parse). NULL: accept */
+    GoalChoice (*confirm_goal)(PlanGoal *g, void *ud);
+    /* question i of n; *a starts as ANSWER_PLANNER. false: the owner cancels.
+       NULL: the planner decides them all */
+    bool (*ask)(const PlanQuestion *q, int i, int n, PlanAnswer *a, void *ud);
+    /* a reply was still unusable after one automatic retry. what: "goal",
+       "questions" or "plan". true: one more try. NULL: give up */
+    bool (*bad_reply)(const char *what, const char *error, void *ud);
+    void *ud;
+} PlannerUi;
+
+typedef enum { PLANNER_OK, PLANNER_CANCELLED, PLANNER_BAD, PLANNER_FAILED } PlannerResult;
+
+/* Runs the whole planning conversation for run's project, on the planner role
+   of the role table (g_cfg is restored on return). Writes goal.json, the
+   question and answer events, and plan.json into run; never approves. *plan is
+   the caller's, set only on PLANNER_OK; otherwise err says why. */
+PlannerResult planner_run(Run *run, const char *request, const PlannerUi *ui, Plan **plan,
+                          char *err, size_t cap);
+/* the project's files within about budget_tokens tokens; malloc'd, never NULL */
+char *planner_repo_map(const char *root, int budget_tokens);
+cJSON *plan_goal_json(const PlanGoal *);          /* {"text","in","out","done"}; caller owns */
+/* replaces *g with the goal in json; false (g untouched) with err */
+bool  plan_goal_parse(const char *json, PlanGoal *g, char *err, size_t cap);
+void  plan_goal_free(PlanGoal *);                 /* the strings; g is zeroed */
 
 /* tui.c */
 void tui_repl(void);

@@ -9,6 +9,8 @@
 #include <strings.h>
 #include <limits.h>
 #include <pwd.h>
+#include <regex.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <time.h>
 #ifdef __APPLE__
@@ -3926,4 +3928,572 @@ char *tool_edit_file(const char *cwd, const char *path, const char *old_str, con
     char buf[300];
     snprintf(buf, sizeof buf, "ok: edited %s at line %d (%zu bytes)", path, line, total);
     return str_dup(buf);
+}
+
+/* ---------- read-only tools (planner, design/orchestration.md 3) ----------
+   list_dir, read_file and search, run in this process: no shell, nothing
+   written. What they return goes to the model's server, so besides staying in
+   the project they refuse links on the way, files with another name elsewhere,
+   credential stores, git data and files whose name or content says secret. A
+   name must be spelled exactly as the directory lists it: a filesystem that
+   folds case or Unicode cannot be used to slip past the checks. */
+
+#define RO_OUT       (24 * 1024)           /* one tool result */
+#define RO_LINE      500                   /* bytes of one line shown */
+#define RO_READ_MAX  (4 * 1024 * 1024)
+#define RO_GREP_FILE (1024 * 1024)
+#define RO_ENTRIES   500
+#define RO_HITS      100
+#define RO_FILES     5000
+#define RO_DEPTH     24
+#define RO_SECONDS   10
+
+#define RO_NO_SECRET "error: not available: git data or a file that may hold secrets"
+
+static bool ends_with(const char *s, const char *end) {
+    size_t n = strlen(s), e = strlen(end);
+    return n >= e && !strcasecmp(s + n - e, end);
+}
+
+/* secrets or credentials as a dot-separated part of the name of a data file:
+   secrets.prod.yaml, credentials.yml.enc, never credentials.go */
+static bool ro_secret_data(const char *n) {
+    static const char *const stems[] = {"secrets", "secret", "credentials", NULL};
+    static const char *const data[] = {"json", "yml", "yaml", "toml", "xml", "ini", "txt", "csv",
+        "db", "env", "properties", "enc", NULL};
+    bool stem = false, last = false;
+    const char *part = n;
+    for (;;) {
+        size_t len = strcspn(part, ".");
+        last = false;
+        for (int i = 0; stems[i]; i++)
+            if (len == strlen(stems[i]) && !strncasecmp(part, stems[i], len)) stem = last = true;
+        if (!part[len]) break;
+        part += len + 1;
+    }
+    if (last) return true;                 /* the bare word ends the name */
+    for (int i = 0; stem && data[i]; i++)
+        if (!strcasecmp(part, data[i])) return true;
+    return false;
+}
+
+/* a file or directory of this name is never opened or listed */
+static bool ro_secret_name(const char *n) {
+    static const char *const exact[] = {
+        ".git", ".fw", ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud",
+        ".netrc", "_netrc", ".npmrc", "npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc",
+        ".git-credentials", ".htpasswd", ".pgpass", ".vault-token", ".envrc", "kubeconfig",
+        ".bash_history", ".zsh_history", ".zhistory", ".sh_history", ".history",
+        ".python_history", ".node_repl_history", ".psql_history", ".mysql_history",
+        "application_default_credentials.json", "auth.json", ".s3cfg", "env.production",
+        "env.local", "env.prod", "env.staging", "env.development", NULL};
+    static const char *const ends[] = {
+        ".pem", ".key", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".ppk", ".kdbx",
+        ".mobileprovision", ".tfstate", ".tfstate.backup", ".tfvars", ".tfvars.json",
+        ".git" /* a bare repository */, NULL};
+    for (int i = 0; exact[i]; i++)
+        if (!strcasecmp(n, exact[i])) return true;
+    for (int i = 0; ends[i]; i++)
+        if (ends_with(n, ends[i])) return true;
+    if (ro_secret_data(n)) return true;
+    if (!strncasecmp(n, "id_rsa", 6) || !strncasecmp(n, "id_dsa", 6) ||
+        !strncasecmp(n, "id_ecdsa", 8) || !strncasecmp(n, "id_ed25519", 10))
+        return !ends_with(n, ".pub");
+    if ((!strncasecmp(n, "service-account", 15) || !strncasecmp(n, "serviceaccount", 14) ||
+         !strncasecmp(n, "client_secret", 13)) && ends_with(n, ".json"))
+        return true;
+    /* .env, .env.local, prod.env: but not the templates that document them */
+    if (ends_with(n, ".example") || ends_with(n, ".sample") || ends_with(n, ".template") ||
+        ends_with(n, ".dist"))
+        return false;
+    if (!strncasecmp(n, ".env-", 5) || !strncasecmp(n, ".env_", 5) || ends_with(n, ".env"))
+        return true;
+    for (const char *s = n; (s = strchr(s, '.')) != NULL; s++)
+        if (!strncasecmp(s, ".env.", 5)) return true;
+    return false;
+}
+
+/* dependency and build trees: walked only when asked for by path */
+static bool ro_bulk_dir(const char *n) {
+    static const char *const names[] = {"node_modules", ".venv", "venv", "__pycache__", "target",
+        "build", "dist", "out", ".next", ".nuxt", ".gradle", "Pods", "DerivedData", "vendor",
+        ".cache", "coverage", "build-asan", ".worktrees", NULL};
+    return one_of(n, names) || ends_with(n, ".dSYM");
+}
+
+static bool ro_private_key(const char *s) {
+    /* one pass, line by line: nothing here measures the rest of the file again */
+    for (size_t n; *s; s += n + (s[n] != 0)) {
+        n = strcspn(s, "\n");
+        bool begun = false;
+        for (size_t i = 0; i + 11 <= n; i++) {
+            if (!memcmp(s + i, "-----BEGIN ", 11)) begun = true;
+            else if (begun && !memcmp(s + i, "PRIVATE KEY", 11)) return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    char real[PATH_MAX];   /* the project, resolved */
+    bool stores;           /* a credential store is below it: check every entry */
+} RoRoot;
+
+static bool store_inside(const char *store, void *root) { return path_under(root, store); }
+
+static const char *ro_root(const char *root, RoRoot *r) {
+    if (!root || !realpath(root, r->real)) return "error: cannot resolve the project directory";
+    if (in_secret_store(r->real)) return "error: the project is inside a credential store";
+    r->stores = each_secret(store_inside, r->real);
+    return NULL;
+}
+
+/* name is listed in dir byte for byte */
+static bool ro_listed(int dir, const char *name) {
+    int fd = openat(dir, ".", O_RDONLY | O_DIRECTORY);
+    DIR *d = fd < 0 ? NULL : fdopendir(fd);
+    if (!d) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
+    bool found = false;
+    for (struct dirent *e; !found && (e = readdir(d));) found = !strcmp(e->d_name, name);
+    closedir(d);
+    return found;
+}
+
+/* what was asked for may name a secret even where it links to an ordinary file */
+static bool ro_asked_secret(const RoRoot *r, const char *path) {
+    size_t n = strlen(r->real);
+    if (!strncmp(path, r->real, n) && (path[n] == '/' || !path[n])) path += n;
+    char parts[PATH_MAX], *save = NULL;
+    snprintf(parts, sizeof parts, "%s", path);
+    for (char *tok = strtok_r(parts, "/", &save); tok; tok = strtok_r(NULL, "/", &save))
+        if (strcmp(tok, ".") && strcmp(tok, "..") && ro_secret_name(tok)) return true;
+    return false;
+}
+
+/* Open path below the project for reading. rel (PATH_MAX) gets where it really
+   is, "" for the project itself. -1 with *err set. */
+static int ro_open(const RoRoot *r, const char *path, char *rel, const char **err) {
+    char abs[PATH_MAX];
+    if (!path || !*path) path = ".";
+    *err = resolve_confined(r->real, path, abs, sizeof abs, false);
+    if (*err) return -1;
+    if (!is_within(r->real, abs)) { *err = "error: path escapes working dir"; return -1; }
+    if (ro_asked_secret(r, path)) { *err = RO_NO_SECRET; return -1; }
+    const char *s = abs + strlen(r->real);
+    while (*s == '/') s++;
+    snprintf(rel, PATH_MAX, "%s", s);
+    int fd = open(r->real, O_RDONLY | O_DIRECTORY);
+    char parts[PATH_MAX], *save = NULL;
+    snprintf(parts, sizeof parts, "%s", rel);
+    for (char *tok = strtok_r(parts, "/", &save); fd >= 0 && tok; tok = strtok_r(NULL, "/", &save)) {
+        int next = -1;
+        if (ro_secret_name(tok)) *err = RO_NO_SECRET;
+        else if (!ro_listed(fd, tok))
+            *err = "error: no such file (spell names exactly as list_dir shows them)";
+        else {
+            next = openat(fd, tok, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            if (next < 0) *err = "error: cannot open it";
+        }
+        close(fd);
+        fd = next;
+    }
+    if (fd < 0 && !*err) *err = "error: cannot open the project";
+    return fd;
+}
+
+/* a plain file under one name: its whole text, or NULL with *why */
+static char *ro_slurp(int fd, size_t max, size_t *len, const char **why) {
+    struct stat st;
+    *why = "error: not a regular file";
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return NULL;
+    *why = "error: file has several hard links — not read";
+    if (st.st_nlink > 1) return NULL;
+    *why = "error: file too large";
+    if (st.st_size < 0 || (size_t)st.st_size > max) return NULL;
+    char *b = malloc((size_t)st.st_size + 1);
+    *why = "error: cannot read it";
+    if (!b) return NULL;
+    size_t n = 0;
+    while (n < (size_t)st.st_size) {
+        ssize_t got = read(fd, b + n, (size_t)st.st_size - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        n += (size_t)got;
+    }
+    b[n] = 0;
+    if (memchr(b, 0, n)) *why = "error: binary file";
+    else if (ro_private_key(b)) *why = RO_NO_SECRET;
+    else {
+        *len = n;
+        *why = NULL;
+        return b;
+    }
+    free(b);
+    return NULL;
+}
+
+typedef struct { char *s; size_t n; bool full; } RoText;   /* s holds RO_OUT */
+
+__attribute__((format(printf, 2, 3)))
+static void ro_add(RoText *t, const char *fmt, ...) {
+    if (t->full) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(t->s + t->n, RO_OUT - t->n, fmt, ap);
+    va_end(ap);
+    if (w < 0 || (size_t)w >= RO_OUT - t->n) {
+        t->s[t->n] = 0;
+        t->full = true;
+    } else t->n += (size_t)w;
+}
+
+static char *ro_done(RoText *t, const char *cut) {
+    size_t n = t->n + strlen(cut) + 1;
+    char *s = malloc(n);
+    if (s) snprintf(s, n, "%s%s", t->s, t->full ? cut : "");
+    free(t->s);
+    if (s) utf8_sanitize(s);
+    return s ? s : str_dup("error: out of memory");
+}
+
+typedef struct { char *name; struct stat st; } RoEntry;
+
+static int ro_by_name(const void *a, const void *b) {
+    return strcmp(((const RoEntry *)a)->name, ((const RoEntry *)b)->name);
+}
+
+static void ro_entries_free(RoEntry *v, int n) {
+    for (int i = 0; i < n; i++) free(v[i].name);
+    free(v);
+}
+
+/* the entries of dir the tools may name, sorted. rel is dir's own path.
+   *hidden counts the ones left out, *capped says there were too many to read
+   them all. -1: cannot be read */
+static int ro_entries(const RoRoot *r, int dir, const char *rel, RoEntry **out, int *hidden,
+                      bool *capped) {
+    int fd = openat(dir, ".", O_RDONLY | O_DIRECTORY);
+    DIR *d = fd < 0 ? NULL : fdopendir(fd);
+    *out = NULL;
+    *hidden = 0;
+    *capped = false;
+    if (!d) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    int n = 0, cap = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (n == RO_FILES) {
+            *capped = true;
+            break;
+        }
+        char full[PATH_MAX];
+        struct stat st;
+        if (fstatat(dir, e->d_name, &st, AT_SYMLINK_NOFOLLOW)) continue;
+        if (ro_secret_name(e->d_name) ||
+            (r->stores && (snprintf(full, sizeof full, "%s/%s%s%s", r->real, rel, *rel ? "/" : "",
+                                    e->d_name) >= (int)sizeof full || in_secret_store(full)))) {
+            (*hidden)++;
+            continue;
+        }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 64;
+            RoEntry *nv = realloc(*out, (size_t)cap * sizeof *nv);
+            if (!nv) break;
+            *out = nv;
+        }
+        (*out)[n].name = str_dup(e->d_name);
+        (*out)[n].st = st;
+        if ((*out)[n].name) n++;
+    }
+    closedir(d);
+    if (n) qsort(*out, (size_t)n, sizeof **out, ro_by_name);
+    return n;
+}
+
+/* every file below dir the tools may open, in name order; links, hard-linked
+   files and bulk directories are passed over. false: stopped */
+typedef bool (*RoVisit)(int dir, const char *name, const char *rel, const struct stat *st, void *ud);
+
+typedef struct {
+    const RoRoot *root;
+    RoVisit fn;
+    void *ud;
+    int files;
+    time_t until;
+    bool cut;              /* a limit ended the walk */
+} RoWalk;
+
+static bool ro_walk_dir(RoWalk *w, int dir, const char *rel, int depth) {
+    RoEntry *v;
+    bool capped;
+    int hidden, n = ro_entries(w->root, dir, rel, &v, &hidden, &capped);
+    if (capped) w->cut = true;
+    bool go = true;
+    /* the files of a directory before what is below it: a large tree must not
+       hide the files beside it */
+    for (int k = 0; go && n > 0 && k < 2 * n; k++) {
+        int i = k % n;
+        if (S_ISDIR(v[i].st.st_mode) != (k >= n)) continue;
+        char sub[PATH_MAX];
+        if (snprintf(sub, sizeof sub, "%s%s%s", rel, *rel ? "/" : "", v[i].name) >= (int)sizeof sub)
+            continue;
+        if (g_abort || w->files >= RO_FILES || time(NULL) > w->until) {
+            w->cut = true;
+            go = false;
+        } else if (S_ISDIR(v[i].st.st_mode)) {
+            if (depth >= RO_DEPTH || ro_bulk_dir(v[i].name)) continue;
+            int fd = openat(dir, v[i].name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (fd < 0) continue;
+            go = ro_walk_dir(w, fd, sub, depth + 1);
+            close(fd);
+        } else if (S_ISREG(v[i].st.st_mode) && v[i].st.st_nlink == 1) {
+            w->files++;
+            go = w->fn(dir, v[i].name, sub, &v[i].st, w->ud);
+        }
+    }
+    ro_entries_free(v, n > 0 ? n : 0);
+    return go;
+}
+
+typedef struct { RoFileFn fn; void *ud; } RoPublic;
+
+static bool ro_public(int dir, const char *name, const char *rel, const struct stat *st, void *ud) {
+    (void)dir; (void)name;
+    RoPublic *p = ud;
+    return p->fn(rel, (long long)st->st_size, p->ud);
+}
+
+bool ro_walk(const char *root, RoFileFn fn, void *ud) {
+    RoRoot r;
+    char rel[PATH_MAX];
+    const char *err = ro_root(root, &r);
+    int fd = err ? -1 : ro_open(&r, ".", rel, &err);
+    if (fd < 0) return false;
+    RoPublic p = {fn, ud};
+    RoWalk w = {.root = &r, .fn = ro_public, .ud = &p, .until = time(NULL) + RO_SECONDS};
+    bool all = ro_walk_dir(&w, fd, "", 0) && !w.cut;
+    close(fd);
+    return all;
+}
+
+char *tool_list_dir(const char *root, const char *path) {
+    RoRoot r;
+    char rel[PATH_MAX];
+    const char *err = ro_root(root, &r);
+    int fd = err ? -1 : ro_open(&r, path, rel, &err);
+    if (fd < 0) return str_dup(err);
+    RoEntry *v;
+    bool capped;
+    int hidden, n = ro_entries(&r, fd, rel, &v, &hidden, &capped);
+    close(fd);
+    if (n < 0) return str_dup("error: not a directory");
+    RoText t = {.s = calloc(1, RO_OUT)};
+    if (!t.s) { ro_entries_free(v, n); return str_dup("error: out of memory"); }
+    ro_add(&t, "%s:\n", *rel ? rel : ".");
+    /* first, where a long listing cannot push it out */
+    if (capped) ro_add(&t, "(directory cut: only %d of its entries were read)\n", RO_FILES);
+    for (int i = 0; i < n && i < RO_ENTRIES; i++) {
+        if (S_ISDIR(v[i].st.st_mode)) ro_add(&t, "%s/\n", v[i].name);
+        else if (S_ISLNK(v[i].st.st_mode)) ro_add(&t, "%s (symbolic link)\n", v[i].name);
+        else ro_add(&t, "%s (%lld bytes)\n", v[i].name, (long long)v[i].st.st_size);
+    }
+    if (n > RO_ENTRIES) ro_add(&t, "(%d more entries not shown)\n", n - RO_ENTRIES);
+    if (hidden) ro_add(&t, "(%d not shown: git data or secrets)\n", hidden);
+    ro_entries_free(v, n);
+    return ro_done(&t, "(listing cut)\n");
+}
+
+char *tool_read_file(const char *root, const char *path, long offset, long limit) {
+    RoRoot r;
+    char rel[PATH_MAX];
+    const char *err = ro_root(root, &r);
+    int fd = err ? -1 : ro_open(&r, path, rel, &err);
+    if (fd < 0) return str_dup(err);
+    size_t len = 0;
+    char *data = ro_slurp(fd, RO_READ_MAX, &len, &err);
+    close(fd);
+    if (!data) return str_dup(err);
+    if (offset < 1) offset = 1;
+    if (limit < 1) limit = LONG_MAX;
+    RoText t = {.s = calloc(1, RO_OUT)};
+    if (!t.s) { free(data); return str_dup("error: out of memory"); }
+    long line = 0, shown = 0;
+    for (const char *s = data; s < data + len;) {
+        size_t n = strcspn(s, "\n");
+        line++;
+        if (line >= offset && shown < limit && !t.full) {
+            ro_add(&t, "%ld\t%.*s%s\n", line, (int)(n < RO_LINE ? n : RO_LINE), s,
+                   n > RO_LINE ? " [line cut]" : "");
+            if (!t.full) shown++;
+        }
+        s += n + 1;
+    }
+    free(data);
+    if (!shown) ro_add(&t, "(no lines from %ld: the file has %ld)\n", offset, line);
+    else if (offset + shown - 1 < line && !t.full)
+        ro_add(&t, "(%ld lines in all)\n", line);
+    char cut[96];
+    snprintf(cut, sizeof cut, "(cut after line %ld of %ld: read on with offset)\n",
+             offset + shown - 1, line);
+    return ro_done(&t, cut);
+}
+
+typedef struct {
+    RoText t;
+    const char *pattern;
+    regex_t re;
+    bool regex;
+    int hits, skipped;
+} RoGrep;
+
+static void ro_grep_text(RoGrep *g, const char *rel, char *data, size_t len) {
+    long line = 0;
+    for (char *s = data; s < data + len && g->hits < RO_HITS && !g->t.full;) {
+        size_t n = strcspn(s, "\n");
+        line++;
+        s[n] = 0;
+        char *over = n > 4 * RO_LINE ? s + 4 * RO_LINE : NULL;   /* a bound for regexec */
+        if (over) *over = 0;
+        if (g->regex ? !regexec(&g->re, s, 0, NULL, 0) : strstr(s, g->pattern) != NULL) {
+            ro_add(&g->t, "%s:%ld: %.200s\n", rel, line, s);
+            g->hits++;
+        }
+        s += n + 1;
+    }
+}
+
+static void ro_grep_fd(RoGrep *g, int fd, const char *rel) {
+    const char *why;
+    size_t len = 0;
+    char *data = ro_slurp(fd, RO_GREP_FILE, &len, &why);
+    if (!data) g->skipped++;
+    else ro_grep_text(g, rel, data, len);
+    free(data);
+}
+
+static bool ro_grep_visit(int dir, const char *name, const char *rel, const struct stat *st,
+                          void *ud) {
+    (void)st;
+    RoGrep *g = ud;
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        ro_grep_fd(g, fd, rel);
+        close(fd);
+    }
+    return g->hits < RO_HITS && !g->t.full;
+}
+
+char *tool_search(const char *root, const char *pattern, const char *path) {
+    if (!pattern || !*pattern || strlen(pattern) > 200 || strchr(pattern, '\n'))
+        return str_dup("error: pattern must be one line of 1 to 200 characters");
+    RoRoot r;
+    char rel[PATH_MAX];
+    const char *err = ro_root(root, &r);
+    int fd = err ? -1 : ro_open(&r, path, rel, &err);
+    if (fd < 0) return str_dup(err);
+    RoGrep g = {.t = {.s = calloc(1, RO_OUT)}, .pattern = pattern};
+    if (!g.t.s) { close(fd); return str_dup("error: out of memory"); }
+    /* repetition counts and back references can take exponential time or
+       memory: such a pattern is searched as the text it is */
+    bool plain = strchr(pattern, '{') != NULL;
+    for (const char *p = pattern; (p = strchr(p, '\\')) != NULL; p += p[1] ? 2 : 1)
+        if (p[1] >= '0' && p[1] <= '9') plain = true;
+    g.regex = !plain && !regcomp(&g.re, pattern, REG_EXTENDED | REG_NOSUB);
+    struct stat st;
+    bool cut = false;
+    if (!fstat(fd, &st) && S_ISDIR(st.st_mode)) {
+        RoWalk w = {.root = &r, .fn = ro_grep_visit, .ud = &g, .until = time(NULL) + RO_SECONDS};
+        ro_walk_dir(&w, fd, rel, 0);
+        cut = w.cut;
+    } else ro_grep_fd(&g, fd, rel);
+    close(fd);
+    if (g.regex) regfree(&g.re);
+    if (!g.hits) ro_add(&g.t, "no matches\n");
+    if (g.hits >= RO_HITS) ro_add(&g.t, "(stopped at %d matches: narrow the pattern or path)\n", RO_HITS);
+    if (cut) ro_add(&g.t, "(search stopped early: give a narrower path)\n");
+    if (g.skipped) ro_add(&g.t, "(%d large, binary or private files skipped)\n", g.skipped);
+    return ro_done(&g.t, "(results cut: narrow the pattern or path)\n");
+}
+
+/* one entry of the tools array: parameters are "name:type" */
+static cJSON *ro_def(const char *name, const char *what, const char *const *params,
+                     const char *required) {
+    cJSON *tool = cJSON_CreateObject(), *fn, *pa, *props, *req;
+    cJSON_AddStringToObject(tool, "type", "function");
+    fn = cJSON_AddObjectToObject(tool, "function");
+    cJSON_AddStringToObject(fn, "name", name);
+    cJSON_AddStringToObject(fn, "description", what);
+    pa = cJSON_AddObjectToObject(fn, "parameters");
+    cJSON_AddStringToObject(pa, "type", "object");
+    props = cJSON_AddObjectToObject(pa, "properties");
+    for (; *params; params++) {
+        char key[32];
+        size_t n = strcspn(*params, ":");
+        snprintf(key, sizeof key, "%.*s", (int)n, *params);
+        cJSON_AddStringToObject(cJSON_AddObjectToObject(props, key), "type", *params + n + 1);
+    }
+    req = cJSON_AddArrayToObject(pa, "required");
+    if (required) cJSON_AddItemToArray(req, cJSON_CreateString(required));
+    return tool;
+}
+
+cJSON *ro_tool_defs(void) {
+    static const char *const list[] = {"path:string", NULL};
+    static const char *const file[] = {"path:string", "offset:integer", "limit:integer", NULL};
+    static const char *const grep[] = {"pattern:string", "path:string", NULL};
+    cJSON *tools = cJSON_CreateArray();
+    cJSON_AddItemToArray(tools, ro_def("list_dir",
+        "List one directory of the project. path is relative; leave it out for the project root.",
+        list, NULL));
+    cJSON_AddItemToArray(tools, ro_def("read_file",
+        "Read a text file of the project, with line numbers. offset is the first line, limit the number of lines.",
+        file, "path"));
+    cJSON_AddItemToArray(tools, ro_def("search",
+        "Search the project's text files for a POSIX extended regular expression. path narrows it to a file or directory.",
+        grep, "pattern"));
+    return tools;
+}
+
+static long ro_number(const cJSON *args, const char *key) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(args, key);
+    double d = cJSON_IsNumber(v) ? v->valuedouble : 0;
+    return d >= 1 && d < 1e9 ? (long)d : 0;
+}
+
+static const char *ro_string(const cJSON *args, const char *key) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(args, key);
+    return cJSON_IsString(v) ? v->valuestring : NULL;
+}
+
+char *ro_tool_run(const char *root, const char *name, const char *rawargs) {
+    int which = !strcmp(name, "list_dir") ? 0 : !strcmp(name, "read_file") ? 1
+              : !strcmp(name, "search") ? 2 : -1;
+    /* the only dispatch the planner has: nothing here runs or writes */
+    if (which < 0) {
+        char buf[200];
+        snprintf(buf, sizeof buf, "error: unknown tool '%.40s' — this session is read-only: use "
+                                  "list_dir, read_file or search", name);
+        utf8_sanitize(buf);
+        return str_dup(buf);
+    }
+    cJSON *args = args_parse_strict(rawargs && *rawargs ? rawargs : "{}");
+    if (!args) return str_dup("error: bad arguments: not complete valid JSON");
+    const char *path = ro_string(args, "path");
+    char *out;
+    if (which == 0) out = tool_list_dir(root, path);
+    else if (which == 1)
+        out = path && *path ? tool_read_file(root, path, ro_number(args, "offset"),
+                                             ro_number(args, "limit"))
+                            : str_dup("error: bad arguments, need \"path\"");
+    else {
+        const char *pattern = ro_string(args, "pattern");
+        out = tool_search(root, pattern, path);
+    }
+    cJSON_Delete(args);
+    return out;
 }
