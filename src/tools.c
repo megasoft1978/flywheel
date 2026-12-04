@@ -2732,7 +2732,10 @@ static bool rm_entry(int dir, const char *name, dev_t dev, int depth) {
     if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
     if (st.st_dev != dev) return false;
 #ifdef __APPLE__
-    if (st.st_flags) fchflagsat(dir, name, 0, AT_SYMLINK_NOFOLLOW);
+    /* only what blocks removal, and never on a file with another name: that
+       inode may be the owner's, hard-linked in, and keeps its flags */
+    if ((st.st_flags & (UF_IMMUTABLE | UF_APPEND)) && (S_ISDIR(st.st_mode) || st.st_nlink == 1))
+        fchflagsat(dir, name, st.st_flags & ~(UF_IMMUTABLE | UF_APPEND), AT_SYMLINK_NOFOLLOW);
 #endif
     if (!S_ISDIR(st.st_mode)) return !unlinkat(dir, name, 0) || errno == ENOENT;
     int fd = depth > 200 ? -1 : openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);

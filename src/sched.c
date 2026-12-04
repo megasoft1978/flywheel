@@ -2165,10 +2165,13 @@ static bool make_worktree(Sched *s, int i) {
     snprintf(k->admin, sizeof k->admin, "%s", admin);
     status(s, "provisioning");
     char *why = NULL;
-    if (provision(s, wt, &why) != GATE_PASS) {
+    GateResult made_ok = provision(s, wt, &why);
+    if (made_ok != GATE_PASS) {
         if (!*s->paused && !g_abort) {
             utf8_sanitize(why);
-            set_state(s, i, TS_BLOCKED, why);
+            /* a setup that fails is an attempt, and the next brief has what it printed */
+            if (made_ok == GATE_FAIL) attempt_failed(s, i, why);
+            else set_state(s, i, TS_BLOCKED, why);
         }
         free(why);
         return false;
