@@ -37,6 +37,10 @@ typedef struct {
     bool  model_flag;    /* -m was given */
     Role  role;          /* --role only: send the model profile's request fields */
     char *effort;        /* with a role; NULL: the profile's default */
+    bool  worker;        /* --worker: one task of a plan (worker.c) */
+    bool  resumed;       /* --resumed: the worker's earlier edits are there */
+    bool  strict_box;    /* workers and gates: git data read-only, sandbox required,
+                            nothing outlives a command (a worker: its run) */
 } Cfg;
 
 extern Cfg g_cfg;
@@ -86,6 +90,7 @@ typedef struct {
     void (*on_think)(const char *piece, void *ud);  /* streamed reasoning deltas */
     void *ud;
     bool stream;
+    void (*on_first)(void *ud);   /* first content, reasoning or tool-call delta */
 } StreamCb;
 
 typedef struct {
@@ -95,6 +100,7 @@ typedef struct {
     char *finish;         /* "stop"|"length"|"tool_calls"|... */
     int   prompt_tokens, completion_tokens;
     double secs;
+    double gen_secs;      /* from the first delta to the end; 0 if none came */
     char *error;          /* set on failure */
 } ChatResp;
 
@@ -174,6 +180,14 @@ char *run_bash_status(const char *cmd, const char *cwd, int timeout_s, int *code
    false: not run, *err says why and *out is NULL */
 bool  run_script(const char *script, const char *a1, const char *a2, const char *work,
                  const char *ro, int timeout_s, char **out, char **err);
+/* no sandboxed command can read or write the absolute path (there or not):
+   it is in ~/.config/flywheel or another closed store */
+bool  sandbox_hides(const char *path);
+/* from now on every command of this process is named for (pid, start) */
+void  sandbox_task_mark(pid_t pid, unsigned long long start);
+/* kill every process of the commands named for (pid, start), detached ones
+   too; grace lets finishing ones finish. false: some are still alive */
+bool  sandbox_sweep_task(pid_t pid, unsigned long long start, bool grace);
 char *deny_check(const char *cmd, const char *cwd);              /* NULL=ok, else static reason */
 char *heredoc_fix(const char *cmd);                              /* returns new or copy */
 bool  cmd_is_write(const char *cmd);
@@ -347,6 +361,57 @@ const char *agent_run(Msgs *, Ui *, char *out_summary, size_t);
 
 /* a request error worth sending again (server busy, connection lost) */
 bool chat_error_transient(const char *error);
+
+/* worker.c — a worker is a child `flywheel --worker`, one-shot, running one
+   task (design/orchestration.md 5). It writes one JSON object per line to its
+   --transcript, each with "e" (kind) and "time" (epoch seconds):
+     run_start   pid, model
+     turn_start  turn
+     first_token (once per request: again after a retried one)
+     turn_end    turn, completion_tokens, prompt_tokens (the context size),
+                 gen_secs (from the first token), finish, content
+     tool_start  id, name, arguments (the string the model sent)
+     tool_end    id, status (exit status; -1 killed or timed out; for the other
+                 tools 0 ok, 1 error; null: not executed), output
+     question    id, kind, and for choice: text, options, recommended (index);
+                 for network: command; for outside_write: path, reason
+     steer_ack   line (of the steering file, from 1), text
+     run_end     finish, summary (the last reply)
+   Strings come from the model and its commands: clean_text them before a
+   terminal sees them. The steering file holds lines {"text": "..."}; the grant
+   file {"network": ["exact command", ...]}, each entry removed when used. */
+#define WORKER_EXIT_DONE     0
+#define WORKER_EXIT_FAILED   1    /* as any other status: not done */
+#define WORKER_EXIT_REFUSED  2    /* it did not start */
+#define WORKER_EXIT_WAITING  3    /* it asked a question */
+#define WORKER_STOP_GRACE_MS 5000
+
+/* the child. transcript and steer/grants (may be NULL) must be absolute paths
+   the sandbox hides. parent: getppid() as main() started; the process stops
+   itself once that one is gone. false: err says why, nothing started */
+bool  worker_start(const char *transcript, const char *steer, const char *grants, pid_t parent,
+                   char *err, size_t cap);
+void  worker_event(const char *kind, cJSON *fields);   /* takes fields (may be NULL) */
+void  worker_first_token(void *ud);
+int   worker_steer(Msgs *);              /* adds new steering lines; returns how many */
+void  worker_steer_restore(Msgs *);      /* puts back what a prune or reset cut */
+bool  worker_granted(const char *cmd);
+bool  worker_grant_take(const char *cmd);   /* use it up; false: do not run */
+/* the ask tool: the result for the model; *asked: a question was recorded */
+char *worker_ask(const char *call_id, const char *rawargs, const char *cwd, bool *asked);
+bool  worker_ask_network(const char *call_id, const char *cmd);
+void  worker_end(const char *finish, const char *summary);  /* sweeps, then run_end */
+
+/* the parent. The events of a transcript from byte *offset on, complete lines
+   only: an array (caller owns), *offset moved past them. Lines that are not
+   events are passed over. NULL: the file cannot be read */
+cJSON *worker_events_read(const char *path, long long *offset);
+/* a RunStopFn: SIGINT, then after the grace (*ud as int milliseconds, NULL:
+   WORKER_STOP_GRACE_MS) SIGKILL, then every process of its commands. Reaping a
+   child stays the caller's. false: something is still alive */
+bool  worker_stop(pid_t pid, unsigned long long start, void *ud);
+/* for a worker that is gone, however it ended: kill what its commands left */
+bool  worker_sweep(pid_t pid, unsigned long long start);
 
 /* planner.c — read the project, agree the goal, ask what is unclear, emit a
    plan (design/orchestration.md 3). It changes nothing in the project. */

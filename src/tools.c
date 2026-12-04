@@ -1411,6 +1411,10 @@ static bool gitdir_name(const char *n) {
         || !strcasecmp(n, "sequencer");
 }
 
+/* git data of a repository that is its own git directory */
+static const char *const GIT_BARE[] = {"objects", "refs", "logs", "HEAD", "packed-refs", "index",
+                                       NULL};
+
 /* bare_like, or a HEAD file already there: the root counts as a repository */
 static bool root_bare(const char *proj) {
     char p[PATH_MAX];
@@ -2086,13 +2090,13 @@ static bool linked_worktree(const char *proj, Linked *w) {
 }
 
 /* the project, TMPDIR, and of a linked worktree its git directory and objects,
-   refs and logs of the repository */
+   refs and logs of the repository; workers and gates get neither of the last two */
 static void writable(Areas *a, const char *proj, const char *tmp, const Linked *w) {
     static const char *const shared[] = {"objects", "refs", "logs", NULL};
     a->n = 0;
     snprintf(a->dir[a->n++], PATH_MAX, "%s", proj);
     if (tmp) snprintf(a->dir[a->n++], PATH_MAX, "%s", tmp);
-    if (!w) return;
+    if (!w || g_cfg.strict_box) return;
     snprintf(a->dir[a->n++], PATH_MAX, "%s", w->dir);
     for (int i = 0; shared[i]; i++)
         if (join(a->dir[a->n], w->common, shared[i])) a->n++;
@@ -2514,6 +2518,60 @@ static void sb_uv_git(Sb *b, const char *tmp) {
     sb_add(b, ")");
 }
 
+/* ----- workers and gates (g_cfg.strict_box, design/orchestration.md 4) -----
+   No git data is writable, wherever it lies, nested repositories too: nothing
+   they run can commit, move a ref, change an index or add an object. Only the
+   parent does. */
+static void sb_commondir(Sb *b, const char *gitdir) {
+    char file[PATH_MAX], line[PATH_MAX], common[PATH_MAX];
+    if (join(file, gitdir, "commondir") && first_line(file, line, sizeof line)
+        && resolve_from(gitdir, line, common)) sb_path(b, common);
+}
+
+static void sb_git_readonly(Sb *b, const char *proj, const char *other, const Linked *w) {
+    char git[PATH_MAX], name[256], tail[300], at[SBX_RX];
+    sb_add(b, "(deny file-write*");
+    snprintf(tail, sizeof tail, "/%s(/|$)", fold(".git", name));
+    sb_regex(b, "", tail);
+    if (!join(git, proj, ".git")) b->full = true;
+    else {
+        sb_path(b, git);
+        sb_commondir(b, git);
+    }
+    if (other) {
+        sb_path(b, other);
+        sb_commondir(b, other);
+    }
+    if (w) {
+        sb_path(b, w->dir);
+        sb_path(b, w->common);
+    }
+    if (root_bare(proj)) {   /* in any case of the letters */
+        re_path(proj, at, sizeof at);
+        for (int i = 0; GIT_BARE[i]; i++) {
+            snprintf(tail, sizeof tail, "/%s(/|$)", fold(GIT_BARE[i], name));
+            char head[SBX_RX + 2];
+            snprintf(head, sizeof head, "^%s", at);
+            sb_regex(b, head, tail);
+        }
+    }
+    sb_add(b, ")");
+}
+
+/* a worker's commands all carry one name, made of its pid and start time, so
+   that it and its parent can find them. "": not a worker */
+static char sbx_task[96];
+
+static void sbx_task_name(char *out, size_t cap, pid_t pid, unsigned long long start) {
+    snprintf(out, cap, "fw.task.%ld.%llu", (long)pid, start);
+}
+
+static void sb_mark(Sb *b, const char *mark) {
+    char rule[160];
+    snprintf(rule, sizeof rule, "(allow mach-lookup (global-name \"%s-a\"))", mark);
+    sb_add(b, rule);
+}
+
 /* malloc'd profile, NULL if it cannot be built whole: the command is then not
    run. tmp, mark and ro (one more place to read, never to write) may be NULL. */
 static char *sbx_profile(const char *cwd, const char *tmp, bool net, const char *mark,
@@ -2563,16 +2621,14 @@ static char *sbx_profile(const char *cwd, const char *tmp, bool net, const char 
     sb_add(&b, ")");
     sb_project(&b, &areas, repo, linked ? &w : NULL);
     sb_names(&b, proj, repo, other);
+    if (g_cfg.strict_box && !sbx_probing) sb_git_readonly(&b, proj, other, linked ? &w : NULL);
     if (tmp) sb_uv_git(&b, rtmp);
     /* a directory clone brings what is inside past the name rules, a .git the
        command then cannot remove; files are still cloned (cp -c) */
     sb_add(&b, "(deny file-clone (vnode-type DIRECTORY))");
     /* names this command's processes, so that all of them can be found later */
-    if (mark) {
-        char rule[160];
-        snprintf(rule, sizeof rule, "(allow mach-lookup (global-name \"%s-a\"))", mark);
-        sb_add(&b, rule);
-    }
+    if (mark) sb_mark(&b, mark);
+    if (*sbx_task && !sbx_probing) sb_mark(&b, sbx_task);
     /* IP and name lookup only: other unix sockets (Docker, ssh-agent) stay shut */
     if (net)
         sb_add(&b,
@@ -2668,7 +2724,7 @@ static const char *sbx_tmpdir(void) {
     return sbx_tmp;
 }
 
-#define SBX_NENV 11
+#define SBX_NENV 12
 
 static bool through_link(const char *path) {
     char p[PATH_MAX];
@@ -2781,6 +2837,9 @@ static void sbx_env(char **env, const char *cwd, const char *tmp) {
             snprintf(env[n++], len, "%s=%s%s", own[i][0], tmp, own[i][1]);
         }
     }
+    /* go stamps binaries by running git in the main checkout, which a task's
+       worktree below it may not be able to read: the build would fail */
+    if (g_cfg.strict_box) env[n++] = str_dup("GOFLAGS=-buildvcs=false");
     env[n] = NULL;
 }
 
@@ -2829,6 +2888,24 @@ static int sbx_sweep(const char *mark, bool grace, bool *left) {
     (void)grace;
 #endif
     return total;
+}
+
+void sandbox_task_mark(pid_t pid, unsigned long long start) {
+    sbx_task_name(sbx_task, sizeof sbx_task, pid, start);
+}
+
+bool sandbox_sweep_task(pid_t pid, unsigned long long start, bool grace) {
+    if (pid <= 1 || !start) return false;
+    char mark[96];
+    bool left;
+    sbx_task_name(mark, sizeof mark, pid, start);
+    sbx_sweep(mark, grace, &left);
+    return !left;
+}
+
+bool sandbox_hides(const char *path) {
+    char at[PATH_MAX];
+    return path && *path == '/' && sbx_resolve(path, at, 0) && in_secret_store(at);
 }
 
 static void sbx_mark(char *mark, size_t cap) {
@@ -2885,12 +2962,17 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
     bool clean = !g_cfg.unsafe, boxed = sandbox_on();
     char *env[SBX_NENV] = {NULL}, *prof = NULL;
     char mark[64] = "";
+    /* a worker or gate without the sandbox could move branches: fail closed */
+    if (g_cfg.strict_box && !boxed) return str_dup("error: this task needs the sandbox — not executed");
+    /* nothing outlives a network command, nor a gate; what a worker's commands
+       leave behind is swept when its run ends */
+    bool each = net || (g_cfg.strict_box && !*sbx_task);
     if (clean) {
         const char *tmp = sbx_tmpdir();
         if (!tmp) return str_dup("error: cannot create a private TMPDIR — not executed");
         if (boxed) {
             char why[PATH_MAX + 128];
-            if (net) sbx_mark(mark, sizeof mark);
+            if (each) sbx_mark(mark, sizeof mark);
             prof = sbx_setup(cwd, tmp, net, *mark ? mark : NULL, NULL, why, sizeof why);
             if (!prof) return str_dup(why);
         }
@@ -2953,10 +3035,10 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
     }
     /* nothing started with network access outlives its approval, not even what
        left the process group; the rest stays bound by the sandbox and lives on */
-    if (net && !timed) killpg(pid, SIGKILL);
+    if (each && !timed) killpg(pid, SIGKILL);
     int swept = 0;
     bool left = false;
-    if (boxed && net) swept = sbx_sweep(mark, !timed && !g_abort, &left);
+    if (boxed && each) swept = sbx_sweep(mark, !timed && !g_abort, &left);
     /* drain what is left; bounded so a surviving background writer can't pin us */
     drain_pipe(fds[0], buf, &len, OUT_CAP, 1024);
     close(fds[0]);
@@ -2990,9 +3072,11 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
               " whatever git reported]\n" : "";
         const char *stopped = left
             ? "[sandbox: some processes of this command could NOT be stopped, tell the user]\n"
-            : swept && !timed
+            : swept && !timed && net
             ? "[sandbox: background processes of a network command end with it; they were"
-              " stopped]\n" : "";
+              " stopped]\n"
+            : swept && !timed ? "[sandbox: background processes end with this command; they were"
+                                " stopped]\n" : "";
         const char *above = strstr(out, "ot a git repository") && below_repo(cwd)
             ? "[sandbox: the project is inside a git repository whose root is above it; commands"
               " cannot read that, so git does not work here — start at the repository root]\n" : "";
@@ -3675,6 +3759,22 @@ static const char *protected_write(const char *cwd, const char *abs) {
     static char unsure[PATH_MAX + 64];
     char root[PATH_MAX], p[PATH_MAX], other[PATH_MAX];
     if (!realpath(cwd, root)) return NULL;
+    if (g_cfg.strict_box) {   /* as the sandbox: all git data is read-only */
+        int elsewhere = gitdir_elsewhere(root, other, no_node, NULL);
+        if (snprintf(p, sizeof p, "%s/.git", root) >= (int)sizeof p || elsewhere < 0
+            || path_under(p, abs) || (elsewhere && path_under(other, abs)))
+            return "error: git data is read-only for this task";
+        char rel[PATH_MAX], *save = NULL;
+        snprintf(rel, sizeof rel, "%s", is_within(root, abs) ? abs + strlen(root) : "");
+        bool bare = root_bare(root), top = true;
+        for (char *tok = strtok_r(rel, "/", &save); tok;
+             tok = strtok_r(NULL, "/", &save), top = false) {
+            bool git = !strcasecmp(tok, ".git");   /* of a nested repository too */
+            for (int i = 0; !git && top && bare && GIT_BARE[i]; i++)
+                git = !strcasecmp(tok, GIT_BARE[i]);
+            if (git) return "error: git data is read-only for this task";
+        }
+    }
     for (int i = 0; SBX_PROJ[i]; i++) {
         if (snprintf(p, sizeof p, "%s/%s", root, SBX_PROJ[i]) >= (int)sizeof p) return why;
         if (path_under(p, abs)) return why;

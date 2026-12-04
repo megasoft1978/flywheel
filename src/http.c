@@ -57,6 +57,8 @@ typedef struct {
     size_t total, limit;   /* bytes received, and the most we accept */
     size_t scanned;        /* prefix of raw known to hold no event separator */
     char fatal[128];       /* local failure: outranks transport and server errors */
+    bool began;            /* a content, reasoning or tool-call delta came */
+    struct timespec first; /* when */
 } Acc;
 
 /* none of these messages may look transient to the agent's retry check */
@@ -129,6 +131,14 @@ static int token_count(const cJSON *n) {
     return d >= 0 && d < 2147483647.0 ? (int)d : 0;
 }
 
+/* the model has begun to answer: the first text, reasoning or tool call */
+static void acc_first(Acc *a) {
+    if (a->began) return;
+    a->began = true;
+    clock_gettime(CLOCK_MONOTONIC, &a->first);
+    if (a->cb && a->cb->on_first) a->cb->on_first(a->cb->ud);
+}
+
 static void acc_chunk(Acc *a, const char *json) {
     cJSON *j = cJSON_Parse(json);
     if (!j) return;
@@ -146,17 +156,22 @@ static void acc_chunk(Acc *a, const char *json) {
         if (d) {
             cJSON *ct = cJSON_GetObjectItemCaseSensitive(d, "content");
             if (cJSON_IsString(ct)) {
+                if (*ct->valuestring) acc_first(a);
                 acc_cat(a, &a->content, ct->valuestring);
                 if (a->cb && a->cb->on_text) a->cb->on_text(ct->valuestring, a->cb->ud);
             }
             cJSON *rc = cJSON_GetObjectItemCaseSensitive(d, "reasoning_content");
             if (!rc) rc = cJSON_GetObjectItemCaseSensitive(d, "reasoning");
             if (cJSON_IsString(rc)) {
+                if (*rc->valuestring) acc_first(a);
                 acc_cat(a, &a->thinking, rc->valuestring);
                 if (a->cb && a->cb->on_think) a->cb->on_think(rc->valuestring, a->cb->ud);
             }
             cJSON *tc = cJSON_GetObjectItemCaseSensitive(d, "tool_calls");
-            if (tc && cJSON_IsArray(tc)) acc_tool_delta(a, tc);
+            if (tc && cJSON_IsArray(tc)) {
+                if (tc->child) acc_first(a);
+                acc_tool_delta(a, tc);
+            }
         }
         cJSON *fr = cJSON_GetObjectItemCaseSensitive(c0, "finish_reason");
         if (cJSON_IsString(fr)) snprintf(a->finish, sizeof a->finish, "%s", fr->valuestring);
@@ -324,7 +339,43 @@ static bool no_server(CURLcode rc) {
 #define LOOP_TOP_P 0.95
 #define LOOP_PENALTY 0.25
 
-/* the tools of chat(): bash, write_file, edit_file */
+static cJSON *str_prop(cJSON *props, const char *name, const char *type, const char *about) {
+    cJSON *p = cJSON_AddObjectToObject(props, name);
+    cJSON_AddStringToObject(p, "type", type);
+    if (about) cJSON_AddStringToObject(p, "description", about);
+    return p;
+}
+
+/* a worker's way to the owner (worker.c reads it) */
+static cJSON *ask_tool(void) {
+    cJSON *tool = cJSON_CreateObject();
+    cJSON_AddStringToObject(tool, "type", "function");
+    cJSON *fn = cJSON_AddObjectToObject(tool, "function");
+    cJSON_AddStringToObject(fn, "name", "ask");
+    cJSON_AddStringToObject(fn, "description",
+        "Ask the owner when only they can decide. It ends your run: you are started again with the answer. "
+        "kind \"choice\": a decision (text, options, recommended). kind \"network\": permission for one exact "
+        "command that needs the network (command). kind \"outside_write\": a file outside the project that has "
+        "to change (path, reason); the owner does it or refuses.");
+    cJSON *params = cJSON_AddObjectToObject(fn, "parameters");
+    cJSON_AddStringToObject(params, "type", "object");
+    cJSON *props = cJSON_AddObjectToObject(params, "properties");
+    cJSON *kind = str_prop(props, "kind", "string", NULL);
+    static const char *const kinds[] = {"choice", "network", "outside_write"};
+    cJSON_AddItemToObject(kind, "enum", cJSON_CreateStringArray(kinds, 3));
+    str_prop(props, "text", "string", "choice: the question, understandable on its own");
+    cJSON *opts = str_prop(props, "options", "array", "choice: 2 to 4 answers");
+    str_prop(opts, "items", "string", NULL);
+    str_prop(props, "recommended", "integer", "choice: index of the option you would take, from 0");
+    str_prop(props, "command", "string", "network: the exact command");
+    str_prop(props, "path", "string", "outside_write: the file");
+    str_prop(props, "reason", "string", "outside_write: why it has to change");
+    static const char *const need[] = {"kind"};
+    cJSON_AddItemToObject(params, "required", cJSON_CreateStringArray(need, 1));
+    return tool;
+}
+
+/* the tools of chat(): bash, write_file, edit_file; a worker also gets ask */
 static cJSON *builtin_tools(void) {
     cJSON *tools = cJSON_CreateArray();
     cJSON *tool = cJSON_CreateObject();
@@ -341,11 +392,12 @@ static cJSON *builtin_tools(void) {
     cJSON_AddItemToObject(props, "command", cmd);
     /* agent.c reads it only when commands are sandboxed, and refuses it when
        there is nobody to ask */
-    if (sandbox_on() && http_offer_network) {
+    if ((sandbox_on() && http_offer_network) || g_cfg.worker) {
         cJSON *net = cJSON_CreateObject();
         cJSON_AddStringToObject(net, "type", "boolean");
-        cJSON_AddStringToObject(net, "description",
-            "Set to true only if this command needs external network access. The user must approve it every time; without it the command has no external network.");
+        cJSON_AddStringToObject(net, "description", g_cfg.worker
+            ? "Set to true only if this command needs external network access. Without the owner's grant for this exact command it is not run: it becomes a question that ends your run."
+            : "Set to true only if this command needs external network access. The user must approve it every time; without it the command has no external network.");
         cJSON_AddItemToObject(props, "network", net);
     }
     cJSON_AddItemToObject(params, "properties", props);
@@ -406,6 +458,7 @@ static cJSON *builtin_tools(void) {
     cJSON_AddItemToObject(fe, "parameters", pe);
     cJSON_AddItemToObject(te, "function", fe);
     cJSON_AddItemToArray(tools, te);
+    if (g_cfg.worker) cJSON_AddItemToArray(tools, ask_tool());
 
     return tools;
 }
@@ -517,6 +570,8 @@ ChatResp *chat_ask(Msgs *msgs, StreamCb *cb, const ChatAsk *ask) {
     ChatResp *r = calloc(1, sizeof *r);
     if (!r) goto out;             /* the caller treats NULL as a failed request */
     r->secs = secs;
+    if (a.began)
+        r->gen_secs = (t1.tv_sec - a.first.tv_sec) + (t1.tv_nsec - a.first.tv_nsec) / 1e9;
     const char *why = NULL;
     if (broken && g_abort) {
         why = "aborted";

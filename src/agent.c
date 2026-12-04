@@ -1,5 +1,6 @@
 #include "flywheel.h"
 #include "image.h"
+#include <limits.h>
 #include <time.h>
 
 #define MAXPRUNES 8
@@ -76,11 +77,13 @@ static unsigned long long fnv1a(unsigned long long h, const char *s) {
 }
 
 /* bash result for the model: output plus how the command ended, if not cleanly
-   (a timeout is already announced at the top of the output) */
-static char *bash_out(const char *cmd, bool net, bool interactive, time_t wall0) {
+   (a timeout is already announced at the top of the output). *status: the exit
+   status, -1 killed or timed out */
+static char *bash_out(const char *cmd, bool net, bool interactive, time_t wall0, int *status) {
     int code;
     char *out = (net ? run_bash_net : run_bash_status)(cmd, g_cfg.cwd,
                     wall_clamp(g_cfg.cmd_timeout, wall0), &code);
+    *status = code;
     if (code < 0 && timed_out(out) && wall_over(wall0)) {   /* not a hang */
         static const char why[] = "[stopped: wall clock limit reached]";
         const char *rest = strchr(out, '\n');   /* replaces the "hung" line */
@@ -116,6 +119,44 @@ static char *bash_out(const char *cmd, bool net, bool interactive, time_t wall0)
 }
 
 #define WALL_SKIP "error: wall clock limit reached — not executed"
+#define ASK_SKIP "error: not executed: the run is waiting for the owner's answer"
+#define NOT_EXECUTED INT_MIN   /* a tool_end status of null */
+
+/* ---------- worker events (worker.c) ---------- */
+
+static void worker_turn_start(int turn) {
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddNumberToObject(e, "turn", turn);
+    worker_event("turn_start", e);
+}
+
+static void worker_turn_end(int turn, const ChatResp *r) {
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddNumberToObject(e, "turn", turn);
+    cJSON_AddNumberToObject(e, "completion_tokens", r->completion_tokens);
+    cJSON_AddNumberToObject(e, "prompt_tokens", r->prompt_tokens);
+    cJSON_AddNumberToObject(e, "gen_secs", r->gen_secs);
+    cJSON_AddStringToObject(e, "finish", r->finish);
+    if (r->content) cJSON_AddStringToObject(e, "content", r->content);
+    worker_event("turn_end", e);
+}
+
+static void worker_tool_start(const char *id, const char *name, const char *args) {
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddStringToObject(e, "id", id);
+    cJSON_AddStringToObject(e, "name", name);
+    cJSON_AddStringToObject(e, "arguments", args);
+    worker_event("tool_start", e);
+}
+
+static void worker_tool_end(const char *id, int status, const char *out) {
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddStringToObject(e, "id", id);
+    if (status == NOT_EXECUTED) cJSON_AddNullToObject(e, "status");
+    else cJSON_AddNumberToObject(e, "status", status);
+    cJSON_AddStringToObject(e, "output", out);
+    worker_event("tool_end", e);
+}
 
 const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
     const Profile *prof = profile_detect(g_cfg.cwd);
@@ -123,7 +164,10 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
     int prunes = 0, gates = 0, resets = 0, toks = 0, ptoks = 0, calls = 0, turns = 0;
     double secs = 0;
     const char *check = NULL;   /* set while the last check that ran did not pass */
-    bool wrote = false, gate_denied = false;
+    /* a worker started again finds its edits there: not asked to write anew */
+    bool wrote = g_cfg.resumed, gate_denied = false;
+    bool asked = false;      /* a worker's question: the run ends here */
+    char *reply = NULL;      /* a worker's summary: the last text of the model */
     int escape_turns = 0, slow_gates = 0;
     time_t wall0 = time(NULL);
     const char *finish = "turns";
@@ -136,7 +180,14 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
     int task = msgs->n - 1;
     while (task > 0 && strcmp(msgs->v[task].role, "user")) task--;
     char *taskmsg = str_dup(task >= 0 && msgs->v[task].content ? msgs->v[task].content : "");
-    FILE *tr = g_cfg.transcript ? fopen(g_cfg.transcript, "a") : NULL;
+    /* a worker's transcript is its events (worker.c) */
+    FILE *tr = g_cfg.transcript && !g_cfg.worker ? fopen(g_cfg.transcript, "a") : NULL;
+    if (g_cfg.worker) {
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddNumberToObject(e, "pid", (double)getpid());
+        cJSON_AddStringToObject(e, "model", g_cfg.model);
+        worker_event("run_start", e);
+    }
 
     for (int turn = 0; turn < g_cfg.maxturns; turn++) {
         if (wall_over(wall0)) { finish = "wall"; break; }
@@ -146,9 +197,15 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
         char stbuf[128];
         snprintf(stbuf, sizeof stbuf, "turn %d · %d tok", turn, toks);
         emit(ui, ui->emit_status, stbuf);
+        if (g_cfg.worker) {
+            worker_steer(msgs);   /* what the owner said since the last turn */
+            worker_turn_start(turn);
+            if (g_abort) { finish = "aborted"; break; }
+        }
 
         StreamCb scb = {.on_text = ui->emit_text, .on_think = ui->emit_think,
-                        .ud = ui->ud, .stream = 1};
+                        .ud = ui->ud, .stream = 1,
+                        .on_first = g_cfg.worker ? worker_first_token : NULL};
         /* transient transport errors (server busy, connection reset, engine
            restart) must not kill a benchmark run — retry with backoff.
            user aborts and malformed-response errors stay fatal. */
@@ -191,6 +248,13 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
         toks += r->completion_tokens;
         secs += r->secs;
         turns++;
+        if (g_cfg.worker) {
+            worker_turn_end(turn, r);
+            if (r->content && *r->content) {
+                free(reply);
+                reply = str_dup(r->content);
+            }
+        }
         if (ui->emit_stats) {
             AgentStats st = {
                 .turns = turns, .calls = calls, .prunes = prunes, .gates = gates, .resets = resets,
@@ -262,8 +326,16 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
                 chat_resp_free(r);
                 continue;
             }
+            /* steering that came during this turn is not left for later */
+            if (g_cfg.worker && !strcmp(r->finish, "stop") && turn < g_cfg.maxturns - 1
+                && worker_steer(msgs)) {
+                chat_resp_free(r);
+                continue;
+            }
             static char fbuf[64];   /* r is freed below */
-            snprintf(fbuf, sizeof fbuf, "%s", r->finish[0] ? r->finish : "stop");
+            /* "question" is only ever ours: the server cannot claim one */
+            snprintf(fbuf, sizeof fbuf, "%s", !r->finish[0] ? "stop"
+                     : g_cfg.worker && !strcmp(r->finish, "question") ? "unknown" : r->finish);
             finish = strcmp(fbuf, "stop") ? fbuf : check ? check : "done";
             chat_resp_free(r);
             break;
@@ -281,10 +353,14 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
             const char *rawargs = cJSON_IsString(ar) ? ar->valuestring : "";
             char *out = NULL;
             char reckey[1200] = "";
+            const char *callid = cJSON_IsString(id) ? id->valuestring : "";
+            int status = NOT_EXECUTED;
+            if (g_cfg.worker) worker_tool_start(callid, tname, rawargs);
 
             /* Esc or the wall clock stops the rest of the batch; a cut-off
                response is never run */
             const char *skip = g_abort ? "error: aborted by user — not executed"
+                : asked ? ASK_SKIP
                 : wall_over(wall0) ? WALL_SKIP
                 : !strcmp(r->finish, "length")
                 ? "error: response was cut off (finish=length) — tool call not executed; resend a shorter, complete call"
@@ -314,8 +390,11 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
                     out = str_dup("error: user denied this — adapt, explain why it is needed, or try another approach");
                 else if (g_abort) out = str_dup("error: aborted by user — not executed");
                 else if (wall_over(wall0)) out = str_dup(WALL_SKIP);
-                else out = iswrite ? tool_write_file(g_cfg.cwd, path, a)
-                                   : tool_edit_file(g_cfg.cwd, path, a, jb->valuestring);
+                else {
+                    out = iswrite ? tool_write_file(g_cfg.cwd, path, a)
+                                  : tool_edit_file(g_cfg.cwd, path, a, jb->valuestring);
+                    status = strncmp(out, "ok:", 3) ? 1 : 0;
+                }
                 if (!strncmp(out, "ok:", 3)) wrote = true;
                 /* an edit that took effect is its text, not only its path; \001
                    makes the loop breaker compare these keys exactly. Failed
@@ -345,6 +424,9 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
                     const char *denied = deny_check(fixed, g_cfg.cwd);
                     /* never ask about a command that will be refused anyway */
                     bool unapproved = false;
+                    /* a worker's network is the owner's grant for this exact
+                       command, and without one a question */
+                    bool granted = g_cfg.worker && net && worker_granted(fixed);
                     if (!denied && net && ui->approve_cmd) {
                         /* asked every time, whatever the rules say. The newline
                            keeps an "always" rule from being offered or matching */
@@ -357,26 +439,41 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
                     } else if (!denied && ui->approve_cmd && !perm_allowed(fixed))
                         unapproved = !ui->approve_cmd(fixed, false, ui->ud);
                     if (denied) out = str_dup(denied);
-                    else if (net && !ui->approve_cmd)
+                    else if (g_cfg.worker && net && !granted) {
+                        asked = !g_abort && worker_ask_network(callid, fixed);
+                        out = str_dup(asked
+                            ? "waiting: network access was asked of the owner; the command was not run"
+                            : "error: the question could not be recorded — not executed");
+                    } else if (net && !ui->approve_cmd && !granted)
                         out = str_dup("error: network access needs the user's approval, which this mode cannot ask for — not executed; run it without \"network\"");
                     else if (unapproved) out = str_dup("error: user denied this command — adapt, explain why it is needed, or try another approach");
                     else if (g_abort) out = str_dup("error: aborted by user — not executed");
                     else if (wall_over(wall0)) out = str_dup(WALL_SKIP);
+                    else if (granted && !worker_grant_take(fixed))
+                        out = str_dup("error: the grant could not be used up — not executed");
                     else {
-                        out = bash_out(fixed, net, ui->approve_cmd != NULL, wall0);
+                        /* a worker too can ask for network */
+                        out = bash_out(fixed, net, ui->approve_cmd || g_cfg.worker, wall0, &status);
                         if (cmd_is_write(fixed)) wrote = true;
                     }
                     snprintf(reckey, sizeof reckey, "%.1100s", fixed);
                 }
                 free(fixed);
+            } else if (g_cfg.worker && !strcmp(tname, "ask")) {
+                if (ui->emit_tool) ui->emit_tool("Ask", rawargs, ui->ud);
+                out = worker_ask(callid, rawargs, g_cfg.cwd, &asked);
+                status = asked ? 0 : 1;
+                snprintf(reckey, sizeof reckey, "ask:%.1100s", rawargs);
             } else {
                 char eb[200];
-                snprintf(eb, sizeof eb, "error: unknown tool '%.40s' — use bash, write_file or edit_file", tname);
+                snprintf(eb, sizeof eb, "error: unknown tool '%.40s' — use bash, write_file%s", tname,
+                         g_cfg.worker ? ", edit_file or ask" : " or edit_file");
                 out = str_dup(eb);
                 snprintf(reckey, sizeof reckey, "unknown:%.40s", tname);
             }
             emit(ui, ui->emit_out, out);
-            msgs_push_tool(msgs, cJSON_IsString(id) ? id->valuestring : "", out);
+            if (g_cfg.worker) worker_tool_end(callid, status, out);
+            msgs_push_tool(msgs, callid, out);
             rec_push(&rec, reckey, out);
             if (tr) {
                 cJSON *e = cJSON_CreateObject();
@@ -388,6 +485,7 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
         }
         chat_resp_free(r);
         if (g_abort) { finish = "aborted"; break; }
+        if (asked) { finish = "question"; break; }   /* no gate, no nudge */
         if (wall_over(wall0)) { finish = "wall"; break; }
 
         /* periodic gate */
@@ -458,6 +556,7 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
                 event(ui, "prune", kind);
             }
             free(go); free(files);
+            if (g_cfg.worker) worker_steer_restore(msgs);   /* cut with the rest */
             continue;
         }
 
@@ -491,6 +590,8 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
         free(line); cJSON_Delete(e);
         fclose(tr);
     }
+    if (g_cfg.worker) worker_end(finish, reply);
+    free(reply);
     rec_clear(&rec);
     free(taskmsg);
     return finish;

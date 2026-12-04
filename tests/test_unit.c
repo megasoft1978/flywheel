@@ -6519,6 +6519,653 @@ out:
     T("cleanup", !system(p));
 }
 
+/* ---------- workers (design/orchestration.md 4, 5) ---------- */
+
+static void test_worker_events_read(void) {
+    char path[] = "/tmp/fwevXXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { T("mkstemp", false); return; }
+    close(fd);
+    put(path, "{\"e\":\"a\"}\nnot an event\n{\"e\":\"b\"");
+    long long at = 0;
+    cJSON *got = worker_events_read(path, &at);
+    T("events: complete lines only", cJSON_GetArraySize(got) == 1 && at == 23);
+    cJSON_Delete(got);
+    FILE *f = fopen(path, "ab");
+    if (f) { fputs("}\n", f); fclose(f); }
+    got = worker_events_read(path, &at);
+    T("events: the rest once complete", cJSON_GetArraySize(got) == 1 &&
+      !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(got, 0), "e")), "b"));
+    cJSON_Delete(got);
+    got = worker_events_read(path, &at);
+    T("events: nothing twice", got && !cJSON_GetArraySize(got));
+    cJSON_Delete(got);
+    unlink(path);
+    at = 0;
+    T("events: no file is NULL", !worker_events_read(path, &at));
+}
+
+/* a repository with a task worktree, and run state where the sandbox cannot go */
+typedef struct {
+    char base[PATH_MAX], home[PATH_MAX], proj[PATH_MAX];
+    char wt[PATH_MAX + 32], tr[PATH_MAX + 64], steer[PATH_MAX + 64], grants[PATH_MAX + 64],
+         brief[PATH_MAX + 32], dump[PATH_MAX + 32];
+    char *old_home, *av[32];
+} Wk;
+
+static bool wk_setup(Wk *w) {
+    w->old_home = review_dirs(w->base, w->home, w->proj);
+    if (!w->old_home) { T("mkdtemp", false); return false; }
+    host(w->proj, "git init -q -b main . && git config user.name t && git config user.email t@t"
+                  " && echo base > base.txt && git add base.txt && git commit -qm one"
+                  " && git worktree add -q .fw/wt/T1 -b fw/T1");
+    snprintf(w->wt, sizeof w->wt, "%s/.fw/wt/T1", w->proj);
+    snprintf(w->tr, sizeof w->tr, "%s", under(w->home, ".config/flywheel/runs/t/transcript.jsonl"));
+    snprintf(w->steer, sizeof w->steer, "%s", under(w->home, ".config/flywheel/runs/t/steer.jsonl"));
+    snprintf(w->grants, sizeof w->grants, "%s", under(w->home, ".config/flywheel/runs/t/grants.json"));
+    snprintf(w->brief, sizeof w->brief, "%s/brief.md", w->base);
+    snprintf(w->dump, sizeof w->dump, "%s/requests", w->base);
+    put(w->brief, "BRIEF-ONE: write a.txt");
+    return true;
+}
+
+static void wk_done(Wk *w) {
+    setenv("HOME", w->old_home, 1);
+    free(w->old_home);
+}
+
+static char *const *wk_argv(Wk *w, char *const *extra) {
+    char *const fixed[] = {"flywheel", "--worker", "-C", w->wt, "-e", g_cfg.endpoint, "-m", "m",
+                           "-f", w->brief, "--transcript", w->tr, "-t", "60"};
+    int n = 0;
+    for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++) w->av[n++] = fixed[i];
+    while (extra && *extra && n < 31) w->av[n++] = *extra++;
+    w->av[n] = NULL;
+    return w->av;
+}
+
+/* the replies of the stub model, then DONE for ever */
+static char *wk_script[16];
+static int wk_nscript;
+static const char *wk_steer_path;   /* the server adds to it at its second request */
+static unsigned wk_stall;           /* seconds the server sits on a request */
+
+static const char *reply_wk(int n) {
+    if (wk_stall) sleep(wk_stall);
+    if (n == 1 && wk_steer_path) {
+        FILE *f = fopen(wk_steer_path, "ab");
+        if (f) { fputs("{\"text\":\"STEER-TWO\"}\n{\"text\":\"HALF", f); fclose(f); }
+    }
+    return n < wk_nscript ? wk_script[n] : OK_HDR STOPPED "data: [DONE]\n\n";
+}
+
+static void wk_say(int ncalls, const char *const *calls) {
+    wk_script[wk_nscript++] = str_dup(tool_reply("tool_calls", ncalls, calls));
+}
+
+static void wk_forget(void) {
+    while (wk_nscript) free(wk_script[--wk_nscript]);
+    wk_steer_path = NULL;
+    wk_stall = 0;
+}
+
+/* one worker run to its end against the script; run_status is its exit code */
+static cJSON *wk_run(Wk *w, char *const *extra) {
+    unlink(w->tr);
+    unlink(w->dump);
+    req_dump = w->dump;
+    pid_t srv = serve(reply_wk);
+    run_flywheel(false, wk_argv(w, extra));
+    stop(srv);
+    req_dump = NULL;
+    wk_forget();
+    long long at = 0;
+    cJSON *ev = worker_events_read(w->tr, &at);
+    return ev ? ev : cJSON_CreateArray();
+}
+
+/* the nth (from 0) event of a kind */
+static const cJSON *ev_nth(const cJSON *all, const char *kind, int n) {
+    const cJSON *e;
+    cJSON_ArrayForEach(e, all) {
+        const char *k = cJSON_GetStringValue(cJSON_GetObjectItem(e, "e"));
+        if (k && !strcmp(k, kind) && !n--) return e;
+    }
+    return NULL;
+}
+
+static int ev_count(const cJSON *all, const char *kind) {
+    int n = 0;
+    while (ev_nth(all, kind, n)) n++;
+    return n;
+}
+
+static const char *ev_s(const cJSON *e, const char *key) {
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItem(e, key));
+    return s ? s : "";
+}
+
+static double ev_n(const cJSON *e, const char *key) {
+    const cJSON *v = cJSON_GetObjectItem(e, key);
+    return cJSON_IsNumber(v) ? v->valuedouble : -999;
+}
+
+static bool ev_null(const cJSON *e, const char *key) { return cJSON_IsNull(cJSON_GetObjectItem(e, key)); }
+
+/* the process whose pid the file holds is gone (waits a moment for it) */
+static bool pid_gone(const char *dir, const char *rel) {
+    char p[PATH_MAX + 64];
+    snprintf(p, sizeof p, "%s/%s", dir, rel);
+    char *s = slurp(p);
+    pid_t pid = s ? (pid_t)atol(s) : 0;
+    free(s);
+    if (pid <= 1) return false;
+    for (int i = 0; i < 250; i++) {
+        if (!fw_proc_start(pid)) return true;
+        usleep(20000);
+    }
+    kill(pid, SIGKILL);
+    return false;
+}
+
+static bool wk_file(const char *dir, const char *rel) {
+    char p[PATH_MAX + 64];
+    snprintf(p, sizeof p, "%s/%s", dir, rel);
+    return !access(p, F_OK);
+}
+
+static bool wait_file(const char *dir, const char *rel) {
+    char p[PATH_MAX + 64];
+    snprintf(p, sizeof p, "%s/%s", dir, rel);
+    for (int i = 0; i < 750; i++) {
+        struct stat st;
+        if (!stat(p, &st) && st.st_size) return true;
+        usleep(20000);
+    }
+    return false;
+}
+
+static char *git_says(const char *dir, const char *args) {
+    char cmd[PATH_MAX + 200];
+    snprintf(cmd, sizeof cmd, "git -C '%s' %s 2>&1", dir, args);
+    static char out[4][512];
+    static int i;
+    char *o = out[i = (i + 1) % 4];
+    FILE *p = popen(cmd, "r");
+    size_t n = p ? fread(o, 1, sizeof out[0] - 1, p) : 0;
+    o[n] = 0;
+    if (p) pclose(p);
+    return o;
+}
+
+static void test_worker_run(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    char *refs = str_dup(git_says(w.proj, "for-each-ref"));
+    static const char *const calls[] = {
+        "bash", "{\"command\":\"git commit -qm x --allow-empty; echo rc=$?; git update-ref refs/heads/main HEAD; git status --short\"}",
+        "write_file", "{\"path\":\"a.txt\",\"content\":\"x\"}",
+        "bash", "{\"command\":\"sleep 40 >/dev/null 2>&1 & echo $! > bg.pid; (sleep 1; echo up > later.txt; sleep 30) >/dev/null 2>&1 & exit 7\"}",
+        "bash", "{\"command\":\"sleep 2; cat later.txt\"}"};
+    wk_say(4, calls);
+    cJSON *ev = wk_run(&w, NULL);
+    T("worker: done is exit 0", run_status == 0);
+    const cJSON *e = cJSON_GetArrayItem(ev, 0);
+    T("worker: run_start first, pid and model", !strcmp(ev_s(e, "e"), "run_start") && ev_n(e, "pid") > 1 &&
+      !strcmp(ev_s(e, "model"), "m"));
+    const cJSON *each;
+    bool timed = true;
+    cJSON_ArrayForEach(each, ev) timed = timed && ev_n(each, "time") > 1e9;
+    T("worker: every event has a time", timed);
+    T("worker: turn_start", ev_n(ev_nth(ev, "turn_start", 0), "turn") == 0);
+    T("worker: first_token, also for tool calls alone", ev_count(ev, "first_token") == ev_count(ev, "turn_end"));
+    e = ev_nth(ev, "turn_end", 0);
+    T("worker: turn_end fields", ev_n(e, "completion_tokens") >= 0 && ev_n(e, "prompt_tokens") >= 0 &&
+      ev_n(e, "gen_secs") >= 0 && !strcmp(ev_s(e, "finish"), "tool_calls"));
+    e = ev_nth(ev, "tool_start", 1);
+    T("worker: tool_start fields", !strcmp(ev_s(e, "id"), "c") && !strcmp(ev_s(e, "name"), "write_file") &&
+      strstr(ev_s(e, "arguments"), "a.txt"));
+    e = ev_nth(ev, "tool_end", 0);
+    T("worker: git cannot commit", strstr(ev_s(e, "output"), "rc=") && !strstr(ev_s(e, "output"), "rc=0"));
+    T("worker: git status still works", ev_n(e, "status") == 0 && strstr(ev_s(e, "output"), "??") == NULL &&
+      !strstr(ev_s(e, "output"), "fatal: not a git repository"));
+    T("worker: file tool status", ev_n(ev_nth(ev, "tool_end", 1), "status") == 0);
+    T("worker: exit status of a command", ev_n(ev_nth(ev, "tool_end", 2), "status") == 7);
+    T("worker: background lives between commands",
+      !strncmp(ev_s(ev_nth(ev, "tool_end", 3), "output"), "up", 2));
+    T("worker: and not past the run", pid_gone(w.wt, "bg.pid"));
+    e = cJSON_GetArrayItem(ev, cJSON_GetArraySize(ev) - 1);
+    T("worker: run_end last", !strcmp(ev_s(e, "e"), "run_end") && !strcmp(ev_s(e, "finish"), "done") &&
+      !strcmp(ev_s(e, "summary"), "DONE"));
+    T("worker: no ref moved", !strcmp(refs, git_says(w.proj, "for-each-ref")));
+    char *raw = slurp(w.tr);
+    T("worker: only event lines in the transcript",
+      raw && occurs(raw, "\n") == cJSON_GetArraySize(ev) && !strstr(raw, "tool_out"));
+    free(raw);
+    free(refs);
+    cJSON_Delete(ev);
+    wk_done(&w);
+}
+
+/* system message and tools of the first request in the dump, as bytes */
+static char *wk_prefix(const char *dump) {
+    char *s = slurp(dump);
+    char *body = s ? strstr(s, "\r\n\r\n") : NULL;
+    cJSON *req = body ? cJSON_Parse(body + 4) : NULL;
+    cJSON *both = cJSON_CreateArray();
+    cJSON_AddItemToArray(both, cJSON_Duplicate(cJSON_GetArrayItem(cJSON_GetObjectItem(req, "messages"), 0), 1));
+    cJSON_AddItemToArray(both, cJSON_Duplicate(cJSON_GetObjectItem(req, "tools"), 1));
+    char *out = cJSON_PrintUnformatted(both);
+    cJSON_Delete(both);
+    cJSON_Delete(req);
+    free(s);
+    return out;
+}
+
+static void test_worker_prefix(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    char *const one[] = {"-T", "1", NULL};
+    cJSON_Delete(wk_run(&w, one));
+    char *a = wk_prefix(w.dump);
+    put(w.brief, "BRIEF-TWO: another task");
+    char second[PATH_MAX + 32];
+    snprintf(second, sizeof second, "%s/.fw/wt/T2", w.proj);
+    host(w.proj, "git worktree add -q .fw/wt/T2 -b fw/T2");
+    snprintf(w.wt, sizeof w.wt, "%s", second);
+    char *const resumed[] = {"-T", "1", "--resumed", NULL};
+    cJSON_Delete(wk_run(&w, resumed));
+    char *b = wk_prefix(w.dump), *sent = slurp(w.dump);
+    T("worker: same system prompt and tools", a && b && !strcmp(a, b));
+    T("worker: four tools, network offered", a && strstr(a, "\"name\":\"ask\"") && strstr(a, "\"network\":{"));
+    T("worker: a restarted one is told", sent && strstr(sent, "started again on this task"));
+    free(sent);
+    /* a plain one-shot is what it was */
+    char *const plain[] = {"-f", w.brief, "-T", "1", NULL};
+    char *o = stub_run(w.base, plain, &sent);
+    T("plain run: no ask tool, no network", strstr(sent, "\"name\":\"bash\"") &&
+      !strstr(sent, "\"name\":\"ask\"") && !strstr(sent, "\"network\"") &&
+      strstr(sent, "You have three tools"));
+    (void)o;
+    free(sent);
+    free(a);
+    free(b);
+    wk_done(&w);
+}
+
+static void test_worker_questions(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    static const char *const net[] = {
+        "bash", "{\"command\":\"echo net >> net.txt\",\"network\":true}",
+        "bash", "{\"command\":\"touch after.txt\"}",
+        "write_file", "{\"path\":\"later.txt\",\"content\":\"x\"}"};
+    wk_say(3, net);
+    cJSON *ev = wk_run(&w, NULL);
+    const cJSON *q = ev_nth(ev, "question", 0);
+    T("question: exit 3", run_status == 3);
+    T("question: network, the exact command", !strcmp(ev_s(q, "kind"), "network") &&
+      !strcmp(ev_s(q, "command"), "echo net >> net.txt") && !strcmp(ev_s(q, "id"), "c"));
+    T("question: nothing runs after it", !wk_file(w.wt, "net.txt") && !wk_file(w.wt, "after.txt") &&
+      !wk_file(w.wt, "later.txt") && ev_null(ev_nth(ev, "tool_end", 1), "status") &&
+      ev_null(ev_nth(ev, "tool_end", 2), "status"));
+    T("question: no further turn", ev_count(ev, "turn_start") == 1 &&
+      !strcmp(ev_s(ev_nth(ev, "run_end", 0), "finish"), "question"));
+    cJSON_Delete(ev);
+
+    /* the grant is for this exact command, once */
+    put(w.grants, "{\"network\":[\"echo net >> net.txt\"]}");
+    char *const granted[] = {"--grants", w.grants, NULL};
+    static const char *const near[] = {"bash", "{\"command\":\"echo net >>  net.txt\",\"network\":true}"};
+    wk_say(1, near);
+    ev = wk_run(&w, granted);
+    T("grant: never inferred", run_status == 3 && !wk_file(w.wt, "net.txt") &&
+      holds(w.grants, "{\"network\":[\"echo net >> net.txt\"]}"));
+    cJSON_Delete(ev);
+    static const char *const same[] = {"bash", "{\"command\":\"echo net >> net.txt\",\"network\":true}"};
+    wk_say(1, same);
+    wk_say(1, same);
+    ev = wk_run(&w, granted);
+    char p[PATH_MAX + 64];
+    snprintf(p, sizeof p, "%s/net.txt", w.wt);
+    T("grant: runs once, then asks", run_status == 3 && holds(p, "net\n") &&
+      ev_count(ev, "question") == 1 && ev_n(ev_nth(ev, "tool_end", 0), "status") == 0);
+    T("grant: used up in the file", holds(w.grants, "{\"network\":[]}"));
+    cJSON_Delete(ev);
+
+    static const char *const choice[] = {"ask",
+        "{\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[\"a\",\"b\"],\"recommended\":1}"};
+    wk_say(1, choice);
+    ev = wk_run(&w, NULL);
+    q = ev_nth(ev, "question", 0);
+    T("ask: choice", run_status == 3 && !strcmp(ev_s(q, "kind"), "choice") &&
+      !strcmp(ev_s(q, "text"), "Which?") && ev_n(q, "recommended") == 1 &&
+      cJSON_GetArraySize(cJSON_GetObjectItem(q, "options")) == 2);
+    cJSON_Delete(ev);
+    static const char *const outside[] = {"ask",
+        "{\"kind\":\"outside_write\",\"path\":\"/etc/hosts\",\"reason\":\"why\"}"};
+    wk_say(1, outside);
+    ev = wk_run(&w, NULL);
+    q = ev_nth(ev, "question", 0);
+    T("ask: outside write", run_status == 3 && !strcmp(ev_s(q, "path"), "/etc/hosts") &&
+      !strcmp(ev_s(q, "reason"), "why"));
+    cJSON_Delete(ev);
+    static const char *const bad[] = {
+        "ask", "{\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[\"a\"],\"recommended\":0}",
+        "ask", "{\"kind\":\"sudo\"}",
+        "write_file", "{\"path\":\"b.txt\",\"content\":\"x\"}"};
+    wk_say(3, bad);
+    ev = wk_run(&w, NULL);
+    T("ask: a broken question is no question", run_status == 0 && !ev_count(ev, "question") &&
+      ev_n(ev_nth(ev, "tool_end", 0), "status") == 1 && wk_file(w.wt, "b.txt"));
+    cJSON_Delete(ev);
+    wk_done(&w);
+}
+
+static void test_worker_steer(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    put(w.steer, "{\"text\":\"STEER-ONE\"}\n");
+    char *const steer[] = {"--steer", w.steer, NULL};
+    static const char *const wr[] = {"write_file", "{\"path\":\"a.txt\",\"content\":\"x\"}"};
+    wk_say(1, wr);
+    wk_steer_path = w.steer;
+    cJSON *ev = wk_run(&w, steer);
+    const cJSON *a = ev_nth(ev, "steer_ack", 0), *b = ev_nth(ev, "steer_ack", 1);
+    char *sent = slurp(w.dump);
+    T("steer: both acknowledged, the half line not", run_status == 0 && ev_count(ev, "steer_ack") == 2 &&
+      ev_n(a, "line") == 1 && !strcmp(ev_s(a, "text"), "STEER-ONE") && ev_n(b, "line") == 2 &&
+      !strcmp(ev_s(b, "text"), "STEER-TWO"));
+    T("steer: sent as user messages", sent && strstr(sent, "{\"role\":\"user\",\"content\":\"STEER-ONE\"}") &&
+      strstr(sent, "{\"role\":\"user\",\"content\":\"STEER-TWO\"}"));
+    free(sent);
+    cJSON_Delete(ev);
+
+    /* a loop reset cuts the conversation: what the owner said stays */
+    put(w.steer, "{\"text\":\"STEER-ONE\"}\n");
+    static const char *const same[] = {"bash", "{\"command\":\"true\"}"};
+    for (int i = 0; i < 6; i++) wk_say(1, same);
+    char *const looping[] = {"--steer", w.steer, "-T", "8", NULL};
+    ev = wk_run(&w, looping);
+    sent = slurp(w.dump);
+    char *at = sent ? strstr(sent, "Context reset") : NULL;
+    T("steer: survives a context reset", at && strstr(at, "\"content\":\"STEER-ONE\"") &&
+      ev_count(ev, "steer_ack") == 1);
+    free(sent);
+    cJSON_Delete(ev);
+    wk_done(&w);
+}
+
+/* a worker left running; *srv is its model server */
+static pid_t wk_spawn(Wk *w, pid_t *srv) {
+    unlink(w->tr);
+    *srv = serve(reply_wk);
+    char *const *av = wk_argv(w, NULL);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        alarm(40);
+        int nul = open("/dev/null", O_RDWR);
+        dup2(nul, 0); dup2(nul, 1); dup2(nul, 2);
+        const char *bin = getenv("FW_BIN");
+        execv(bin ? bin : "./flywheel", av);
+        _exit(127);
+    }
+    return pid;
+}
+
+/* its exit code within ten seconds, else -1 (killed here) */
+static int wk_wait(pid_t pid) {
+    int st = 0;
+    for (int i = 0; i < 500; i++) {
+        if (waitpid(pid, &st, WNOHANG) == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+        usleep(20000);
+    }
+    stop(pid);
+    return -1;
+}
+
+static bool wk_wait_event(const Wk *w, const char *kind) {
+    for (int i = 0; i < 500; i++) {
+        long long at = 0;
+        cJSON *ev = worker_events_read(w->tr, &at);
+        bool there = ev && ev_nth(ev, kind, 0);
+        cJSON_Delete(ev);
+        if (there) return true;
+        usleep(20000);
+    }
+    return false;
+}
+
+/* a command with a child of its own and a detached one */
+static const char *const WK_SLEEPS[] = {"bash",
+    "{\"command\":\"echo $$ > sh.pid; /usr/bin/python3 -c 'import os,time; os.setsid(); open(\\\"det.pid\\\",\\\"w\\\").write(str(os.getpid())); time.sleep(30)' >/dev/null 2>&1 & sleep 30 & echo $! > bg.pid; wait\"}"};
+
+static bool wk_sleeping(const Wk *w) {
+    return wait_file(w->wt, "bg.pid") && wait_file(w->wt, "sh.pid") && wait_file(w->wt, "det.pid");
+}
+
+static bool wk_all_gone(const Wk *w) {
+    bool sh = pid_gone(w->wt, "sh.pid"), bg = pid_gone(w->wt, "bg.pid"), det = pid_gone(w->wt, "det.pid");
+    return sh && bg && det;
+}
+
+static void wk_clear_pids(const Wk *w) {
+    static const char *const f[] = {"sh.pid", "bg.pid", "det.pid"};
+    for (int i = 0; i < 3; i++) {
+        char p[PATH_MAX + 64];
+        snprintf(p, sizeof p, "%s/%s", w->wt, f[i]);
+        unlink(p);
+    }
+}
+
+static void test_worker_stop(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    pid_t srv;
+
+    /* SIGINT during a request */
+    wk_stall = 30;
+    pid_t pid = wk_spawn(&w, &srv);
+    T("stop: waiting on the model", wk_wait_event(&w, "turn_start"));
+    usleep(200000);
+    kill(pid, SIGINT);
+    int code = wk_wait(pid);
+    stop(srv);
+    wk_forget();
+    long long at = 0;
+    cJSON *ev = worker_events_read(w.tr, &at);
+    T("stop: SIGINT aborts the request", code == 1 &&
+      !strcmp(ev_s(ev_nth(ev, "run_end", 0), "finish"), "error:aborted"));
+    cJSON_Delete(ev);
+
+    /* SIGINT during a command */
+    wk_say(1, WK_SLEEPS);
+    pid = wk_spawn(&w, &srv);
+    T("stop: command running", wk_sleeping(&w));
+    kill(pid, SIGINT);
+    code = wk_wait(pid);
+    stop(srv);
+    wk_forget();
+    at = 0;
+    ev = worker_events_read(w.tr, &at);
+    T("stop: SIGINT kills the command", code == 1 && wk_all_gone(&w) &&
+      ev_n(ev_nth(ev, "tool_end", 0), "status") == -1 &&
+      !strcmp(ev_s(ev_nth(ev, "run_end", 0), "finish"), "aborted"));
+    cJSON_Delete(ev);
+
+    /* the parent's side, with a worker that does not react */
+    wk_clear_pids(&w);
+    wk_say(1, WK_SLEEPS);
+    pid = wk_spawn(&w, &srv);
+    T("stop: command running again", wk_sleeping(&w));
+    unsigned long long start = fw_proc_start(pid);
+    kill(pid, SIGSTOP);
+    int grace = 200;
+    RunStopFn fn = worker_stop;
+    T("stop: worker_stop ends a stuck worker", start && fn(pid, start, &grace));
+    code = wk_wait(pid);
+    T("stop: by SIGKILL, with every process of its commands", code == 128 + SIGKILL && wk_all_gone(&w));
+    T("stop: never this process", !worker_stop(getpid(), fw_proc_start(getpid()), &grace));
+    stop(srv);
+    wk_forget();
+
+    /* the parent goes away */
+    wk_clear_pids(&w);
+    wk_say(1, WK_SLEEPS);
+    unlink(w.tr);
+    srv = serve(reply_wk);
+    char *const *av = wk_argv(&w, NULL);
+    int fds[2];
+    if (pipe(fds)) { T("pipe", false); stop(srv); wk_done(&w); return; }
+    fflush(stdout);
+    pid_t parent = fork();
+    if (!parent) {
+        pid_t child = fork();
+        if (!child) {
+            alarm(40);
+            int nul = open("/dev/null", O_RDWR);
+            dup2(nul, 0); dup2(nul, 1); dup2(nul, 2);
+            close(fds[0]); close(fds[1]);
+            const char *bin = getenv("FW_BIN");
+            execv(bin ? bin : "./flywheel", av);
+            _exit(127);
+        }
+        ssize_t n = write(fds[1], &child, sizeof child);
+        wk_sleeping(&w);
+        _exit(n != sizeof child);
+    }
+    close(fds[1]);
+    pid_t child = 0;
+    if (read(fds[0], &child, sizeof child) != sizeof child) child = 0;
+    close(fds[0]);
+    waitpid(parent, NULL, 0);
+    bool left = child > 1;
+    for (int i = 0; left && i < 400; i++) {
+        left = fw_proc_start(child) != 0;
+        if (left) usleep(20000);
+    }
+    T("stop: a worker without its parent stops itself", child > 1 && !left);
+    if (left) kill(child, SIGKILL);
+    T("stop: and takes its commands along", wk_all_gone(&w));
+    stop(srv);
+    wk_forget();
+    wk_done(&w);
+}
+
+static void test_worker_refusals(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    free(g_cfg.endpoint);
+    g_cfg.endpoint = str_dup("http://127.0.0.1:1/v1");
+    run_err = true;
+    char inproj[PATH_MAX + 64];
+    snprintf(inproj, sizeof inproj, "%s/t.jsonl", w.wt);
+    struct { const char *name, *says; char *extra[3]; } no[] = {
+        {"refused: --unsafe", "--unsafe", {"--unsafe", NULL}},
+        {"refused: --allow-outside-writes", "outside", {"--allow-outside-writes", NULL}},
+        {"refused: a typed task", "from -f only", {"do it", NULL}},
+        {"refused: grants the sandbox can reach", "--grants must be", {"--grants", "/tmp/g.json", NULL}},
+        {"refused: steering from the project", "--steer must be", {"--steer", inproj, NULL}},
+        {"refused: transcript in the project", "--transcript must be", {"--transcript", inproj, NULL}},
+        {"refused: no grant file there", "grant file", {"--grants", w.grants, NULL}},
+        {"refused: bench", "does not apply to bench", {"bench", NULL}},
+    };
+    for (size_t i = 0; i < sizeof no / sizeof *no; i++) {
+        char *o = run_flywheel(false, wk_argv(&w, no[i].extra));
+        T(no[i].name, run_status == 2 && strstr(o, no[i].says));
+    }
+    char *const bare[] = {"flywheel", "--worker", "-C", w.wt, "-f", w.brief, NULL};
+    char *o = run_flywheel(false, bare);
+    T("refused: no transcript", run_status == 2 && strstr(o, "needs --transcript"));
+    char *const alone[] = {"flywheel", "--steer", w.steer, "-f", w.brief, NULL};
+    o = run_flywheel(false, alone);
+    T("refused: --steer without --worker", run_status == 2 && strstr(o, "need --worker"));
+    T("refused: nothing written", !wk_file(w.wt, "t.jsonl") && access(w.tr, F_OK));
+    run_err = false;
+    wk_done(&w);
+}
+
+/* workers and gates: git data read-only in the sandbox and for the file tools */
+static void test_strict_box(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    host(w.proj, "git worktree add -q ../wt -b side && git branch other");
+    char side[PATH_MAX + 8];
+    snprintf(side, sizeof side, "%s/wt", w.base);
+    const char *const dirs[] = {w.wt, side, w.proj};
+    char *refs = str_dup(git_says(w.proj, "for-each-ref"));
+    /* a repository nested in the project, and a project that is a bare one */
+    host(w.wt, "mkdir -p vendor/lib && cd vendor/lib && git init -q . && git config user.name t"
+               " && git config user.email t@t && echo v > v.txt && git add v.txt && git commit -qm v");
+    host(w.base, "git init -q --bare bare");
+    char nested[PATH_MAX + 64], bare[PATH_MAX + 8];
+    snprintf(nested, sizeof nested, "%s/vendor/lib", w.wt);
+    snprintf(bare, sizeof bare, "%s/bare", w.base);
+    char *before = str_dup(git_says(nested, "rev-parse HEAD"));
+    g_cfg.strict_box = true;
+    for (int i = 0; i < 3; i++) {
+        in_dir(dirs[i]);
+        works("echo more >> base.txt && git status --short && git diff --stat && git log --oneline"
+              " && git show --stat HEAD >/dev/null && git ls-files");
+        static const char *const denied[] = {"git add base.txt", "git commit -qam two",
+            "git update-ref refs/heads/other HEAD", "git checkout -q -b new", "git stash",
+            "echo x | git hash-object -w --stdin"};
+        for (int k = 0; k < 6; k++) {
+            int code = 0;
+            char *o = run_bash_status(denied[k], dirs[i], 30, &code);
+            T(denied[k], code != 0);
+            free(o);
+        }
+        char *o = tool_write_file(dirs[i], ".git/refs/heads/planted", "x");
+        T("strict: file tools leave git data alone", !strncmp(o, "error:", 6));
+        free(o);
+        quiet("git checkout -q base.txt; echo base > base.txt");
+    }
+    T("strict: refs unchanged", !strcmp(refs, git_says(w.proj, "for-each-ref")));
+    in_dir(w.wt);
+    quiet("sleep 30 >/dev/null 2>&1 & echo $! > bg.pid");
+    T("strict: nothing outlives a gate's command", pid_gone(w.wt, "bg.pid"));
+    int code = -1;
+    char *o = run_bash_status("echo $GOFLAGS", w.wt, 20, &code);
+    T("strict: go does not ask git for a stamp", strstr(o, "-buildvcs=false"));
+    free(o);
+
+    works("cd vendor/lib && echo more >> v.txt && git log --oneline && git diff --stat");
+    code = 0;
+    o = run_bash_status("cd vendor/lib && git commit -qam two", w.wt, 30, &code);
+    T("strict: a nested repository cannot commit", code != 0 &&
+      !strcmp(before, git_says(nested, "rev-parse HEAD")));
+    free(o);
+    static const char *const inner[] = {"vendor/lib/.git/refs/heads/planted",
+                                        "vendor/lib/.GIT/refs/heads/planted"};
+    for (int i = 0; i < 2; i++) {
+        o = tool_write_file(w.wt, inner[i], "x");
+        T(inner[i], !strncmp(o, "error:", 6));
+        free(o);
+    }
+    T("strict: nothing planted", gone(nested, ".git/refs/heads/planted"));
+
+    in_dir(bare);
+    static const char *const data[] = {"refs/heads/x", "Refs/heads/x", "objects/x", "logs/x",
+                                       "Head", "Packed-Refs", "INDEX"};
+    for (int i = 0; i < 7; i++) {
+        o = tool_write_file(bare, data[i], "x");
+        T(data[i], !strncmp(o, "error:", 6));
+        free(o);
+    }
+    works("echo y > ordinary.txt");
+    code = 0;
+    o = run_bash_status("echo x > Packed-Refs", bare, 30, &code);
+    T("strict: bare data closed in any case", code != 0 && gone(bare, "packed-refs"));
+    free(o);
+
+    g_cfg.strict_box = false;
+    free(before);
+    free(refs);
+    wk_done(&w);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -6613,6 +7260,7 @@ int main(int argc, char **argv) {
     test_plan_parse();
     test_plan_paths();
     test_run_state();
+    test_worker_events_read();
     test_ro_tools();
     test_planner();
     if (sandbox_available()) {
@@ -6639,6 +7287,13 @@ int main(int argc, char **argv) {
         test_home_path();
         test_repo_above();
         test_sandbox_tools();
+        test_strict_box();
+        test_worker_refusals();
+        test_worker_run();
+        test_worker_prefix();
+        test_worker_questions();
+        test_worker_steer();
+        test_worker_stop();
     }
     else printf("unit: SKIP sandbox tests (no sandbox here)\n");
     test_fail_closed();
