@@ -1,0 +1,12 @@
+engine,model,test,conc,run,ok,errors,truncated,wall_s,prompt_tok,completion_tok,reasoning_chunks,agg_decode_tps,req_decode_tps,ttft_s,cached_tok,valid,total,temperature,top_p,top_k,thinking,thinking_cap,phys_footprint_peak_gb,note
+llama,qwen4-35b-a3b,cache_cold,1,0,1,0,0,4.19,4879,154,0,86.7,86.69,2.424,0,,,1.0,0.95,20,off,none,4.35,
+llama,qwen4-35b-a3b,cache_warm,1,0,1,0,1,4.72,4882,400,0,86.5,86.492,0.108,4849,,,1.0,0.95,20,off,none,4.35,
+llama,qwen4-35b-a3b,cache_nonce,1,0,1,0,0,4.85,4879,213,0,86.4,86.389,2.396,0,,,1.0,0.95,20,off,none,4.75,
+llama,qwen4-35b-a3b,speed,1,1,1,0,1,7.07,4881,400,0,85.7,85.718,2.42,0,,,1.0,0.95,20,off,none,5.15,
+llama,qwen4-35b-a3b,speed,1,2,1,0,0,4.48,4881,180,0,86.4,86.355,2.411,0,,,1.0,0.95,20,off,none,5.55,
+llama,qwen4-35b-a3b,speed,2,1,2,0,1,10.62,9762,472,0,80.6,65.109,4.862,0,,,1.0,0.95,20,off,none,6.15,
+llama,qwen4-35b-a3b,speed,2,2,2,0,1,17.83,9762,570,0,48.7,33.393,6.431,0,,,1.0,0.95,20,off,none,7.31,
+llama,qwen4-35b-a3b,speed,4,1,4,0,1,16.68,19524,927,0,88.1,47.551,7.913,0,,,1.0,0.95,20,off,none,8.3,
+llama,qwen4-35b-a3b,speed,4,2,4,0,1,14.61,19524,854,0,99.6,48.775,7.824,0,,,1.0,0.95,20,off,none,9.5,
+llama,qwen4-35b-a3b,tool_smoke,1,,,0,0,,,,,,,,,1,1,1.0,0.95,20,off,none,10.22,
+llama,qwen4-35b-a3b,plan_smoke,1,,,0,0,,,,,,,,,0,1,1.0,0.95,20,off,none,10.48,dup_ids

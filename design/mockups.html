@@ -1,0 +1,428 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Flywheel board mockups v4</title><style>body{margin:0 auto;padding:14px;max-width:820px;background:#16171a;color:#e6e6e3;font:15px/1.45 system-ui,sans-serif}
+h1{font-size:20px}h2{font-size:17px;margin-top:32px;border-top:1px solid #8884;padding-top:14px}
+nav a{display:inline-block;margin:0 6px 6px 0;padding:5px 10px;border:1px solid #8886;border-radius:14px;color:#94e2d5;text-decoration:none;font-size:13px}
+.term{background:#1e1e2e;color:#cdd6f4;border-radius:8px;padding:8px;overflow-x:auto}
+pre{margin:0;font:min(13px,calc((100vw - 46px)/37))/1.4 ui-monospace,Menlo,"DejaVu Sans Mono",monospace}
+i{font-style:normal}.t{color:#94e2d5}.g{color:#a6e3a1}.y{color:#f9e2af}.r{color:#f38ba8}.d{color:#7f849c}.b{font-weight:700;color:#fff}img{width:100%;border-radius:8px}.e{display:inline-block;width:2.174ch;text-align:center;font-size:.92em}pre.n{font-size:min(15px,calc((100vw - 46px)/25))}.cap{margin:12px 0 4px;font-size:12px;opacity:.65}.term+.term{margin-top:10px}</style></head><body><h1>Flywheel round 4: Ambient strip</h1><p>The full journey: goal, questions, task graph, parallel workers, verify, done. Numbers keep the round 3 screens; letters are new. Model names, timings, token rates and file names are illustrative. Swipe a screen sideways or rotate for full width.</p><nav><a href="#s0">00 The strip</a><a href="#s1">01 Goal confirm</a><a href="#s2">02 Question dialog</a><a href="#s3">03 Plan ready: list</a><a href="#s4">A Plan as a graph, before Start</a><a href="#s5">04 Running, calm</a><a href="#s6">D Slot and engine meter</a><a href="#s7">C Worker detail</a><a href="#s8">05 Needs an answer</a><a href="#s9">06 Failed, retrying automatically</a><a href="#s10">07 Stuck after 2 retries</a><a href="#s11">E Merge conflict goes back to the worker</a><a href="#s12">F Second-model review of a risky task</a><a href="#s13">08 Review and approve</a><a href="#s14">09 Light list (space)</a><a href="#s15">B Full board (ctrl-b)</a><a href="#s16">G Final acceptance checklist</a><a href="#s17">10 All done</a><a href="#s18">H Resume after quit or crash</a><a href="#s19">I Role to model and engine</a><a href="#s20">11 Narrow terminal (40 columns)</a><a href="#s21">Open questions</a></nav><h2 id="s0">00 The strip</h2><p>Pipeline dots, one emoji per task in plan order, plus the slot and engine meter. When something needs you, a second line points at that task&#x27;s dot and the terminal bell rings once.</p><div class="term"><pre><i class="d">normal</i>
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  1/9   <i class="y">2/2 slots · 40 tok/s</i>
+
+<i class="d">needs you  (bell rings once)</i>
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">❓</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  1/9   <i class="y">2/2 slots · 21 tok/s</i>
+      <i class="y">↑ T3 asks a question</i>  <i class="t">a</i> answer</pre></div><div class="term"><pre><span class="e">✅</span> done      <span class="e">🔨</span> running    <span class="e">⏳</span> queued    <span class="e">🔒</span> blocked
+<span class="e">❓</span> asks you  <span class="e">👀</span> in review  <span class="e">❌</span> stuck</pre></div><p>Keys: space (empty input) light list · ctrl-b full board · ←→ (empty input) select a dot, enter opens it · esc interrupt</p><h2 id="s1">01 Goal confirm</h2><p>Appears right after /plan &lt;goal&gt;, while the planner drafts the goal. The Done lines are checked one by one at the end (G).</p><div class="term"><pre><i class="b">› /plan add CSV export to invoices with a date filter</i>
+
+<i class="t">◆ Goal</i>  <i class="d">draft 1 · planner model</i>
+  On /invoices, pick a date range and download
+  the filtered list as CSV.
+<i class="t">◆ In</i>    filter (API + UI) · CSV download · tests
+<i class="t">◆ Out</i>   XLSX/PDF · emailed exports · permissions
+<i class="t">◆ Done</i>  1 export honours the date range
+        2 tsc clean
+        3 vitest green
+        4 at least 3 new tests
+<i class="d">  2 points unclear → 2 questions next</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="d">enter accept · e edit · r redraft</i>                      │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <i class="d">planning · 9s ·</i> <i class="y">1/2 slots · 52 tok/s</i> <i class="d">· esc cancels</i></pre></div><p>Keys: enter accept · e edit in $EDITOR · r redraft · esc cancel</p><h2 id="s2">02 Question dialog</h2><p>Appears after the goal is accepted, once for each unclear point. The question takes over the input box.</p><div class="term"><pre><i class="d">✓ Goal accepted</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> · <span class="e">❓</span> 1 of 2 ──────────────────────────────╮
+│ <i class="b">Which date picker should the filter use?</i>               │
+│                                                        │
+│ <i class="t">› 1. Native date input</i>  <i class="d">(Recommended)</i>                  │
+│ <i class="d">     no new dependency, plain look</i>                     │
+│   2. react-day-picker                                  │
+│ <i class="d">     real range UI, adds a dependency</i>                  │
+│   3. Reuse &lt;Calendar&gt; from components/ui               │
+│ <i class="d">     already in repo, single date only</i>                 │
+│   4. Other… <i class="d">type your answer</i>                           │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <i class="d">planner waits · other questions: 1</i></pre></div><p>Keys: 1-4 pick · ↑↓ move · enter confirm · s let the planner decide · esc ask later</p><h2 id="s3">03 Plan ready: list</h2><p>The same plan as A, as a flat list. g switches between graph and list. Nothing runs until you press enter.</p><div class="term"><pre><i class="t">◆ Plan</i>  <i class="d">9 tasks · 2 slots · rough 25-50 min</i>
+  <span class="e">⏳</span> T1 ExportRow type + zod schema
+  <span class="e">🔒</span> T2 API date-range filter     <i class="d">after T1</i>
+  <span class="e">🔒</span> T3 CSV serializer            <i class="d">after T1</i>
+  <span class="e">🔒</span> T4 GET /invoices/export      <i class="d">after T2 T3</i>
+  <span class="e">🔒</span> T5 Date filter UI, native    <i class="d">after T1</i>
+  <span class="e">🔒</span> T6 Export button             <i class="d">after T4 T5</i>
+  <span class="e">🔒</span> T7 Test fixtures             <i class="d">after T1</i>
+  <span class="e">🔒</span> T8 README + CHANGELOG        <i class="d">after T6</i>
+  <span class="e">🔒</span> T9 i18n strings              <i class="d">after T1</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="d">enter start · g graph · e edit plan · x drop task</i>      │
+╰────────────────────────────────────────────────────────╯
+<i class="g">●</i> <span class="e">⏳</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span>  0/9   <i class="d">ready</i>   </pre></div><p>Keys: enter start · g graph · e edit plan · x drop task · esc keep as draft</p><h2 id="s4">A Plan as a graph, before Start</h2><p>New. The default plan view: parallel lanes from top to bottom, drawn within 40 columns so it is identical on a phone and a wide terminal. Shared files are called out before anything runs. Times and file names are illustrative.</p><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="t">◆ Plan</i>  <i class="d">9 tasks · 2 slots</i>
+
+                <i class="b">T1</i> types
+    ┌───────┬───────┼───────┬───────┐
+    <i class="b">T2</i>      <i class="b">T3</i>      <i class="b">T5</i>      <i class="b">T7</i>      <i class="b">T9</i>
+    API     CSV     date UI fixture i18n
+    └───┬───┘       │
+        <i class="b">T4</i>          │
+        endpoint    │
+        └─────┬─────┘
+              <i class="b">T6</i> button
+              │
+              <i class="b">T8</i> docs
+
+<i class="d">same row = can run in parallel (max 2)</i>
+<i class="d">longest chain: T1 T2 T4 T6 T8</i>
+<i class="y">T5 and T9 both edit en.json</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ────────────────────────╮
+│ <i class="d">enter start · g list · e edit</i>        │
+╰──────────────────────────────────────╯
+<i class="g">●</i> <span class="e">⏳</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span><span class="e">🔒</span> 0/9 <i class="d">ready</i> </pre></div><p>Keys: enter start · g list view · e edit plan · x drop task · esc keep as draft</p><h2 id="s5">04 Running, calm</h2><p>The normal state. The chat stays free. Each task works in its own git worktree, and dependents start by themselves when their inputs are done.</p><div class="term"><pre><i class="g"><span class="e">✅</span> T1</i> ExportRow type  <i class="d">gate ✓ · merged · 3m</i>
+<i class="d"><span class="e">🔨</span> T2 slot 1 · <span class="e">🔨</span> T3 slot 2 · started automatically</i>
+<i class="d">   own worktrees: .fw/wt/T2  .fw/wt/T3</i>
+
+<i class="b">› what does parseRange return today?</i>
+<i class="d">✓ Read(src/api/invoices.ts) ▸</i>
+It returns two strings, <i class="b">from</i> and <i class="b">to</i>; T2 is
+changing it to Date objects.
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  1/9   <i class="y">2/2 slots · 40 tok/s</i></pre></div><p>Keys: type to chat · space (empty input) light list · @T2 message a task · esc interrupt</p><h2 id="s6">D Slot and engine meter</h2><p>New. The right end of the strip says how many worker slots are busy and how fast the engine is. When it is not at full speed, it says why. Numbers are illustrative.</p><div class="term"><pre><i class="d">all busy</i>
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  1/9   <i class="y">2/2 slots · 40 tok/s</i>
+
+<i class="d">one slot idle, and why</i>
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">🔨</span><span class="e">✅</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">✅</span>  6/9   <i class="y">1/2 slots · 22 tok/s</i>
+    <i class="d">slot 2 idle: T6 T8 wait on T4</i>
+
+<i class="d">engine swapping models</i>
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">👀</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">⏳</span>  3/9   <i class="y">swap → reviewer 38s</i>
+
+<i class="d">engine down</i>
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  1/9  <i class="r">engine down · retry 5s</i>   </pre></div><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span> 1/9 <i class="y">2/2·40t/s</i>
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">🔨</span><span class="e">✅</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">✅</span> 6/9 <i class="y">1/2·22t/s</i></pre></div><h2 id="s7">C Worker detail</h2><p>New. Select a dot with ←→ and press enter. This view is read-only: a worker never prompts you here, its questions arrive only in the main chat, labelled with the task.</p><div class="term"><pre>╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  2/9   <i class="y">2/2 slots · 40 tok/s</i>
+    <i class="t">▲ T2 API date filter · enter opens</i></pre></div><div class="term"><pre><i class="t">◆ T2</i> API date-range filter  <i class="y"><span class="e">🔨</span> running</i>
+try <i class="b">2</i> of 3 · slot 1 · 4m · <i class="y">22 tok/s</i>
+context <i class="t">▰▰▰▰</i><i class="d">▱▱▱▱▱▱</i> 41% of 64k
+worktree .fw/wt/T2 · branch fw/T2
+<i class="d">owns</i>  src/api/invoices.ts
+      src/api/range.ts
+      test/api/range.test.ts
+
+<i class="d">── transcript tail ──</i>
+<i class="d">hint: TS2345 invoices.ts:41 (try 1)</i>
+✓ Read(src/api/range.ts) ▸
+✓ Edit(src/api/invoices.ts) +9 -4 ▸
+The filter must take Date, not string.
+<i class="t">⠹</i> Bash(npx tsc --noEmit)
+
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  2/9   <i class="y">2/2 slots · 40 tok/s</i>
+    <i class="t">▲ T2</i>  <i class="d">esc back to chat</i></pre></div><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="t">◆ T2</i> API date-range filter  <i class="y"><span class="e">🔨</span> running</i>
+try <i class="b">2</i> of 3 · slot 1 · 4m · <i class="y">22 tok/s</i>
+context <i class="t">▰▰▰▰</i><i class="d">▱▱▱▱▱▱</i> 41% of 64k
+worktree .fw/wt/T2 · branch fw/T2
+<i class="d">owns</i>  src/api/invoices.ts
+      src/api/range.ts
+      test/api/range.test.ts
+
+<i class="d">── transcript tail ──</i>
+<i class="d">hint: TS2345 invoices.ts:41 (try 1)</i>
+✓ Read(src/api/range.ts) ▸
+✓ Edit(src/api/invoices.ts) +9 -4 ▸
+The filter must take Date, not string.
+<i class="t">⠹</i> Bash(npx tsc --noEmit)
+
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span> 2/9 <i class="y">2/2·40t/s</i>
+    <i class="t">▲ T2</i>  <i class="d">esc back</i></pre></div><p>Keys: esc back · ←→ previous / next task · ↑↓ scroll · d diff so far · x stop task · send a hint from the chat with @T2</p><h2 id="s8">05 Needs an answer</h2><p>Appears when a running task hits a choice it can&#x27;t make. It reaches you only in the main chat, tagged with the task. T3 pauses, another task takes its slot, and the bell rings once.</p><div class="term"><pre><i class="g"><span class="e">✅</span> T1</i> ExportRow type  <i class="d">gate ✓ · merged · 3m</i>
+<i class="y"><span class="e">❓</span> T3</i> CSV serializer asks:
+   Amounts: raw cents or formatted 1,234.56?
+<i class="d">   T3 is paused · T5 took its slot</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">❓</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  1/9   <i class="y">2/2 slots · 21 tok/s</i>
+      <i class="y">↑ T3 asks a question</i>  <i class="t">a</i> answer</pre></div><div class="term"><pre><i class="d">after pressing a</i>
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> · <span class="e">❓</span> T3 CSV serializer ───────────────────╮
+│ <i class="b">Amounts in the CSV?</i>                                    │
+│                                                        │
+│ <i class="t">› 1. Formatted 1,234.56</i>  <i class="d">(Recommended)</i>                 │
+│   2. Raw cents                                         │
+│   3. Both, two columns                                 │
+│   4. Other… <i class="d">type your answer</i>                           │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">❓</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  1/9   <i class="y">2/2 slots · 21 tok/s</i></pre></div><p>Keys: a (empty input) open the question · z snooze · @T3 reply freely</p><h2 id="s9">06 Failed, retrying automatically</h2><p>Appears when a task fails its gate (tsc + its tests). It is retried at most 2 times with the gate error as the hint. A loop guard stops a worker that repeats itself. Both are for your information only.</p><div class="term"><pre><i class="r"><span class="e">❌</span> T2</i> try 1 failed the gate
+<i class="d">   tsc TS2345 src/api/invoices.ts:41</i>
+<i class="d">   string is not assignable to Date</i>
+<i class="d">   retry 1 of 2, with this error as the hint</i>
+
+<i class="y">↻ loop guard · T5</i> same edit 3 times in a row
+<i class="d">   turn stopped · restarted with a note · uses 1 try</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span>  2/9  <i class="r">↻2</i>   <i class="y">2/2 slots · 39 tok/s</i></pre></div><p>Keys: enter show the error ▸ · @T2 add a hint · x stop retrying</p><h2 id="s10">07 Stuck after 2 retries</h2><p>Appears when a task runs out of tries. Its dependents stay on hold and everything else keeps going. The dialog opens only when you ask for it.</p><div class="term"><pre><i class="r"><span class="e">❌</span> T2 API date-range filter</i> stuck: 3 tries used
+<i class="d">   1 TS2345 invoices.ts:41  2 same  3 test fail</i>
+<i class="d">   T4 T6 T8 are on hold · others keep going</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">❌</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span>  3/9  <i class="r"><span class="e">❌</span> 1</i>   <i class="y">2/2 slots · 40 tok/s</i>
+    <i class="r">↑ T2 stuck</i>  <i class="t">a</i> decide</pre></div><div class="term"><pre><i class="d">after pressing a</i>
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> · <span class="e">❌</span> T2 ──────────────────────────────────╮
+│ <i class="b">How should T2 continue?</i>                                │
+│                                                        │
+│ <i class="t">› 1. Retry with my hint</i>  <i class="d">type it next</i>                  │
+│   2. Planner splits T2 into smaller steps              │
+│   3. I fix it myself  <i class="d">opens its worktree</i>               │
+│   4. Skip T2  <i class="d">T4 T6 T8 stay blocked</i>                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">❌</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span>  3/9  <i class="r"><span class="e">❌</span> 1</i>   <i class="y">2/2 slots · 40 tok/s</i></pre></div><p>Keys: a (empty input) decide · 1-4 pick · enter confirm · l show the 3 logs · esc decide later</p><h2 id="s11">E Merge conflict goes back to the worker</h2><p>New. A task that passed its gate is merged into the plan branch. If that conflicts, the same worker gets the conflict as its next instruction, in its own worktree, then the gate runs again. You are not asked.</p><div class="term"><pre><i class="g"><span class="e">✅</span> T5</i> Date filter UI  <i class="d">gate ✓ · merged</i>
+<i class="y">↻ T9</i> i18n strings  <i class="d">gate ✓ · merge conflict</i>
+<i class="d">   locales/en.json: T5 and T9 added keys</i>
+<i class="d">   sent back to T9's worker · not a retry</i>
+
+<i class="d">what the worker receives</i>
+<i class="t">  ▏Merge fw/invoicer-csv into your branch.</i>
+<i class="t">  ▏1 conflict: locales/en.json lines 14-22.</i>
+<i class="t">  ▏Keep both sets of keys, then pass the gate.</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">🔨</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span>  6/9   <i class="y">2/2 slots · 40 tok/s</i>
+
+<i class="g"><span class="e">✅</span> T9</i> conflict resolved  <i class="d">gate ✓ · merged · 1m</i></pre></div><p>Keys: enter on the T9 dot to watch · if it conflicts again, it moves to needs-you</p><h2 id="s12">F Second-model review of a risky task</h2><p>New. Only risky tasks (retried, or a large diff) get this. A small diff that passes its gate is approved automatically. A comment on a diff line goes straight to the task&#x27;s worker as steering.</p><div class="term"><pre><i class="y"><span class="e">👀</span> T2</i> API date-range filter
+<i class="d">risky: retried · gate ✓ · +46 -11</i>
+<i class="d">second review: reviewer model</i>
+
+<i class="d">src/api/invoices.ts</i>
+<i class="d">  40</i>   const to = parseDay(q.to);
+<i class="r">  41 - rows.filter(r =&gt; r.date &lt; to)</i>
+<i class="g">  41 + rows.filter(r =&gt; r.date &lt; to!)</i>
+<i class="y">  ● the end date is excluded; goal says</i>
+<i class="y">    the range includes both days. Add a</i>
+<i class="y">    test for an invoice dated on 'to'.</i>
+
+<i class="t">→ sent to T2's worker as steering</i>
+<i class="d">  fix round 1 · gate runs again after</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">👀</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">⏳</span>  3/9   <i class="y">2/2 slots · 40 tok/s</i></pre></div><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="y"><span class="e">👀</span> T2</i> API date-range filter
+<i class="d">risky: retried · gate ✓ · +46 -11</i>
+<i class="d">second review: reviewer model</i>
+
+<i class="d">src/api/invoices.ts</i>
+<i class="d">  40</i>   const to = parseDay(q.to);
+<i class="r">  41 - rows.filter(r =&gt; r.date &lt; to)</i>
+<i class="g">  41 + rows.filter(r =&gt; r.date &lt; to!)</i>
+<i class="y">  ● the end date is excluded; goal says</i>
+<i class="y">    the range includes both days. Add a</i>
+<i class="y">    test for an invoice dated on 'to'.</i>
+
+<i class="t">→ sent to T2's worker as steering</i>
+<i class="d">  fix round 1 · gate runs again after</i>
+
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">👀</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">⏳</span> 3/9 <i class="y">2/2·40t/s</i></pre></div><div class="term"><pre><i class="g"><span class="e">✅</span> T1</i> ExportRow type  <i class="d">+38 -0 · gate ✓ · auto-approved</i></pre></div><p>Keys: enter on the 👀 dot to follow · @T2 add your own note</p><h2 id="s13">08 Review and approve</h2><p>Updated: only risky tasks reach this screen. It follows the second-model review. The strip announces it; the diff opens when you press r.</p><div class="term"><pre>╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">👀</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span>  3/9   <i class="y">2/2 slots · 36 tok/s</i>
+    <i class="y">↑ T2 ready for review</i>  <i class="t">r</i> review</pre></div><div class="term"><pre><i class="d">after pressing r</i>
+<i class="y"><span class="e">👀</span> T2</i> ready for you  <i class="d">risky: retried</i>
+<i class="d">  gate ✓ · reviewer ✓ (1 fix) · +58 -11</i>
+<i class="d">  src/api/invoices.ts</i>
+<i class="r">  - rows.filter(r =&gt; r.date &lt; to)</i>
+<i class="g">  + rows.filter(r =&gt; r.date &lt;= to)</i>
+<i class="d">  test/api/range.test.ts</i>
+<i class="g">  + it("includes the end day", …)</i>
+<i class="d">  … 51 more lines ▸</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="d">y approve · c comment a line · n reject · d diff</i>       │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">👀</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span>  3/9   <i class="y">2/2 slots · 36 tok/s</i></pre></div><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="y"><span class="e">👀</span> T2</i> ready for you  <i class="d">risky: retried</i>
+<i class="d">  gate ✓ · reviewer ✓ (1 fix) · +58 -11</i>
+<i class="d">  src/api/invoices.ts</i>
+<i class="r">  - rows.filter(r =&gt; r.date &lt; to)</i>
+<i class="g">  + rows.filter(r =&gt; r.date &lt;= to)</i>
+<i class="d">  test/api/range.test.ts</i>
+<i class="g">  + it("includes the end day", …)</i>
+<i class="d">  … 51 more lines ▸</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ────────────────────────╮
+│ <i class="d">y ok · c comment · n no · d diff</i>     │
+╰──────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">👀</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">✅</span><span class="e">🔒</span><span class="e">🔨</span> 3/9 <i class="y">2/2·36t/s</i></pre></div><div class="term"><pre><i class="d">after pressing c on a line</i>
+╭─ <i class="t">comment</i> · T2 invoices.ts:41 ──────────────────────────╮
+│ <i class="b">›</i> name the helper isInRange_                           │
+╰────────────────────────────────────────────────────────╯
+<i class="d">enter sends it to T2's worker as steering</i></pre></div><p>Keys: r (empty input) open review · y approve · c comment (steers the worker) · n reject with a note · d full diff · esc later</p><h2 id="s14">09 Light list (space)</h2><p>Appears when you press space with an empty input. One line per task; space folds it away.</p><div class="term"><pre><i class="t">◆ invoicer</i>  <i class="t">▰</i><i class="d">▱▱▱▱▱▱▱▱</i> 1/9  <i class="d">rough 15-35 min</i>
+  <span class="e">✅</span> T1 types
+  <span class="e">🔨</span> T2 date filter <i class="d">try 2 · slot 1 · 4m</i>
+  <span class="e">🔨</span> T5 date UI     <i class="d">slot 2 · 1m</i>
+  <span class="e">❓</span> T3 csv writer  <i class="d">asks · a answer</i>
+  <span class="e">👀</span> T7 fixtures    <i class="d">risky · r review</i>
+  <span class="e">⏳</span> T9 i18n        <i class="d">next free slot</i>
+  <span class="e">🔒</span> T4 T6 T8       <i class="d">wait on T2 T3 T5</i>
+<i class="d">  gate: 4 runs · 1 fail (T2)</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="b">›</i> _                                                    │
+╰────────────────────────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">❓</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">👀</span><span class="e">🔒</span><span class="e">⏳</span>  1/9   <i class="y">2/2 slots · 40 tok/s</i>
+      <i class="y">↑ T3 asks</i>  <i class="t">a</i> answer  <i class="d">+1 more</i></pre></div><p>Keys: space hide · ↑↓ + enter open a task · a answer · r review · ctrl-b full board</p><h2 id="s15">B Full board (ctrl-b)</h2><p>New. Full screen, five columns: queued or blocked, running, needs you, review, done. Under 60 columns the columns stack into groups, with the ones that want you on top.</p><div class="term"><pre><i class="t">◆ invoicer · board</i>   <i class="d">1/9 · 2/2 slots · 40 tok/s</i>
+
+ <i class="b">QUEUED</i>    │ <i class="b">RUNNING</i>   │ <i class="b">NEEDS YOU</i> │ <i class="b">REVIEW</i>    │ <i class="b">DONE</i>     
+───────────┼───────────┼───────────┼───────────┼──────────
+ <span class="e">⏳</span> T9     │ <i class="t">›</i><span class="e">🔨</span> T2    │ <span class="e">❓</span> T3     │ <span class="e">👀</span> T7     │ <span class="e">✅</span> T1    
+ <i class="d">i18n</i>      │ <i class="d">date filt</i> │ <i class="d">csv write</i> │ <i class="d">fixtures</i>  │ <i class="d">types</i>    
+           │ <i class="d">try 2/3</i>   │ <i class="d">cents or</i>  │ <i class="d">+310 -0</i>   │ <i class="d">3m</i>       
+           │ <i class="d">ctx 41%</i>   │ <i class="d">1,234.56?</i> │ <i class="d">large</i>     │          
+           │           │           │           │          
+ <span class="e">🔒</span> T4     │ <span class="e">🔨</span> T5     │           │           │          
+ <i class="d">T2 T3</i>     │ <i class="d">date UI</i>   │           │           │          
+ <span class="e">🔒</span> T6     │ <i class="d">try 1/3</i>   │           │           │          
+ <i class="d">T4 T5</i>     │ <i class="d">ctx 18%</i>   │           │           │          
+ <span class="e">🔒</span> T8     │           │           │           │          
+ <i class="d">T6</i>        │           │           │           │          
+───────────┴───────────┴───────────┴───────────┴──────────
+<i class="t">› T2</i> API date-range filter · slot 1 · .fw/wt/T2
+<i class="d">  waits on it: T4, then T6 and T8</i></pre></div><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="t">◆ board</i> <i class="d">1/9 · 2/2 · 40 tok/s</i>
+<i class="y">NEEDS YOU (1)</i>
+  <span class="e">❓</span> T3 csv writer  <i class="d">cents?</i>
+<i class="y">REVIEW (1)</i>
+  <span class="e">👀</span> T7 fixtures    <i class="d">+310 large</i>
+<i class="b">RUNNING (2)</i>
+<i class="t">›</i> <span class="e">🔨</span> T2 date filter <i class="d">try 2 · 41%</i>
+  <span class="e">🔨</span> T5 date UI     <i class="d">try 1 · 18%</i>
+<i class="b">QUEUED / BLOCKED (4)</i>
+  <span class="e">⏳</span> T9 i18n        <i class="d">next slot</i>
+  <span class="e">🔒</span> T4 endpoint    <i class="d">T2 T3</i>
+  <span class="e">🔒</span> T6 button      <i class="d">T4 T5</i>
+  <span class="e">🔒</span> T8 docs        <i class="d">T6</i>
+<i class="b">DONE (1)</i>
+  <span class="e">✅</span> T1 types       <i class="d">3m</i></pre></div><p>Keys: ←→↑↓ move · enter worker detail · a answer · r review · ctrl-b or esc back to chat</p><h2 id="s16">G Final acceptance checklist</h2><p>New. After the last task merges, the full suite runs and each Done line from the goal is ticked with its evidence. The plan is not done until all are ticked.</p><div class="term"><pre><i class="t">◆ Final check</i> <i class="d">on the merged branch</i>
+
+<i class="b">Full suite</i>
+  <i class="g">✓</i> tsc --noEmit        <i class="d">clean</i>
+  <i class="g">✓</i> vitest run          <i class="d">52/52 · 41s</i>
+
+<i class="b">Acceptance</i> <i class="d">(Done lines from the goal)</i>
+  <i class="g">✓</i> 1 export honours range
+      <i class="d">range.test.ts: both end days</i>
+  <i class="g">✓</i> 2 tsc clean
+  <i class="g">✓</i> 3 vitest green
+  <i class="g">✓</i> 4 at least 3 new tests  <i class="d">6 added</i>
+
+<i class="g">4/4 met</i> · 9/9 tasks merged
+
+<i class="g">●</i> <span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span>  9/9   <i class="d">checked</i>   </pre></div><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="t">◆ Final check</i> <i class="d">on the merged branch</i>
+
+<i class="b">Full suite</i>
+  <i class="g">✓</i> tsc --noEmit        <i class="d">clean</i>
+  <i class="g">✓</i> vitest run          <i class="d">52/52 · 41s</i>
+
+<i class="b">Acceptance</i> <i class="d">(Done lines from the goal)</i>
+  <i class="g">✓</i> 1 export honours range
+      <i class="d">range.test.ts: both end days</i>
+  <i class="g">✓</i> 2 tsc clean
+  <i class="g">✓</i> 3 vitest green
+  <i class="g">✓</i> 4 at least 3 new tests  <i class="d">6 added</i>
+
+<i class="g">4/4 met</i> · 9/9 tasks merged
+
+<i class="g">●</i> <span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span> 9/9 <i class="d">checked</i> </pre></div><p>Keys: enter continue · ↑↓ + enter see the evidence for a line</p><h2 id="s17">10 All done</h2><p>Appears when the final check (G) passes.</p><div class="term"><pre><i class="g"><span class="e">✅</span> Plan done</i>  invoicer · CSV export + date filter
+  <i class="g">▰▰▰▰▰▰▰▰▰▰▰▰</i> 9/9 · 47 min · 2 slots
+  <i class="g">full suite ✓  acceptance 4/4</i>
+<i class="d">  retries 2 (T2, T5) · review fixes 1 · answers 3</i>
+<i class="d">  14 files · +412 -38 · branch fw/invoicer-csv</i>
+<i class="d">  task worktrees removed</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ──────────────────────────────────────────╮
+│ <i class="d">m merge · p open PR · d full diff · u undo all</i>         │
+╰────────────────────────────────────────────────────────╯
+<i class="g">●</i> <span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span>  9/9   <i class="d">idle</i>   </pre></div><p>Keys: m merge into your branch · p open PR · d full diff · u undo all</p><h2 id="s18">H Resume after quit or crash</h2><p>New. Shown when you start flywheel in a project with an unfinished plan. The plan, task states, pending questions and worktrees are saved as it runs. An interrupted turn does not use up a retry.</p><div class="term"><pre><i class="d">$ flywheel</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> · resume ─────────────────────────────────╮
+│ <i class="b">Unfinished plan found</i> <i class="d">· 12 min ago</i>                     │
+│ CSV export · 6/9 done                                  │
+│                                                        │
+│ <span class="e">✅</span> merged work is kept                                 │
+│ <span class="e">🔨</span> T6 T9: edits still in worktrees                     │
+│    no open questions                                   │
+│                                                        │
+│ <i class="t">› 1. Resume</i> <i class="d">(Recommended)</i>                              │
+│ <i class="d">     T6 T9 rerun the gate, continue</i>                    │
+│   2. Look at the board first                           │
+│   3. Not now <i class="d">(keep for later)</i>                          │
+│   4. Drop the plan <i class="d">(asks again)</i>                        │
+╰────────────────────────────────────────────────────────╯
+<i class="d">○</i> <span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">⏳</span><span class="e">✅</span><span class="e">🔒</span><span class="e">⏳</span>  6/9   <i class="d">paused</i>   </pre></div><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="d">$ flywheel</i>
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> · resume ───────────────╮
+│ <i class="b">Unfinished plan found</i> <i class="d">· 12 min ago</i>   │
+│ CSV export · 6/9 done                │
+│                                      │
+│ <span class="e">✅</span> merged work is kept               │
+│ <span class="e">🔨</span> T6 T9: edits still in worktrees   │
+│    no open questions                 │
+│                                      │
+│ <i class="t">› 1. Resume</i> <i class="d">(Recommended)</i>            │
+│ <i class="d">     T6 T9 rerun the gate, continue</i>  │
+│   2. Look at the board first         │
+│   3. Not now <i class="d">(keep for later)</i>        │
+│   4. Drop the plan <i class="d">(asks again)</i>      │
+╰──────────────────────────────────────╯
+<i class="d">○</i> <span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">✅</span><span class="e">⏳</span><span class="e">✅</span><span class="e">🔒</span><span class="e">⏳</span> 6/9 <i class="d">paused</i> </pre></div><p>Keys: 1-4 pick · enter confirm · esc same as not now</p><h2 id="s19">I Role to model and engine</h2><p>New. /models picks which model and engine plays each role. Paid APIs plug in at the same place later. All model and engine names here are illustrative.</p><div class="term"><pre><i class="b">› /models</i>
+╭─ <i class="t">models</i> ───────────────────────────────────────────────╮
+│ <i class="d">  role       model                engine</i>               │
+│ <i class="t">› planner</i>    deepseek-4.1-flash   llama.cpp · local    │
+│   worker     qwen3.8-27b          mlx · local          │
+│   reviewer   edge0-145b           llama.cpp · local    │
+│                                                        │
+│   worker slots   2                                     │
+│   retries        2 per task                            │
+│                                                        │
+│ <i class="d">  provider: paid API (key, spend cap)      later</i>       │
+╰────────────────────────────────────────────────────────╯
+<i class="y">reviewer differs from worker: swap ~40s per review</i>
+<i class="d">(illustrative)</i></pre></div><p class="cap">40 columns</p><div class="term"><pre class="n">╭─ <i class="t">models</i> ─────────────────────────────╮
+│ <i class="t">› planner</i>   deepseek-4.1-flash       │
+│ <i class="d">              llama.cpp · local</i>      │
+│   worker    qwen3.8-27b              │
+│ <i class="d">              mlx · local · 2 slots</i>  │
+│   reviewer  edge0-145b               │
+│ <i class="d">              llama.cpp · swaps in</i>   │
+│                                      │
+│ <i class="d">  paid API provider   later</i>          │
+╰──────────────────────────────────────╯</pre></div><p>Keys: ↑↓ pick a role · enter change model or engine · t test the engine · esc save and close</p><h2 id="s20">11 Narrow terminal (40 columns)</h2><p>Appears when the terminal is under 60 columns. Same strip and second line, shorter meter and event lines.</p><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="g"><span class="e">✅</span> T1</i> types <i class="d">gate ✓</i>
+<i class="y"><span class="e">❓</span> T3</i> cents or 1,234.56?
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ────────────────────────╮
+│ <i class="b">›</i> _                                  │
+╰──────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">❓</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">⏳</span><span class="e">🔒</span><span class="e">⏳</span> 1/9 <i class="y">2/2·21t/s</i>
+      <i class="y">↑ T3 asks</i>  <i class="t">a</i> answer</pre></div><p class="cap">40 columns</p><div class="term"><pre class="n"><i class="t">◆ invoicer</i>  <i class="t">▰</i><i class="d">▱▱▱▱▱▱▱▱</i> 1/9
+  <span class="e">✅</span> T1 types
+  <span class="e">🔨</span> T2 date filter <i class="d">try 2 · slot 1 · 4m</i>
+  <span class="e">🔨</span> T5 date UI     <i class="d">slot 2 · 1m</i>
+  <span class="e">❓</span> T3 csv writer  <i class="d">asks · a answer</i>
+  <span class="e">👀</span> T7 fixtures    <i class="d">risky · r review</i>
+  <span class="e">⏳</span> T9 i18n        <i class="d">next free slot</i>
+  <span class="e">🔒</span> T4 T6 T8       <i class="d">wait on T2 T3 T5</i>
+<i class="d">  gate: 4 runs · 1 fail (T2)</i>
+
+╭─ <i class="t"><span class="e">⚡</span> invoicer</i> ────────────────────────╮
+│ <i class="b">›</i> _                                  │
+╰──────────────────────────────────────╯
+<i class="t">⠹</i> <span class="e">✅</span><span class="e">🔨</span><span class="e">❓</span><span class="e">🔒</span><span class="e">🔨</span><span class="e">🔒</span><span class="e">👀</span><span class="e">🔒</span><span class="e">⏳</span> 1/9 <i class="y">2/2·40t/s</i>
+      <i class="y">↑ T3 asks</i> <i class="t">a</i> answer <i class="d">+1</i></pre></div><p>Keys: a answer · space light list · ctrl-b stacked board · esc interrupt</p><h2 id="s21">Open questions</h2><p>1. Risky task after the reviewer passes it: ask you to approve, as in 08 (Recommended) · merge and just tell you · ask only if the reviewer had comments</p><p>2. Review fixes and merge conflicts: separate limit of 1 round each, then needs-you (Recommended) · count against the 2 retries · no limit</p><p>3. Answer and review keys: single letter a / r on an empty input (Recommended) · enter on an empty input opens the pending item · ctrl chord</p><p>4. Plans too long for the dots (over about 12 tasks at 40 columns): fold finished tasks into ✅×9 (Recommended) · wrap to a second line · show a window around active tasks</p></body></html>
