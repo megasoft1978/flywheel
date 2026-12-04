@@ -86,6 +86,9 @@ static int npastes, cap_pastes;
 #define PASTE_END "\033[201~"
 #define PASTE_IDLE_S 3.0          /* silence after which a lost end marker is assumed */
 static bool pasting, paste_discard, paste_over;
+/* a text dialog takes a paste as text: where it goes, and that one has landed */
+static struct { char *buf; size_t *n, cap; } paste_sink;
+static bool paste_landed;
 /* a paste stopped without its end marker: later bytes may still be pasted ones,
    so approvals are locked until the marker, Esc or ^C arrives */
 static bool paste_suspect;
@@ -1489,13 +1492,6 @@ static char *plan_strip(const Plan *p, int *pick_col) {
 static char *plan_second(const Plan *p, bool *needs) {
     *needs = false;
     if (orch.viewing || !orch.sched) return str_dup("");
-    if (orch.stepping && working) {      /* the chat's Esc reaches the step too */
-        char b[300];
-        snprintf(b, sizeof b, "Esc also stops the plan · step: %s",
-                 *orch.doing ? orch.doing : "scheduling");
-        *needs = true;
-        return board_clip(b, cols - 1);
-    }
     char *s = board_needs(p, sched_why(orch.sched), cols - 1);
     if (*s) { *needs = true; return s; }
     free(s);
@@ -2055,6 +2051,24 @@ static size_t paste_sanitize(char *b, size_t n) {
     return w;
 }
 
+/* a paste into a text dialog: one line, as much as fits, whole characters */
+static void paste_sink_take(const char *s, size_t n) {
+    char *out = paste_sink.buf;
+    size_t at = *paste_sink.n;
+    for (size_t i = 0; i < n;) {
+        size_t len = (size_t)utf8_next(s, (int)n, (int)i) - i;
+        if (at + len + 1 > paste_sink.cap) break;
+        if (len == 1 && (s[i] == '\n' || s[i] == '\t')) out[at++] = ' ';
+        else {
+            memcpy(out + at, s + i, len);
+            at += len;
+        }
+        i += len;
+    }
+    out[at] = 0;
+    *paste_sink.n = at;
+}
+
 /* put a finished paste into the input box, collapsed when it is big */
 static void paste_insert(const char *text, size_t n) {
     if (expand_into(NULL, inbuf) + n > INPUT_MAX) {
@@ -2098,7 +2112,10 @@ static void paste_finish(bool lost_end) {
         if (paste_over) set_notice("paste over 1 MB refused");
         else {
             size_t n = paste_sanitize(pbuf, plen);
-            if (n) paste_insert(pbuf, n);
+            if (paste_sink.buf) {
+                paste_sink_take(pbuf, n);
+                paste_landed = true;
+            } else if (n) paste_insert(pbuf, n);
             if (lost_end && !notice[0]) set_notice("paste end marker missing: kept what arrived");
         }
         menu_sel = 0;
@@ -2701,9 +2718,17 @@ static void effort_note(void) {
 
 /* ---------- /plan: dialogs (design/orchestration.md 3 and 7) ---------- */
 
-enum { K_ESC = 27, K_UP = 256, K_DOWN, K_PGUP, K_PGDN, K_LEFT, K_RIGHT };
+enum { K_ESC = 27, K_UP = 256, K_DOWN, K_PGUP, K_PGDN, K_LEFT, K_RIGHT, K_PASTED };
 
-/* one key for a plan dialog, 0 if none yet. Pasted bytes are never keys */
+/* K_PASTED once when a paste has gone into a text dialog, else 0 */
+static int paste_key(void) {
+    if (!paste_landed) return 0;
+    paste_landed = false;
+    return K_PASTED;
+}
+
+/* one key for a plan dialog, 0 if none yet. Pasted bytes are never keys: a
+   text dialog takes them as text (K_PASTED), any other drops them */
 static int dialog_key(void) {
     if (g_resized) { g_resized = 0; render_screen(); }
     fd_set rf;
@@ -2711,9 +2736,9 @@ static int dialog_key(void) {
     FD_SET(0, &rf);
     struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
     unsigned char ch, eb[32];
-    if (select(1, &rf, NULL, NULL, &tv) <= 0) { paste_tick(); return 0; }
+    if (select(1, &rf, NULL, NULL, &tv) <= 0) { paste_tick(); return paste_key(); }
     if (read(0, &ch, 1) != 1) return 0;
-    if (pasting) { paste_feed(ch); return 0; }
+    if (pasting) { paste_feed(ch); return paste_key(); }
     notice[0] = 0;
     if (ch == 3) { paste_suspect = false; return K_ESC; }
     if (ch == '\n') return '\r';
@@ -2721,9 +2746,11 @@ static int dialog_key(void) {
     int en = read_esc_seq(eb, sizeof eb);
     if (en == 1) { paste_suspect = false; return K_ESC; }
     if (en >= 6 && !memcmp(eb, "\033[200~", 6)) {
-        paste_begin(true);
-        set_notice("pastes are not taken here");
-        render_screen();
+        paste_begin(!paste_sink.buf);
+        if (!paste_sink.buf) {
+            set_notice("pastes are not taken here");
+            render_screen();
+        }
     } else if (en >= 6 && !memcmp(eb, PASTE_END, 6)) paste_suspect = false;
     else if (en >= 4 && eb[1] == '[' && eb[2] == '<') {
         int btn = atoi((const char *)eb + 3);
@@ -2774,8 +2801,11 @@ static bool text_dialog(const char *title, const char *question, char *out, size
     size_t n = 0;
     out[0] = 0;
     Modal m = {.title = title, .prompt = "", .opt_row_start = -1,
-               .footer = "type · Enter send · Esc back"};
+               .footer = "type or paste · Enter send · Esc back"};
     bool ok = false;
+    paste_sink.buf = out;
+    paste_sink.n = &n;
+    paste_sink.cap = cap;
     for (;;) {
         MdBuf body = {0};
         cat_line(&body, question);
@@ -2800,6 +2830,7 @@ static bool text_dialog(const char *title, const char *question, char *out, size
             out[n] = 0;
         }
     }
+    paste_sink.buf = NULL;
     active_modal = NULL;
     render_screen();
     return ok;
@@ -3276,11 +3307,12 @@ static void plan_view(void) {
             break;
         }
         if (k == 'g') { graph = !graph; continue; }
+        int said = nitems;
         if (k == '\r') {
             if (draft_start()) break;
         } else if (k == 'e') draft_edit();
         else draft_drop_task();
-        item = -1;      /* shown again below what was said */
+        if (nitems != said) item = -1;   /* shown again below what was said */
     }
     orch.viewing = false;
     render_screen();
@@ -3527,7 +3559,7 @@ static void orch_report(void) {
     }
 }
 
-/* one scheduler step. From the idle loop, or from the chat between requests */
+/* one scheduler step, from the idle loop */
 static void orch_step(void) {
     if (!orch.sched || orch.stepping || orch.st == SCHED_DONE) return;
     void (*hook)(void) = fw_tick_hook;
@@ -3547,10 +3579,10 @@ static void orch_step(void) {
 static void chat_request(bool begin, void *ud) {
     (void)ud;
     if (!orch.sched) return;
-    if (begin) {
-        sched_role(orch.sched, ROLE_PLANNER, SCHED_ROLE_BEGIN);
-        if (!g_abort) orch_step();   /* gates and merges go on between turns */
-    } else sched_role(orch.sched, ROLE_PLANNER, SCHED_ROLE_END);
+    /* No scheduler step here: it can start a gate or a merge, and an Esc meant
+       for this turn would stop that and pause the plan. The idle loop steps
+       when the turn is over. */
+    sched_role(orch.sched, ROLE_PLANNER, begin ? SCHED_ROLE_BEGIN : SCHED_ROLE_END);
 }
 
 static void chat_first(void *ud) {

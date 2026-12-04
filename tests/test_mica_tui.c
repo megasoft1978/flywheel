@@ -255,6 +255,19 @@ static void reply_ask(int cfd, const char *args) {
     close(cfd);
 }
 
+/* a worker's bash call that wants the network */
+static void reply_net(int cfd, const char *cmd) {
+    static char a[1024], args[1200], b[2400], j[3000];
+    json_esc(cmd, a, sizeof a);
+    snprintf(args, sizeof args, "{\"command\":\"%s\",\"network\":true}", a);
+    json_esc(args, b, sizeof b);
+    snprintf(j, sizeof j, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"n\","
+             "\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"%s\"}}]},"
+             "\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", b);
+    send_all(cfd, j, strlen(j));
+    close(cfd);
+}
+
 /* /plan: the planner's four requests, then the workers of its tasks */
 static bool handle_plan(int cfd, const char *body, const char *last_msg) {
     /* first: the reviewer's requests quote the task's objective */
@@ -270,7 +283,15 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
                            "\"options\":[\"red\",\"blue\"],\"recommended\":0}");
         else if (run == 1)
             reply_ask(cfd, "{\"kind\":\"outside_write\",\"path\":\"/etc/x\",\"reason\":\"wants it\"}");
-        else reply(cfd, NULL, "sleep 30", true);
+        else reply(cfd, NULL, "echo $$ > pid.run; exec sleep 30", true);
+    } else if (strstr(last_msg, "PLANWORK_NET")) {    /* the network, for this one command */
+        reply_net(cfd, "echo netok > n.txt");
+    } else if (strstr(last_msg, "PLANWORK_MANY")) {   /* a change, then a long transcript */
+        reply(cfd, NULL, "echo changed > d.txt", true);
+    } else if (strstr(last_msg, "PLANWORK_SLOWA")) {  /* slow, then done */
+        reply(cfd, NULL, "sleep 3; echo a > a.txt", true);
+    } else if (strstr(last_msg, "PLANWORK_SLOW")) {   /* stays running */
+        reply(cfd, NULL, "sleep 25", true);
     } else if (strstr(last_msg, "This task failed after its retries")) {   /* split */
         reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"first file\","
               "\"objective\":\"PLANWORK_A\",\"files_owned\":[\"a.txt\"],\"deps\":[],"
@@ -290,6 +311,28 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
         reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"paint\","
               "\"objective\":\"PLANWORK_ASK\",\"files_owned\":[\"c.txt\"],\"deps\":[],"
               "\"acceptance\":\"test -f c.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANNET")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"fetch\","
+              "\"objective\":\"PLANWORK_NET\",\"files_owned\":[\"n.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f n.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[],\"setup\":\"echo setup-ran\"},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANPAR")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"left\","
+              "\"objective\":\"PLANWORK_SLOW\",\"files_owned\":[\"l.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f l.txt\",\"risk\":\"low\"},{\"id\":\"T2\","
+              "\"title\":\"right\",\"objective\":\"PLANWORK_SLOW\",\"files_owned\":[\"r.txt\"],"
+              "\"deps\":[],\"acceptance\":\"test -f r.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANMANY")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"many steps\","
+              "\"objective\":\"PLANWORK_MANY\",\"files_owned\":[\"d.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f d.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANGATE")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"slow gate\","
+              "\"objective\":\"PLANWORK_SLOWA\",\"files_owned\":[\"a.txt\"],\"deps\":[],"
+              "\"acceptance\":\"sleep 20; test -f a.txt\",\"risk\":\"low\"}],"
               "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
     } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANBAD")) {
         reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"never works\","
@@ -409,6 +452,37 @@ static void handle_client(int cfd) {
     const char *last_msg = body;
     for (const char *p = body; (p = strstr(p, "\"role\":\"")); p += 8) last_msg = p;
 
+    if (strstr(last_msg, "\"role\":\"tool\"") && strstr(body, "PLANWORK_MANY")) {
+        int n = 0;      /* a long run: one command per turn, then it stays */
+        for (const char *p = body; (p = strstr(p, "\"role\":\"tool\"")); p += 13) n++;
+        char c[48];
+        if (n == 1) snprintf(c, sizeof c, "echo alpha-start");
+        else if (n == 44) snprintf(c, sizeof c, "echo omega-end");
+        else if (n < 44) {          /* unlike each other: a repeat would be pruned */
+            unsigned v = (unsigned)n * 2654435761u;
+            char w[16];
+            for (int i = 0; i < 12; i++) {
+                v = v * 1103515245u + 12345u;
+                w[i] = (char)('a' + (v >> 16) % 26);
+            }
+            w[12] = 0;
+            snprintf(c, sizeof c, "echo %s", w);
+        } else snprintf(c, sizeof c, "sleep 30");
+        reply(cfd, NULL, c, true);
+        return;
+    }
+    if (strstr(last_msg, "\"role\":\"tool\"") && strstr(body, "CHATGATE")) {   /* a long second turn */
+        for (int i = 0; i < 60 && !g_srv_stop; i++) {
+            char j[256];
+            snprintf(j, sizeof j, "{\"choices\":[{\"delta\":{\"content\":\"gate-tick-%d \"}}]}", i);
+            if (!send_sse_chunk(cfd, j)) break;
+            usleep(150000);
+        }
+        send_sse_chunk(cfd, "{\"choices\":[{\"delta\":{\"content\":\"DONE\"},\"finish_reason\":\"stop\"}]}");
+        send_all(cfd, "data: [DONE]\n\n", 14);
+        close(cfd);
+        return;
+    }
     if (strstr(last_msg, "\"role\":\"tool\"")) {
         send_sse_chunk(cfd, "{\"choices\":[{\"delta\":{\"content\":\"DONE\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}");
         send_all(cfd, "data: [DONE]\n\n", 14);
@@ -527,6 +601,11 @@ static void handle_client(int cfd) {
         send_sse_chunk(cfd, "{\"choices\":[{\"delta\":{\"content\":\"DONE\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":40}}");
         send_all(cfd, "data: [DONE]\n\n", 14);
         close(cfd);
+        return;
+    }
+
+    if (strstr(last_msg, "CHATGATE")) {        /* needs approval: the plan moves on meanwhile */
+        reply(cfd, NULL, "touch chatgate-file", true);
         return;
     }
 
@@ -2869,6 +2948,9 @@ static void plan_live_resume_tests(const char *cmd) {
     keys(s, "\r");
     for (int i = 0; i < 200 && g_asks < 3; i++) pump(s, 100);
     CHECK(s, "live: the worker sleeps", g_asks >= 3);
+    for (int i = 0; i < 100 && read_num(dir, ".fw/wt/T1/pid.run") <= 0; i++) pump(s, 100);
+    pid_t old = (pid_t)read_num(dir, ".fw/wt/T1/pid.run");
+    CHECK(s, "live: its command is alive", old > 0 && kill(old, 0) == 0);
     pump(s, 500);
     mica_session_destroy(s);         /* gone without a word: the worker may be alive */
 
@@ -2882,12 +2964,355 @@ static void plan_live_resume_tests(const char *cmd) {
     CHECK(s, "live: resumed", wait_for_text(s, "plan resumed", 8000));
     for (int i = 0; i < 200 && g_asks <= before; i++) pump(s, 100);
     CHECK(s, "live: the worker runs again", g_asks > before);
+    pid_t fresh_pid = -1;
+    for (int i = 0; i < 100; i++) {
+        long v = read_num(dir, ".fw/wt/T1/pid.run");
+        if (v > 0 && v != old) { fresh_pid = (pid_t)v; break; }
+        pump(s, 100);
+    }
+    CHECK(s, "live: a new worker's command ran", fresh_pid > 0 && kill(fresh_pid, 0) == 0);
+    CHECK(s, "live: the old worker's command is gone", old > 0 && gone(old));
     pump(s, 300);
     mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
     CHECK(s, "live: Esc stops it", wait_for_text(s, "paused", 8000));
     pump(s, 300);
     keys(s, "/exit\r");
     CHECK(s, "live: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
+static int count_rows(MicaSession *s, const char *needle) {
+    int n = 0, rows = mica_session_rows(s);
+    for (int r = 0; r < rows; r++) {
+        char line[1024];
+        get_row_text(s, r, line, sizeof line);
+        if (strstr(line, needle)) n++;
+    }
+    return n;
+}
+
+static bool sandbox_ok(const char *what) {
+    if (!system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1"))
+        return true;
+    printf("SKIP %s TUI checks: no working sandbox here\n", what);
+    return false;
+}
+
+/* /plan TAG to the plan view, the question answered with its first option */
+static void plan_draft(MicaSession *s, const char *tag, const char *label) {
+    char b[240], name[120];
+    snprintf(b, sizeof b, "/plan PLANFLOW %s", tag);
+    type_str(s, b);
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    snprintf(name, sizeof name, "%s: goal", label);
+    CHECK(s, name, wait_for_text(s, "esc cancel", 8000));
+    pump(s, 150);
+    keys(s, "\r");
+    snprintf(name, sizeof name, "%s: question", label);
+    CHECK(s, name, wait_for_text(s, "1 of 1", 5000));
+    pump(s, 700);
+    keys(s, "1");
+    snprintf(name, sizeof name, "%s: the view", label);
+    CHECK(s, name, wait_for_text(s, "enter start", 8000));
+}
+
+/* approval, then the start */
+static void plan_go(MicaSession *s, const char *label) {
+    char name[120];
+    keys(s, "\r");
+    snprintf(name, sizeof name, "%s: approval", label);
+    CHECK(s, name, wait_for_text(s, "Start with these commands?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    snprintf(name, sizeof name, "%s: started", label);
+    CHECK(s, name, wait_for_text(s, "plan started on branch", 8000));
+}
+
+static bool git_has(const char *dir, const char *what) {
+    char sh[1600];
+    snprintf(sh, sizeof sh, "cd '%s' && git log --all --name-only --format= | grep -q '^%s$'", dir, what);
+    return system(sh) == 0;
+}
+
+/* the owner's editor (a stub script), and text pasted into plan dialogs */
+static void plan_editor_tests(const char *cmd) {
+    if (!sandbox_ok("plan editor")) return;
+    char dir[] = "/tmp/fwplane-XXXXXX", bin[] = "/tmp/fwedit-XXXXXX", sh[2600], full[4200], p[1400];
+    plan_repo(dir);
+    assert(mkdtemp(bin) != NULL);
+    write_file(bin, "ed.sh",
+               "#!/bin/sh\n"
+               "case \"$(cat \"$(dirname \"$0\")/mode\")\" in\n"
+               "goal) sed -i '' 's/Add two files/Add two edited files/' \"$1\" ;;\n"
+               "ok) sed -i '' 's/first file/edited file/' \"$1\" ;;\n"
+               "bad) echo '{' > \"$1\" ;;\n"
+               "fail) exit 1 ;;\n"
+               "esac\n");
+    snprintf(p, sizeof p, "%s/ed.sh", bin);
+    assert(chmod(p, 0755) == 0);
+    write_file(bin, "mode", "goal");
+    snprintf(full, sizeof full, "export VISUAL=; export EDITOR='%s'; %s", p, cmd);
+    MicaSession *s = mica_session_create(dir, full, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "editor: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+
+    type_str(s, "/plan PLANFLOW add two files");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "editor: goal shown", wait_for_text(s, "esc cancel", 8000));
+    pump(s, 150);
+    keys(s, "e");
+    CHECK(s, "editor: e edits the goal", wait_for_text(s, "Add two edited files", 5000));
+    keys(s, "\r");
+    CHECK(s, "editor: question", wait_for_text(s, "1 of 1", 5000));
+    pump(s, 700);
+    keys(s, "3");
+    CHECK(s, "editor: own words dialog", wait_for_text(s, "type or paste", 3000));
+    /* a paste is text: nothing in it is a key, a line break is a space */
+    mica_session_paste(s, "one\ns\r1\ny", 10);
+    pump(s, 300);
+    CHECK(s, "editor: a paste goes into the dialog as one line",
+          find_row(s, "\xe2\x80\xba one s 1 y") >= 0 && find_row(s, "type or paste") >= 0 &&
+          find_row(s, "Which format? \xe2\x86\x92") < 0);
+    keys(s, "\x7f");
+    CHECK(s, "editor: backspace edits it", find_row(s, "\xe2\x80\xba one s 1 ") >= 0 &&
+          find_row(s, "\xe2\x80\xba one s 1 y") < 0);
+    keys(s, "\r");
+    CHECK(s, "editor: answered", wait_for_text(s, "enter start", 8000) &&
+          find_row(s, "Which format? \xe2\x86\x92 one s 1") >= 0);
+    pump(s, 200);
+
+    keys(s, "g");
+    write_file(bin, "mode", "ok");
+    keys(s, "e");
+    CHECK(s, "editor: e edits the plan", wait_for_text(s, "edited file", 5000));
+    write_file(bin, "mode", "bad");
+    keys(s, "e");
+    CHECK(s, "editor: a bad edit is not taken", wait_for_text(s, "edit not taken", 5000) &&
+          find_row(s, "edited file") >= 0);
+    write_file(bin, "mode", "fail");
+    keys(s, "e");
+    CHECK(s, "editor: a failing editor changes nothing",
+          wait_for_text(s, "the editor failed: nothing changed", 5000));
+
+    keys(s, "x");
+    CHECK(s, "editor: drop asks which", wait_for_text(s, "Which task?", 3000));
+    mica_session_paste(s, "T2", 2);
+    pump(s, 300);
+    CHECK(s, "editor: a paste names the task", find_row(s, "\xe2\x80\xba T2") >= 0);
+    keys(s, "\r");
+    CHECK(s, "editor: dropped", wait_for_text(s, "dropped T2", 3000));
+
+    if (system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1") == 0) {
+        pump(s, 300);
+        int before = count_rows(s, "\xe2\x97\x86 Plan");
+        keys(s, "\r");
+        CHECK(s, "editor: approval", wait_for_text(s, "Start with these commands?", 3000));
+        pump(s, 700);
+        keys(s, "n");
+        CHECK(s, "editor: No goes back", wait_for_text(s, "enter start", 3000) &&
+              find_row(s, "Start with these commands?") < 0);
+        pump(s, 300);
+        CHECK(s, "editor: No does not print the plan again",
+              before >= 1 && count_rows(s, "\xe2\x97\x86 Plan") == before);
+    }
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 300);
+    keys(s, "/exit\r");
+    CHECK(s, "editor: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s' '%s'", dir, bin);   /* our own temp dirs */
+    system(sh);
+}
+
+/* a network grant for one command, the setup's network prompt, lanes 2, @T
+   steering, pause and continue */
+static void plan_net_tests(const char *cmd) {
+    if (!sandbox_ok("plan network")) return;
+    char dir[] = "/tmp/fwplann-XXXXXX", sh[1600];
+    plan_repo(dir);
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "net: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    plan_draft(s, "PLANNET", "net");
+    keys(s, "\r");
+    CHECK(s, "net: approval shows the setup", wait_for_text(s, "Start with these commands?", 3000) &&
+          find_row(s, "setup: echo setup-ran") >= 0);
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "net: started", wait_for_text(s, "plan started on branch", 8000));
+    CHECK(s, "net: setup asks for the network",
+          wait_for_text(s, "Allow network for this setup command", 5000) &&
+          find_row(s, "setup: echo setup-ran") >= 0 && find_row(s, "\xe2\x96\xb8 2. No network") >= 0);
+    keys(s, "1");
+    CHECK(s, "net: an early key does not grant it",
+          find_row(s, "Allow network for this setup command") >= 0);
+    pump(s, 700);
+    keys(s, "1");
+    pump(s, 500);
+    CHECK(s, "net: the prompt closes", find_row(s, "Allow network for this setup command") < 0);
+    snprintf(sh, sizeof sh, "grep -rq setup_net '%s/.config/flywheel'", getenv("HOME"));
+    CHECK(s, "net: the grant is in the run's record", system(sh) == 0);
+
+    CHECK(s, "net: the worker asks", wait_for_text(s, "T1 asks a question", 20000));
+    pump(s, 300);
+    keys(s, "a");
+    CHECK(s, "net: the question names the command",
+          wait_for_text(s, "asks for the network for exactly this command", 3000) &&
+          find_row(s, "echo netok > n.txt") >= 0 && find_row(s, "Allow once") >= 0 &&
+          find_row(s, "\xe2\x96\xb8 2. Refuse") >= 0);
+    keys(s, "1");
+    CHECK(s, "net: an early key does not grant it", find_row(s, "exactly this command") >= 0);
+    pump(s, 700);
+    keys(s, "1");
+    CHECK(s, "net: granted once", wait_for_text(s, "T1 \xe2\x86\x90 network, once", 3000));
+    CHECK(s, "net: the worker ran the command and the plan is done",
+          wait_for_text(s, "plan done: 1 task on branch", 60000));
+    CHECK(s, "net: the file came from the granted command", git_has(dir, "n.txt"));
+    pump(s, 300);
+    keys(s, "/exit\r");
+    CHECK(s, "net: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
+/* lanes 2: two tasks at once; @T steering; Esc pauses, a continues */
+static void plan_lanes_tests(const char *cmd) {
+    if (!sandbox_ok("plan lanes")) return;
+    char dir[] = "/tmp/fwplanm-XXXXXX", sh[1600];
+    plan_repo(dir);
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "lanes: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    keys(s, "/lanes 2\r");
+    CHECK(s, "lanes: set", wait_for_text(s, "lanes: 2", 3000));
+    plan_draft(s, "PLANPAR", "lanes");
+    CHECK(s, "lanes: the plan says two slots", find_row(s, "2 tasks \xc2\xb7 2 slots") >= 0);
+    plan_go(s, "lanes");
+    pump(s, 3000);
+    keys(s, "\x02");
+    CHECK(s, "lanes: both tasks run at once", wait_for_text(s, "RUNNING", 3000) &&
+          find_row(s, "T1") >= 0 && find_row(s, "T2") >= 0 &&
+          find_row(s, "WAITING") < 0);
+    keys(s, "\x02");
+    pump(s, 300);
+    keys(s, "@T2 use blue\r");
+    CHECK(s, "steer: @T2 sent", wait_for_text(s, "\xe2\x86\x92 T2 use blue", 3000));
+    keys(s, "@T9 x\r");
+    CHECK(s, "steer: an unknown task says so", wait_for_text(s, "T9 is unknown or done", 3000));
+    keys(s, "@T1 \r");
+    pump(s, 300);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "pause: Esc pauses the plan", wait_for_text(s, "paused", 8000));
+    pump(s, 300);
+    keys(s, "a");
+    CHECK(s, "pause: a offers to continue", wait_for_text(s, "Go on?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    pump(s, 3000);
+    keys(s, "\x02");
+    CHECK(s, "pause: both run again", wait_for_text(s, "RUNNING", 3000) &&
+          find_row(s, "paused") < 0);
+    keys(s, "\x02");
+    pump(s, 300);
+    int told = count_rows(s, "plan paused");
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    for (int i = 0; i < 80 && count_rows(s, "plan paused") <= told; i++) pump(s, 100);
+    CHECK(s, "pause: stopped again", count_rows(s, "plan paused") > told);
+    pump(s, 500);
+    keys(s, "/exit\r");
+    CHECK(s, "lanes: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
+/* a task's detail: ↑↓ through a long transcript, d for the diff so far */
+static void plan_detail_tests(const char *cmd) {
+    if (!sandbox_ok("plan detail")) return;
+    char dir[] = "/tmp/fwpland2-XXXXXX", sh[1600];
+    plan_repo(dir);
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "detail: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    plan_draft(s, "PLANMANY", "detail");
+    plan_go(s, "detail");
+    for (int i = 0; i < 300 && !made(dir, ".fw/wt/T1/d.txt"); i++) pump(s, 100);
+    pump(s, 500);
+    keys(s, "\x02");
+    CHECK(s, "detail: board", wait_for_text(s, "RUNNING", 5000));
+    keys(s, "\r");
+    CHECK(s, "detail: opens", wait_for_text(s, "\xe2\x97\x86 T1 many steps", 3000) &&
+          find_row(s, "transcript tail") >= 0);
+    for (int i = 0; i < 100 && find_row(s, "sleep 30") < 0; i++) pump(s, 100);
+    CHECK(s, "detail: the tail ends at the last call", find_row(s, "sleep 30") >= 0 &&
+          find_row(s, "echo omega-end") >= 0 && find_row(s, "echo alpha-start") < 0);
+    for (int i = 0; i < 80; i++) mica_session_key(s, VTERM_KEY_UP, VTERM_MOD_NONE);
+    pump(s, 400);
+    CHECK(s, "detail: Up reads back to the first call", find_row(s, "echo alpha-start") >= 0 &&
+          find_row(s, "sleep 30") < 0 && find_row(s, "echo changed > d.txt") >= 0);
+    for (int i = 0; i < 80; i++) mica_session_key(s, VTERM_KEY_DOWN, VTERM_MOD_NONE);
+    pump(s, 400);
+    CHECK(s, "detail: Down comes back to the end", find_row(s, "sleep 30") >= 0 &&
+          find_row(s, "echo alpha-start") < 0);
+
+    keys(s, "d");
+    CHECK(s, "detail: d opens the diff so far", wait_for_text(s, "Diff so far", 5000) &&
+          find_row(s, "d.txt") >= 0 && find_row(s, "+changed") >= 0);
+    pump(s, 300);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "detail: the diff closes into the detail", wait_for_text(s, "transcript tail", 3000) &&
+          find_row(s, "Diff so far") < 0);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 300);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 300);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "detail: plan stopped", wait_for_text(s, "paused", 8000));
+    keys(s, "/exit\r");
+    CHECK(s, "detail: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
+/* Esc during a chat turn stops the chat, not the plan under it */
+static void plan_chat_esc_tests(const char *cmd) {
+    if (!sandbox_ok("plan chat Esc")) return;
+    char dir[] = "/tmp/fwplanc-XXXXXX", sh[1600];
+    plan_repo(dir);
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "chat esc: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    plan_draft(s, "PLANGATE", "chat esc");
+    plan_go(s, "chat esc");
+    type_str(s, "CHATGATE");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "chat esc: the chat asks to touch a file",
+          wait_for_text(s, "Do you want to proceed?", 8000));
+    /* the worker ends meanwhile: its gate is due when the chat goes on */
+    for (int i = 0; i < 200 && !made(dir, ".fw/wt/T1/a.txt"); i++) pump(s, 100);
+    pump(s, 1500);
+    keys(s, "1");
+    pump(s, 1500);
+    CHECK(s, "chat esc: the second turn streams", wait_for_text(s, "gate-tick-", 5000));
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "chat esc: the chat is aborted", wait_for_text(s, "error:aborted", 5000));
+    pump(s, 1500);
+    CHECK(s, "chat esc: the plan is not paused", find_row(s, "paused") < 0 &&
+          find_row(s, "stopping the plan") < 0);
+    CHECK(s, "chat esc: the plan goes on to its end",
+          wait_for_text(s, "plan done: 1 task on branch", 60000));
+    pump(s, 300);
+    keys(s, "/exit\r");
+    CHECK(s, "chat esc: exit", wait_for_exit(s, 8000));
     mica_session_destroy(s);
     snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
     system(sh);
@@ -3002,11 +3427,28 @@ int main(int argc, char **argv) {
     char cmd[2048];
     snprintf(cmd, sizeof cmd, "exec '%s' -e http://127.0.0.1:%d/v1 -m mock/qwen", abs_fw, g_srv_port);
 
+    if (getenv("MICA_ONLY_NEW")) {        /* just the follow-up plan screens */
+        plan_live_resume_tests(cmd);
+        plan_editor_tests(cmd);
+        plan_net_tests(cmd);
+        plan_lanes_tests(cmd);
+        plan_detail_tests(cmd);
+        plan_chat_esc_tests(cmd);
+        stop_mock_server(srv_th);
+        printf("mica-tui: %d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+
     if (getenv("MICA_ONLY_VIEWS")) {      /* just the slice 9 screens, while working on them */
         models_screen_tests(cmd, g_srv_port);
         plan_views_tests(cmd);
         plan_dirty_tests(cmd);
         plan_live_resume_tests(cmd);
+        plan_editor_tests(cmd);
+        plan_net_tests(cmd);
+        plan_lanes_tests(cmd);
+        plan_detail_tests(cmd);
+        plan_chat_esc_tests(cmd);
         stop_mock_server(srv_th);
         printf("mica-tui: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -3368,6 +3810,11 @@ int main(int argc, char **argv) {
     plan_views_tests(cmd);
     plan_dirty_tests(cmd);
     plan_live_resume_tests(cmd);
+    plan_editor_tests(cmd);
+    plan_net_tests(cmd);
+    plan_lanes_tests(cmd);
+    plan_detail_tests(cmd);
+    plan_chat_esc_tests(cmd);
     startup_tests(testdir, abs_fw);
     stop_mock_server(srv_th);
 
