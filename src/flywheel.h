@@ -11,6 +11,9 @@
 #include <unistd.h>
 #include "../third_party/cjson/cJSON.h"
 
+/* who a process works for in a plan; none: plain chat */
+typedef enum { ROLE_NONE, ROLE_PLANNER, ROLE_WORKER, ROLE_REVIEWER, ROLE_COUNT } Role;
+
 typedef struct {
     char *endpoint;      /* e.g. http://127.0.0.1:8312/v1 */
     char *model;
@@ -31,6 +34,8 @@ typedef struct {
     bool  outside_writes;/* --allow-outside-writes only: throwaway containers */
     bool  unsafe;        /* --unsafe only: run commands without the sandbox */
     bool  endpoint_flag; /* -e was given */
+    Role  role;          /* --role only: send the model profile's request fields */
+    char *effort;        /* with a role; NULL: the profile's default */
 } Cfg;
 
 extern Cfg g_cfg;
@@ -97,6 +102,50 @@ void      chat_resp_free(ChatResp *);
 char     *http_get(const char *path); /* GET endpoint+path, malloc'd body or NULL */
 char     *http_get_url(const char *url); /* GET absolute URL, malloc'd body or NULL */
 extern bool http_unreachable; /* the last request found no server to connect to */
+
+/* models.c — model profiles and the role table (design/orchestration.md 8) */
+#define PROFILE_MAX_EFFORTS 4
+#define LANES_MAX 4
+typedef enum { TOOLS_UNKNOWN, TOOLS_QWEN_XML } ToolSyntax;
+typedef enum { SPEC_UNSET, SPEC_ON, SPEC_OFF } SpecDecoding;
+
+typedef struct {         /* a value below 0 is unknown and not sent */
+    double temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty;
+} Sampling;
+
+typedef struct {
+    const char *name;
+    const char *efforts[PROFILE_MAX_EFFORTS];  /* reasoning_effort values it takes */
+    const char *def_effort;
+    bool can_disable;        /* effort "off": enable_thinking=false */
+    Sampling thinking, plain;
+    long context;            /* the model's own window in tokens, 0 unknown */
+    ToolSyntax tools;        /* how the model writes tool calls */
+    SpecDecoding speculative;
+} ModelProfile;
+
+const ModelProfile *model_profile(const char *model);  /* by model id; NULL unknown */
+bool  effort_word(const char *);   /* off, low, medium, high or xhigh */
+bool  profile_effort_ok(const ModelProfile *, const char *effort);
+/* adds thinking control and sampling to a request body. An effort that is NULL
+   or not allowed becomes the profile's default */
+void  profile_request(const ModelProfile *, const char *effort, cJSON *body);
+
+typedef struct { char *endpoint, *model, *effort; } RoleCfg;  /* NULL: unset */
+typedef struct {
+    RoleCfg r[ROLE_COUNT];   /* by Role; [ROLE_NONE] is unused */
+    int lanes;               /* 1 to LANES_MAX, default 1 */
+} RoleTable;
+
+const char *role_name(Role);          /* NULL for ROLE_NONE */
+Role  role_parse(const char *name);   /* ROLE_NONE: not a role */
+void  roles_init(RoleTable *);
+void  roles_free(RoleTable *);        /* frees the strings, then as roles_init */
+/* ~/.config/flywheel/models.json; no file is an empty table. root is the
+   project: a table inside it is refused (NULL skips). false: err says why and
+   the table is empty */
+bool  roles_load(RoleTable *, const char *root, char *err, size_t cap);
+bool  roles_save(const RoleTable *, const char *root, char *err, size_t cap);  /* atomic */
 
 /* tools.c */
 bool  sandbox_available(void);        /* a working kernel sandbox (macOS only) */

@@ -317,7 +317,8 @@ static bool no_server(CURLcode rc) {
 }
 #endif
 
-/* sampling is fixed (temperature 0); only the loop breaker changes it */
+/* Plain chat samples at temperature 0 and only the loop breaker changes it. A
+   role on a model with a profile samples as the profile says. */
 #define MAX_TOKENS 12000
 #define LOOP_TEMP 0.5
 #define LOOP_TOP_P 0.95
@@ -414,10 +415,21 @@ ChatResp *chat(Msgs *msgs, StreamCb *cb) {
 
     cJSON_AddItemToObject(body, "tools", tools);
     cJSON_AddNumberToObject(body, "max_tokens", MAX_TOKENS);
-    cJSON_AddNumberToObject(body, "temperature", g_cfg.loop_escape ? LOOP_TEMP : 0);
-    if (g_cfg.loop_escape) {
-        cJSON_AddNumberToObject(body, "top_p", LOOP_TOP_P);
-        cJSON_AddNumberToObject(body, "presence_penalty", LOOP_PENALTY);
+    const ModelProfile *prof = g_cfg.role ? model_profile(g_cfg.model) : NULL;
+    if (prof) {
+        profile_request(prof, g_cfg.effort, body);
+        /* already warm: the loop breaker only adds its penalty */
+        cJSON *pp = cJSON_GetObjectItemCaseSensitive(body, "presence_penalty");
+        if (g_cfg.loop_escape && !pp)
+            cJSON_AddNumberToObject(body, "presence_penalty", LOOP_PENALTY);
+        else if (g_cfg.loop_escape && pp->valuedouble < LOOP_PENALTY)
+            cJSON_SetNumberValue(pp, LOOP_PENALTY);
+    } else {
+        cJSON_AddNumberToObject(body, "temperature", g_cfg.loop_escape ? LOOP_TEMP : 0);
+        if (g_cfg.loop_escape) {
+            cJSON_AddNumberToObject(body, "top_p", LOOP_TOP_P);
+            cJSON_AddNumberToObject(body, "presence_penalty", LOOP_PENALTY);
+        }
     }
     if (cb && cb->stream) {
         cJSON_AddTrueToObject(body, "stream");

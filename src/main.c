@@ -46,11 +46,16 @@ static void usage(FILE *f, bool all) {
 "  -y, --yes  setup: answer yes to every question, also to restarting a\n"
 "             server that runs without vision\n"
 "  --transcript FILE        append a JSONL log\n"
+"  --role NAME              planner, worker or reviewer: its endpoint, model and\n"
+"                           effort, and the model profile's sampling\n"
+"  --effort LEVEL           with --role: off, low, medium, high or xhigh\n"
 "  --allow-outside-writes   throwaway containers only: commands may write\n"
 "                           outside the working directory\n"
 "  environment: FW_ENDPOINT, FW_MODEL\n"
 "  config: ~/.config/flywheel/config, key=value lines:\n"
-"          endpoint, model, maxturns, wall, cmd_timeout\n", f);
+"          endpoint, model, maxturns, wall, cmd_timeout\n"
+"  roles:  ~/.config/flywheel/models.json (with --role it overrides env and\n"
+"          config; -e, -m and --effort override it)\n", f);
 }
 
 /* one-shot and bench approve everything, so they need something to contain it */
@@ -274,6 +279,49 @@ void fw_no_server(char *out, size_t cap) {
     free(ep);
 }
 
+/* ---- roles: --role and --effort ---- */
+
+/* The role's endpoint and model replace those of the environment and config
+   file; -e, -m and --effort replace the role's. Unset keeps the current one. */
+static bool apply_role(const char *effort, bool model_flag) {
+    RoleTable t;
+    char err[PATH_MAX + 400];
+    if (!roles_load(&t, g_cfg.cwd, err, sizeof err)) {
+        char *safe = clean_text(err, false, true);
+        fprintf(stderr, "flywheel: %s\n", safe);
+        free(safe);
+        return false;
+    }
+    const RoleCfg *c = &t.r[g_cfg.role];
+    if (c->endpoint && !g_cfg.endpoint_flag) {
+        free(g_cfg.endpoint);
+        g_cfg.endpoint = str_dup(c->endpoint);
+    }
+    if (c->model && !model_flag) {
+        free(g_cfg.model);
+        g_cfg.model = str_dup(c->model);
+        g_cfg.pick_model = false;
+    }
+    /* the role's effort belongs to its model: a -m naming another one does not take it */
+    if (!effort && !(model_flag && c->model && strcmp(c->model, g_cfg.model))) effort = c->effort;
+    g_cfg.effort = effort ? str_dup(effort) : NULL;
+    roles_free(&t);
+    return true;
+}
+
+/* once the model is known: an effort its profile does not list is refused */
+static bool effort_fits(void) {
+    if (!g_cfg.effort) return true;
+    const ModelProfile *p = model_profile(g_cfg.model);
+    if (profile_effort_ok(p, g_cfg.effort)) return true;
+    char *model = clean_text(g_cfg.model, false, true);
+    if (p) fprintf(stderr, "flywheel: %s does not allow effort %s\n", p->name, g_cfg.effort);
+    else if (!g_cfg.quiet)
+        fprintf(stderr, "flywheel: warning: no profile for %.200s: effort not sent\n", model);
+    free(model);
+    return !p;
+}
+
 /* ---- setup: engine + model bootstrap, always confirmed first ---- */
 
 #define MODEL_REPO "uub336/Qwen3.8-27B-pi-mlx-4bit"
@@ -495,7 +543,8 @@ int main(int argc, char **argv) {
         g_cfg.pick_model = false;
     }
 
-    const char *subcmd = NULL;
+    const char *subcmd = NULL, *effort = NULL;
+    bool model_flag = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         #define REQ (i + 1 < argc ? argv[++i] : NULL)
@@ -506,14 +555,19 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "flywheel: %s was removed (see flywheel --help)\n", a);
                 return 2;
             }
-        static const char *const valued[] = {"-e", "-m", "-f", "-T", "-W", "-t", "--transcript", NULL};
+        static const char *const valued[] = {"-e", "-m", "-f", "-T", "-W", "-t", "--transcript",
+            "--role", "--effort", NULL};
         for (int k = 0; valued[k]; k++)
             if (!strcmp(a, valued[k]) && i + 1 >= argc) {
                 fprintf(stderr, "flywheel: %s needs a value\n", a);
                 return 2;
             }
         if (!strcmp(a, "-e")) { g_cfg.endpoint = str_dup(REQ); g_cfg.endpoint_flag = true; }
-        else if (!strcmp(a, "-m")) { g_cfg.model = str_dup(REQ); g_cfg.pick_model = false; }
+        else if (!strcmp(a, "-m")) {
+            g_cfg.model = str_dup(REQ);
+            g_cfg.pick_model = false;
+            model_flag = true;
+        }
         else if (!strcmp(a, "-C")) {
             const char *dir = REQ;
             char *real = dir ? realpath(dir, NULL) : NULL;
@@ -532,6 +586,20 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-t")) g_cfg.cmd_timeout = atoi(REQ);
         else if (!strcmp(a, "--transcript")) g_cfg.transcript = str_dup(REQ);
         else if (!strcmp(a, "-q")) g_cfg.quiet = true;
+        else if (!strcmp(a, "--role")) {
+            g_cfg.role = role_parse(REQ);
+            if (!g_cfg.role) {
+                fprintf(stderr, "flywheel: --role takes planner, worker or reviewer\n");
+                return 2;
+            }
+        }
+        else if (!strcmp(a, "--effort")) {
+            effort = REQ;
+            if (!effort_word(effort)) {
+                fprintf(stderr, "flywheel: --effort takes off, low, medium, high or xhigh\n");
+                return 2;
+            }
+        }
         /* command line only: no config key, env var or project file sets it */
         else if (!strcmp(a, "--allow-outside-writes")) g_cfg.outside_writes = true;
         else if (!strcmp(a, "--unsafe")) g_cfg.unsafe = true;
@@ -543,6 +611,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--version")) { puts("flywheel v" FW_VERSION); return 0; }
         else if (!strcmp(a, "init") || !strcmp(a, "setup")) subcmd = a;
         else if (!strcmp(a, "bench")) {
+            if (g_cfg.role || effort) {
+                fprintf(stderr, "flywheel: --role and --effort do not apply to bench\n");
+                return 2;
+            }
             if (refuse_unsandboxed()) return 2;
             signal(SIGINT, on_sigint);
             /* the grader has its own session: only g_abort ends it (nohup stays) */
@@ -563,6 +635,16 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "unknown flag: %s\n", a); usage(stderr, false); return 2; }
         #undef REQ
     }
+
+    if (effort && !g_cfg.role) {
+        fprintf(stderr, "flywheel: --effort needs --role\n");
+        return 2;
+    }
+    if (g_cfg.role && subcmd) {
+        fprintf(stderr, "flywheel: --role does not apply to %s\n", subcmd);
+        return 2;
+    }
+    if (g_cfg.role && !apply_role(effort, model_flag)) return 2;
 
     signal(SIGINT, on_sigint);
     #ifndef FW_MINI_HTTP
@@ -587,6 +669,7 @@ int main(int argc, char **argv) {
     if (prompt) {
         if (refuse_unsandboxed()) return 2;
         oneshot_vision_warning();
+        if (!effort_fits()) { free(sysp); return 2; }
         /* non-interactive one-shot. Only a task file promises a deliverable;
            anything else may be a plain question */
         if (!g_cfg.prompt_file) {
@@ -627,7 +710,9 @@ int main(int argc, char **argv) {
         return !strcmp(fin, "done") ? 0 : 1;
     }
 
-    /* interactive */
+    /* interactive; a model the TUI has yet to pick is not checked here, and
+       chat() sends the profile's default for an effort it does not allow */
+    if (!g_cfg.pick_model && !effort_fits()) return 2;
     static Msgs msgs;
     msgs_init(&msgs);
     msgs_push(&msgs, "system", sysp);

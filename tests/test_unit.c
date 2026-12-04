@@ -1729,7 +1729,7 @@ static void test_help_version(void) {
     o = run_flywheel(false, a);
     T("--help all starts with the default", run_status == 0 && !strncmp(o, DEFAULT_HELP, strlen(DEFAULT_HELP)));
     static const char *const more[] = {"flywheel init", "bench SUITE TAG", "  -q ", "  -T N",
-        "  -W SEC", "  -t SEC", "--transcript FILE", "--allow-outside-writes", "--yes",
+        "  -W SEC", "  -t SEC", "--transcript FILE", "--allow-outside-writes", "--yes", "--role NAME", "--effort LEVEL",
         "FW_MODEL", "maxturns, wall, cmd_timeout"};
     for (size_t i = 0; i < sizeof more / sizeof *more; i++) T(more[i], strstr(o, more[i]) != NULL);
     static const char *const gone[] = {"-K ", "-P ", "--temp", "--topp", "--pp", "--think",
@@ -1969,6 +1969,333 @@ static void test_loop_sampling(void) {
       occurs(sent, "\"top_p\"") == occurs(sent, "\"temperature\":0.5"));
     free(sent);
     unlink(dump);
+}
+
+/* ---------- model profiles, role table, request fields ---------- */
+
+static void test_profiles(void) {
+    const ModelProfile *q4 = model_profile("Qwen/Qwen4-35B-A3B"),
+        *q38 = model_profile("uub336/Qwen3.8-27B-pi-mlx-4bit"),
+        *fl = model_profile("qwen3.8-flash-next");
+    T("profile: three models", q4 && q38 && fl && q4 != q38 && q38 != fl);
+    if (!q4 || !q38 || !fl) return;
+    T("profile: a GGUF file name",
+      model_profile("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf") == q4);
+    T("profile: the name setup serves", model_profile("local/qwen-pi4") == q38);
+    T("profile: unknown ids", !model_profile("m") && !model_profile(NULL) &&
+      !model_profile("Qwen3.8-270B") && !model_profile("xqwen4-35b-a3b") &&
+      !model_profile("Qwen3.6-35B") && !model_profile("local/qwen-pi4-other"));
+    T("profile: Qwen4 efforts", profile_effort_ok(q4, "xhigh") && profile_effort_ok(q4, "high") &&
+      profile_effort_ok(q4, "low") && profile_effort_ok(q4, "off") &&
+      !profile_effort_ok(q4, "medium") && !strcmp(q4->def_effort, "high"));
+    T("profile: Qwen3.8 efforts", profile_effort_ok(q38, "xhigh") &&
+      profile_effort_ok(q38, "medium") && profile_effort_ok(q38, "low") &&
+      profile_effort_ok(q38, "off") && !profile_effort_ok(q38, "high") &&
+      !strcmp(q38->def_effort, "xhigh") && !strcmp(fl->def_effort, "xhigh"));
+    T("profile: what is known and not", q4->context == 1048576 && q38->context == 262144 &&
+      !fl->context && q38->tools == TOOLS_QWEN_XML && fl->tools == TOOLS_UNKNOWN &&
+      q4->speculative == SPEC_UNSET);
+
+    cJSON *o = cJSON_CreateObject();
+    ModelProfile bare = {.name = "bare", .thinking = {-1, -1, -1, -1, -1, -1},
+                         .plain = {-1, -1, -1, -1, -1, -1}};
+    profile_request(&bare, "high", o);
+    T("profile: unknown values send nothing", o->child == NULL);
+    cJSON_Delete(o);
+}
+
+/* the body of the one request chat() makes now; malloc'd, never NULL */
+static char *chat_body(const char *model) {
+    char dump[300];
+    snprintf(dump, sizeof dump, "%s/body.requests", fakehome);
+    unlink(dump);
+    free(g_cfg.model);
+    g_cfg.model = str_dup(model);
+    bad_reply = OK_HDR STOPPED "data: [DONE]\n\n";
+    req_dump = dump;
+    pid_t p = serve(reply_fixed);
+    Msgs m;
+    msgs_init(&m);
+    msgs_push(&m, "user", "hi");
+    StreamCb cb = {.stream = true};
+    chat_resp_free(chat(&m, &cb));
+    msgs_free(&m);
+    stop(p);
+    req_dump = NULL;
+    char *sent = slurp(dump), *at = sent ? strstr(sent, "\r\n\r\n") : NULL;
+    char *body = str_dup(at ? at + 4 : "");
+    free(sent);
+    unlink(dump);
+    return body;
+}
+
+/* the body ends with end */
+static bool body_ends(const char *body, const char *end) {
+    size_t n = strlen(body), e = strlen(end);
+    return n >= e && !strcmp(body + n - e, end);
+}
+
+#define TAIL ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+#define THINK_SAMPLING "\"temperature\":1,\"top_p\":0.95,\"top_k\":20,\"min_p\":0,"
+#define PLAIN_SAMPLING "\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,\"min_p\":0,"
+
+static void test_role_requests(void) {
+    char *oldmodel = g_cfg.model ? str_dup(g_cfg.model) : NULL;
+    static const char qwen[] = "Qwen3.8-27B", q4[] = "Qwen4-35B-A3B";
+    for (int warm = 0; warm < 2; warm++) {
+        g_cfg.loop_escape = warm;
+        const char *tail = warm
+            ? "\"max_tokens\":12000,\"temperature\":0.5,\"top_p\":0.95,\"presence_penalty\":0.25" TAIL
+            : "\"max_tokens\":12000,\"temperature\":0" TAIL;
+        g_cfg.role = ROLE_NONE;
+        g_cfg.effort = "low";   /* means nothing without a role */
+        char *plain = chat_body(qwen);
+        T("request: no role, a known model is as before", body_ends(plain, tail));
+        char *unknown = chat_body("m");
+        g_cfg.role = ROLE_WORKER;
+        char *role = chat_body("m");
+        T("request: a role on an unknown model changes no byte",
+          body_ends(unknown, tail) && !strcmp(unknown, role));
+        free(plain);
+        free(unknown);
+        free(role);
+    }
+    g_cfg.loop_escape = false;
+    g_cfg.role = ROLE_WORKER;
+    g_cfg.effort = NULL;
+    char *b = chat_body(qwen);
+    T("request: default effort and thinking sampling", body_ends(b, "\"max_tokens\":12000,"
+      "\"reasoning_effort\":\"xhigh\"," THINK_SAMPLING
+      "\"presence_penalty\":0,\"repetition_penalty\":1" TAIL));
+    free(b);
+    g_cfg.effort = "high";
+    b = chat_body(qwen);
+    T("request: an effort not allowed is never sent",
+      strstr(b, "\"reasoning_effort\":\"xhigh\"") && !strstr(b, "\"high\""));
+    free(b);
+    b = chat_body(q4);
+    T("request: an allowed effort is sent", strstr(b, "\"reasoning_effort\":\"high\""));
+    free(b);
+    g_cfg.effort = "off";
+    b = chat_body(q4);
+    T("request: off is one switch, with the other sampling", body_ends(b, "\"max_tokens\":12000,"
+      "\"chat_template_kwargs\":{\"enable_thinking\":false}," PLAIN_SAMPLING
+      "\"presence_penalty\":1.5,\"repetition_penalty\":1" TAIL) && !strstr(b, "reasoning_effort"));
+    free(b);
+    g_cfg.loop_escape = true;
+    b = chat_body(q4);
+    T("request: the loop breaker keeps a larger penalty",
+      strstr(b, PLAIN_SAMPLING "\"presence_penalty\":1.5,") != NULL);
+    free(b);
+    g_cfg.effort = "low";
+    b = chat_body(qwen);
+    T("request: the loop breaker adds its penalty",
+      strstr(b, THINK_SAMPLING "\"presence_penalty\":0.25,") && !strstr(b, "chat_template_kwargs"));
+    free(b);
+    g_cfg.loop_escape = false;
+    g_cfg.role = ROLE_NONE;
+    g_cfg.effort = NULL;
+    free(g_cfg.model);
+    g_cfg.model = oldmodel;
+}
+
+static void roles_file(const char *text) {
+    char p[600];
+    snprintf(p, sizeof p, "%s/.config", fakehome);
+    mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/.config/flywheel", fakehome);
+    mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/.config/flywheel/models.json", fakehome);
+    unlink(p);
+    if (text) put(p, text);
+}
+
+static void test_role_table(void) {
+    RoleTable t, u;
+    char err[PATH_MAX + 400];
+    roles_file(NULL);
+    T("roles: no file is an empty table", roles_load(&t, projdir, err, sizeof err) &&
+      t.lanes == 1 && !t.r[ROLE_PLANNER].endpoint && !t.r[ROLE_WORKER].model && !err[0]);
+    T("roles: names", role_parse("planner") == ROLE_PLANNER && role_parse("worker") == ROLE_WORKER &&
+      role_parse("reviewer") == ROLE_REVIEWER && !role_parse("Worker") && !role_parse("") &&
+      !role_parse(NULL) && !strcmp(role_name(ROLE_REVIEWER), "reviewer") && !role_name(ROLE_NONE));
+
+    t.lanes = 3;
+    t.r[ROLE_WORKER].endpoint = str_dup("http://127.0.0.1:9000/v1");
+    t.r[ROLE_WORKER].model = str_dup("Qwen4-35B-A3B");
+    t.r[ROLE_WORKER].effort = str_dup("low");
+    t.r[ROLE_REVIEWER].effort = str_dup("off");
+    T("roles: save", roles_save(&t, projdir, err, sizeof err));
+    T("roles: load what was saved", roles_load(&u, projdir, err, sizeof err) && u.lanes == 3 &&
+      u.r[ROLE_WORKER].endpoint && !strcmp(u.r[ROLE_WORKER].endpoint, "http://127.0.0.1:9000/v1") &&
+      u.r[ROLE_WORKER].model && !strcmp(u.r[ROLE_WORKER].model, "Qwen4-35B-A3B") &&
+      u.r[ROLE_WORKER].effort && !strcmp(u.r[ROLE_WORKER].effort, "low") &&
+      u.r[ROLE_REVIEWER].effort && !u.r[ROLE_REVIEWER].model && !u.r[ROLE_PLANNER].effort);
+    roles_free(&u);
+    char path[600];
+    snprintf(path, sizeof path, "%s/.config/flywheel/models.json", fakehome);
+    struct stat st;
+    T("roles: owner only", !lstat(path, &st) && (st.st_mode & 0777) == 0600);
+    free(t.r[ROLE_WORKER].effort);
+    t.r[ROLE_WORKER].effort = str_dup("medium");
+    T("roles: save refuses what load would", !roles_save(&t, projdir, err, sizeof err) &&
+      strstr(err, "does not allow effort medium"));
+    t.lanes = 5;
+    T("roles: save refuses 5 lanes", !roles_save(&t, projdir, err, sizeof err));
+    T("roles: a refused save changes nothing",
+      roles_load(&u, projdir, err, sizeof err) && u.lanes == 3);
+    roles_free(&u);
+    roles_free(&t);
+
+    static const char *const bad[] = {
+        "", "x", "[]", "{} x", "{\"lanes\":0}", "{\"lanes\":5}", "{\"lanes\":1.5}",
+        "{\"lanes\":\"2\"}", "{\"lanes\":1,\"lanes\":2}", "{\"retries\":2}", "{\"roles\":[]}",
+        "{\"roles\":{\"boss\":{}}}", "{\"roles\":{\"worker\":1}}",
+        "{\"roles\":{\"worker\":{},\"worker\":{}}}", "{\"roles\":{\"worker\":{\"key\":\"v\"}}}",
+        "{\"roles\":{\"worker\":{\"model\":1}}}", "{\"roles\":{\"worker\":{\"model\":\"\"}}}",
+        "{\"roles\":{\"worker\":{\"model\":\"a b\"}}}",
+        "{\"roles\":{\"worker\":{\"model\":\"a\\u001b[2J\"}}}",
+        "{\"roles\":{\"worker\":{\"model\":\"a\\u0000b\"}}}",
+        "{\"roles\":{\"worker\":{\"endpoint\":\"file:///etc/passwd\"}}}",
+        "{\"roles\":{\"worker\":{\"effort\":\"max\"}}}",
+        "{\"roles\":{\"worker\":{\"model\":\"Qwen3.8-27B\",\"effort\":\"high\"}}}",
+        "{\"lanes\":2,\"roles\":{\"planner\":{\"model\":\"ok\"},\"worker\":{\"effort\":\"no\"}}}",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        roles_file(bad[i]);
+        T(bad[i], !roles_load(&t, projdir, err, sizeof err) && strstr(err, "models.json") &&
+          t.lanes == 1 && !t.r[ROLE_PLANNER].model);
+        roles_free(&t);
+    }
+    roles_file("{}");
+    T("roles: an empty object", roles_load(&t, projdir, err, sizeof err) && t.lanes == 1);
+    char other[600];
+    snprintf(other, sizeof other, "%s/elsewhere.json", fakehome);
+    put(other, "{\"lanes\":2}");
+    roles_file(NULL);
+    T("roles: a linked file is not read", !symlink(other, path) &&
+      !roles_load(&t, projdir, err, sizeof err) && err[0]);
+    unlink(path);
+    unlink(other);
+    roles_file("{\"lanes\":2}");
+    char cfgroot[600];
+    snprintf(cfgroot, sizeof cfgroot, "%s/.config", fakehome);
+    T("roles: not read from inside the project",
+      !roles_load(&t, cfgroot, err, sizeof err) && strstr(err, "inside the project") &&
+      t.lanes == 1);
+    T("roles: nor written there", !roles_save(&t, cfgroot, err, sizeof err));
+    T("roles: a project holding the whole home reads it", roles_load(&t, fakehome, err, sizeof err) &&
+      t.lanes == 2);
+    roles_free(&t);
+    roles_file(NULL);
+}
+
+/* --role and --effort on the command line of the binary */
+static void test_role_cli(void) {
+    char dir[] = "/tmp/fwroleXXXXXX", *sent;
+    if (!mkdtemp(dir)) { T("mkdtemp", false); return; }
+    char *old = str_dup(getenv("FW_MODEL"));
+    unsetenv("FW_MODEL");
+    /* the project's own file of that name means nothing */
+    char p[300];
+    snprintf(p, sizeof p, "%s/models.json", dir);
+    put(p, "{\"roles\":{\"worker\":{\"model\":\"from-project\"}}}");
+    roles_file("{\"roles\":{\"worker\":{\"model\":\"Qwen4-35B-A3B\",\"effort\":\"low\"},"
+               "\"reviewer\":{\"effort\":\"high\"}}}");
+    char *w[] = {"--role", "worker", "say hi", NULL};
+    stub_run(dir, w, &sent);
+    T("cli: the role's model and effort", run_status == 0 &&
+      strstr(sent, "\"model\":\"Qwen4-35B-A3B\"") && strstr(sent, "\"reasoning_effort\":\"low\"") &&
+      !strstr(sent, "from-project"));
+    free(sent);
+    char *over[] = {"--role", "worker", "-m", "Qwen3.8-27B", "--effort", "medium", "say hi", NULL};
+    stub_run(dir, over, &sent);
+    T("cli: flags replace the role's", run_status == 0 &&
+      strstr(sent, "\"model\":\"Qwen3.8-27B\"") && strstr(sent, "\"reasoning_effort\":\"medium\""));
+    free(sent);
+    char *mrole[] = {"--role", "worker", "-m", "Qwen3.8-27B", "say hi", NULL};
+    stub_run(dir, mrole, &sent);
+    T("cli: a role's effort does not go to another -m model", run_status == 0 &&
+      strstr(sent, "\"model\":\"Qwen3.8-27B\"") && strstr(sent, "\"reasoning_effort\":\"xhigh\""));
+    free(sent);
+    char *none[] = {"-m", "Qwen4-35B-A3B", "say hi", NULL};
+    stub_run(dir, none, &sent);
+    T("cli: no role, no profile fields", run_status == 0 && strstr(sent, "\"temperature\":0,") &&
+      !strstr(sent, "reasoning_effort") && !strstr(sent, "top_k"));
+    free(sent);
+    run_err = true;
+    char *unknown[] = {"--role", "planner", "-m", "m", "--effort", "high", "say hi", NULL};
+    char *o = stub_run(dir, unknown, &sent);
+    T("cli: unknown model, effort not sent and said so", run_status == 0 &&
+      strstr(o, "effort not sent") && strstr(sent, "\"temperature\":0,") &&
+      !strstr(sent, "reasoning_effort"));
+    free(sent);
+    char *refused[] = {"--role", "reviewer", "-m", "Qwen3.8-27B", "say hi", NULL};
+    o = stub_run(dir, refused, &sent);
+    T("cli: an effort the model does not allow", run_status == 2 &&
+      strstr(o, "does not allow effort high") && !strstr(sent, "chat/completions"));
+    free(sent);
+    char *norole[] = {"--effort", "low", "say hi", NULL};
+    o = stub_run(dir, norole, &sent);
+    T("cli: --effort alone", run_status == 2 && strstr(o, "--effort needs --role"));
+    free(sent);
+    char *badrole[] = {"--role", "boss", "say hi", NULL};
+    stub_run(dir, badrole, &sent);
+    T("cli: bad role", run_status == 2);
+    free(sent);
+    char *bade[] = {"--role", "worker", "--effort", "max", "say hi", NULL};
+    stub_run(dir, bade, &sent);
+    T("cli: bad effort", run_status == 2);
+    free(sent);
+    char *bench[] = {"--role", "worker", "bench", "x", "y", NULL};
+    o = stub_run(dir, bench, &sent);
+    T("cli: not with bench", run_status == 2 && strstr(o, "do not apply to bench"));
+    free(sent);
+    char *init[] = {"--role", "worker", "init", NULL};
+    stub_run(dir, init, &sent);
+    T("cli: not with init", run_status == 2);
+    free(sent);
+    char *value[] = {"flywheel", "--role", NULL};
+    run_flywheel(false, value);
+    T("cli: --role needs a value", run_status == 2);
+    roles_file("{\"lanes\":9}");
+    o = stub_run(dir, w, &sent);
+    T("cli: a bad table is a clear error", run_status == 2 &&
+      strstr(o, "models.json: lanes must be 1 to 4") && !strstr(sent, "chat/completions"));
+    free(sent);
+    char *hi[] = {"say hi", NULL};
+    stub_run(dir, hi, &sent);
+    T("cli: without a role the table is not read", run_status == 0);
+    free(sent);
+    /* the role's endpoint is used when no -e names one */
+    bad_reply = OK_HDR STOPPED "data: [DONE]\n\n";
+    pid_t srv = serve(reply_fixed);
+    char json[300];
+    snprintf(json, sizeof json, "{\"roles\":{\"worker\":{\"endpoint\":\"%s\"}}}", g_cfg.endpoint);
+    roles_file(json);
+    char *ep[] = {"flywheel", "-C", dir, "--role", "worker", "-m", "m", "say hi",
+                  sandbox_available() ? NULL : "--unsafe", NULL};
+    o = run_flywheel(false, ep);
+    T("cli: the role's endpoint", run_status == 0 && strstr(o, "finish=done turns=1 "));
+    stop(srv);
+    /* -e replaces the role's endpoint: the unreachable one is never tried */
+    roles_file("{\"roles\":{\"worker\":{\"endpoint\":\"http://127.0.0.1:1/v1\",\"model\":\"Qwen4-35B-A3B\"}}}");
+    char *estub[] = {"--role", "worker", "say hi", NULL};
+    stub_run(dir, estub, &sent);
+    T("cli: -e beats the role's endpoint", run_status == 0 && strstr(sent, "say hi"));
+    free(sent);
+    /* the role's model beats FW_MODEL */
+    roles_file("{\"roles\":{\"worker\":{\"model\":\"Qwen4-35B-A3B\"}}}");
+    setenv("FW_MODEL", "from-env", 1);
+    stub_run(dir, estub, &sent);
+    unsetenv("FW_MODEL");
+    T("cli: the role's model beats FW_MODEL", run_status == 0 &&
+      strstr(sent, "\"model\":\"Qwen4-35B-A3B\""));
+    free(sent);
+    run_err = false;
+    roles_file(NULL);
+    if (old) setenv("FW_MODEL", old, 1);
+    free(old);
 }
 
 /* ---------- second review round ---------- */
@@ -5681,6 +6008,10 @@ int main(int argc, char **argv) {
 #endif
     test_vision_binary();
     test_loop_sampling();
+    test_profiles();
+    test_role_requests();
+    test_role_table();
+    test_role_cli();
     setenv("HOME", "/home/fwdeny", 1);
     test_review2_deny();
     test_review2_optout();

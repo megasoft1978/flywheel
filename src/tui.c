@@ -2305,11 +2305,14 @@ static void push_no_server(void) {
     render_screen();
 }
 
+static void effort_note(void);
+
 void tui_run_task(const char *prompt) {
     if (g_cfg.pick_model) {             /* the server did not answer at startup */
         char *models = http_get("/models");
         fw_pick_model(models);
         free(models);
+        effort_note();
     }
     scroll_off = 0;
     msgs_push(g_msgs, "user", prompt);
@@ -2386,6 +2389,16 @@ static void push_raw(const char *s) {
     TItem *r = item_new(T_RAW);
     item_append(r, s);
     render_screen();
+}
+
+/* the effort in use is one its model profile lists, else the profile's default is used */
+static void effort_note(void) {
+    if (!g_cfg.effort) return;
+    const ModelProfile *p = model_profile(g_cfg.model);
+    if (!p || profile_effort_ok(p, g_cfg.effort)) return;
+    char b[300];
+    snprintf(b, sizeof b, "  effort %s is not allowed by %s: using %s", g_cfg.effort, p->name, p->def_effort);
+    push_raw(b);
 }
 
 /* ---------- /copy ---------- */
@@ -2856,6 +2869,7 @@ static void run_slash(const char *cmd) {
             char b[300], m[256];
             snprintf(b, sizeof b, "  model: " CYAN "%s" RESET, clean_line(m, sizeof m, g_cfg.model));
             push_raw(b);
+            effort_note();
         } else {
             /* Fetch served models and show interactive picker if >1, else show current */
             g_cfg.pick_model = false;
@@ -2882,6 +2896,7 @@ static void run_slash(const char *cmd) {
             char b[300], m[256];
             snprintf(b, sizeof b, "  model: " CYAN "%s" RESET, clean_line(m, sizeof m, g_cfg.model));
             push_raw(b);
+            effort_note();
             if (root) cJSON_Delete(root);
         }
     } else if (!strcmp(cmd, "/allow")) {
@@ -3016,6 +3031,7 @@ static void push_welcome_card(const Profile *prof) {
         snprintf(b, sizeof b, YELLOW "  \xe2\x9a\xa0 %s" RESET, blind);
         push_raw(b);
     }
+    effort_note();
     if (gone) push_no_server();
 }
 

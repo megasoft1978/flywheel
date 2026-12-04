@@ -3,7 +3,7 @@ CFLAGS  = -O2 -Wall -Wextra -std=c17 -D_POSIX_C_SOURCE=200809L
 LDFLAGS = -lcurl
 SRC     = src/main.c src/util.c src/agent.c src/http.c src/msgs.c src/tools.c src/bench.c \
           src/args.c src/sim.c src/profile.c src/tui.c src/image.c src/plan.c \
-          third_party/cjson/cJSON.c
+          src/models.c third_party/cjson/cJSON.c
 BIN     = flywheel
 # sanitizer builds get their own directory: make does not track CFLAGS, so
 # sharing outputs would leave an instrumented ./flywheel that looks up to date
@@ -55,7 +55,8 @@ test: $(BIN) test-unit test-mica test-http
 
 # built twice: libcurl transport and the FW_MINI_HTTP one
 UNIT_SRC = tests/test_unit.c src/tools.c src/args.c src/sim.c src/util.c src/msgs.c \
-           src/agent.c src/http.c src/profile.c src/bench.c src/image.c src/plan.c third_party/cjson/cJSON.c
+           src/agent.c src/http.c src/profile.c src/bench.c src/image.c src/plan.c \
+           src/models.c third_party/cjson/cJSON.c
 
 $(TESTDIR)/test_unit: $(UNIT_SRC)
 	$(CC) $(CFLAGS) -Isrc -Ithird_party/cjson -o $@ $^ -lcurl
@@ -93,7 +94,7 @@ test: test-image
 # Apple clang ships no libFuzzer, so tests/fuzz_driver.c mutates deterministically.
 HARDEN_CFLAGS = $(SAN_CFLAGS) -Isrc -Ithird_party/cjson
 HTTP_CAPS = -DFW_MAX_RESPONSE=262144 -DFW_MAX_EVENT=8192 -DFW_MAX_GET=4096
-LIMITS_SRC = tests/test_http_limits.c src/http.c src/util.c src/msgs.c src/tools.c \
+LIMITS_SRC = tests/test_http_limits.c src/http.c src/models.c src/util.c src/msgs.c src/tools.c \
              src/args.c third_party/cjson/cJSON.c
 FUZZ_COMMON = tests/fuzz_driver.c src/util.c src/msgs.c src/tools.c src/args.c \
               third_party/cjson/cJSON.c
@@ -119,9 +120,9 @@ $(SAN)/fuzz_args: tests/fuzz_args.c $(FUZZ_COMMON) src/flywheel.h
 	$(CC) $(HARDEN_CFLAGS) -o $@ tests/fuzz_args.c $(FUZZ_COMMON)
 
 # fuzz_sse.c includes src/http.c to reach the parser
-$(SAN)/fuzz_sse: tests/fuzz_sse.c src/http.c $(FUZZ_COMMON) src/flywheel.h
+$(SAN)/fuzz_sse: tests/fuzz_sse.c src/http.c src/models.c $(FUZZ_COMMON) src/flywheel.h
 	@mkdir -p $(SAN)
-	$(CC) $(HARDEN_CFLAGS) -o $@ tests/fuzz_sse.c $(FUZZ_COMMON) -lcurl
+	$(CC) $(HARDEN_CFLAGS) -o $@ tests/fuzz_sse.c src/models.c $(FUZZ_COMMON) -lcurl
 
 $(SAN)/fuzz_deny: tests/fuzz_deny.c $(FUZZ_COMMON) src/flywheel.h
 	@mkdir -p $(SAN)
