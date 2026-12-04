@@ -31,6 +31,8 @@
 typedef struct {
     bool tree;                          /* its branch and worktree are ours */
     char base[OID_MAX], ptree[OID_MAX]; /* base commit; the worktree once provisioned */
+    char admin[PATH_MAX];               /* its git directory as made, before anything ran in it */
+    char snap_base[OID_MAX], snap_tree[OID_MAX];   /* what the parent last saw in the worktree */
     char commit[OID_MAX], tip[OID_MAX]; /* its branch if committed; tip: merge fix against */
     bool stale;                         /* committed under another plan */
     char onto[OID_MAX];                 /* sent back: the files are changes to this */
@@ -96,6 +98,7 @@ struct Sched {
     char **filters, **drivers;  /* configured names */
     int nfilters, ndrivers;
     bool preflighted, setup_net;
+    bool pre_failed;            /* the base failed its gate: the owner has not said go on */
     bool own_fix;               /* verifying the owner's fix: no retry follows */
     cJSON *final;               /* the last final check, or NULL */
     char final_skipped[OID_MAX];   /* it was stopped at this tip, in this life */
@@ -109,6 +112,7 @@ static void pause_run(Sched *s, const char *fmt, ...) __attribute__((format(prin
 static void stop_lanes(Sched *s);
 static void engine_reset(Sched *s);
 static bool programs_still_off(Sched *s);
+static bool task_wt(const Sched *s, int i, char *out);
 
 /* ---------- small things ---------- */
 
@@ -288,6 +292,7 @@ static void commit_keep(Task *k, const char *commit, const char *review) {
 
 static void tree_keep(Task *k) {
     k->tree = true;
+    k->admin[0] = k->snap_base[0] = k->snap_tree[0] = 0;
     k->base[0] = k->ptree[0] = k->commit[0] = k->tip[0] = k->was_commit[0] = k->was_tip[0] = 0;
     k->onto[0] = 0;
     k->stale = false;
@@ -308,8 +313,10 @@ static void replay_one(Sched *s, const cJSON *ev) {
         snprintf(s->from, sizeof s->from, "%s", str_of(ev, "from"));
         set_oid(s->start_at, str_of(ev, "base"));
     } else if (!strcmp(e, "preflight")) {
-        s->preflighted = !strcmp(str_of(ev, "plan"), s->hash)
-                         && strcmp(str_of(ev, "result"), "could not run") != 0;
+        bool same = !strcmp(str_of(ev, "plan"), s->hash);
+        s->pre_failed = same && !strcmp(str_of(ev, "result"), "fail");
+        s->preflighted = same && strcmp(str_of(ev, "result"), "could not run") != 0
+                         && !s->pre_failed;
     } else if (!strcmp(e, "branch_made")) {
         s->branch_made = true;
     } else if (!strcmp(e, "pause")) {
@@ -317,6 +324,8 @@ static void replay_one(Sched *s, const cJSON *ev) {
             snprintf(s->ref_pause, sizeof s->ref_pause, "%s", str_of(ev, "reason"));
     } else if (!strcmp(e, "continued")) {
         s->ref_pause[0] = 0;
+        if (s->pre_failed) s->preflighted = true;   /* the owner chose to go on */
+        s->pre_failed = false;
     } else if (!strcmp(e, "setup_net")) {
         s->setup_net = s->plan->setup && !strcmp(str_of(ev, "command"), s->plan->setup);
     } else if (!strcmp(e, "final")) {
@@ -350,6 +359,11 @@ static void replay_one(Sched *s, const cJSON *ev) {
     if (!strcmp(e, "task_tree")) {
         tree_keep(k);
         set_oid(k->base, str_of(ev, "base"));
+    }
+    else if (!strcmp(e, "task_admin")) snprintf(k->admin, sizeof k->admin, "%s", str_of(ev, "admin"));
+    else if (!strcmp(e, "task_snap")) {
+        set_oid(k->snap_base, str_of(ev, "base"));
+        set_oid(k->snap_tree, str_of(ev, "tree"));
     }
     else if (!strcmp(e, "task_base")) {
         set_oid(k->base, str_of(ev, "base"));
@@ -402,6 +416,16 @@ static int git_exec(Sched *s, const char *dir, const char *index, const Buf *in,
     *s->giterr = 0;
     int nargs = 0;
     while (args[nargs]) nargs++;
+    /* a task's worktree: its git directory is the one recorded when it was made,
+       not what the .git file there says now (a worker can write that) */
+    char pin_dir[PATH_MAX + 16] = "", pin_tree[PATH_MAX + 16] = "";
+    for (int i = 0; s->plan && i < s->plan->n && !*pin_dir; i++) {
+        char w[PATH_MAX];
+        if (*s->t[i].admin && task_wt(s, i, w) && !strcmp(w, dir)) {
+            snprintf(pin_dir, sizeof pin_dir, "--git-dir=%s", s->t[i].admin);
+            snprintf(pin_tree, sizeof pin_tree, "--work-tree=%s", w);
+        }
+    }
     const char **argv = calloc((size_t)nargs + 32 + 2 * (size_t)s->nover, sizeof *argv);
     FILE *fin = tmpfile(), *ferr = tmpfile();
     int fds[2] = {-1, -1}, code = -1, failed = 0;
@@ -412,6 +436,10 @@ static int git_exec(Sched *s, const char *dir, const char *index, const Buf *in,
         argv[n++] = s->git;
         argv[n++] = "-C";
         argv[n++] = dir;
+        if (*pin_dir) {
+            argv[n++] = pin_dir;
+            argv[n++] = pin_tree;
+        }
         for (int i = 0; GIT_FIXED[i]; i++) argv[n++] = GIT_FIXED[i];
         for (int i = 0; i < s->nover; i++) {
             argv[n++] = "-c";
@@ -528,6 +556,9 @@ static bool over_add(Sched *s, const char *section, const char *name, const char
     return ok;
 }
 
+#define CONFIG_UNSAFE "the git configuration cannot be read, names a filter, driver or hook " \
+                      "with '=' in it, or has an includeIf section (remove it for this run)"
+
 /* filters, merge drivers and configured hooks are programs git runs by itself,
    on input a worker chooses: every git command of the parent turns them off.
    false: that cannot be done */
@@ -539,6 +570,12 @@ static bool programs_off(Sched *s) {
         char *key = list + at;
         next = at + strlen(key) + 1;
         key[strcspn(key, "\n")] = 0;
+        /* a condition on the branch or directory can turn a filter or driver on
+           in a task's worktree or a gate's checkout only: not looked at here */
+        if (!strncasecmp(key, "includeif.", 10)) {
+            ok = false;
+            break;
+        }
         char *first = strchr(key, '.'), *last = strrchr(key, '.');
         if (!first || first == last) continue;
         *first = *last = 0;
@@ -568,8 +605,7 @@ static bool programs_off(Sched *s) {
    configured since the run was opened is off too */
 static bool programs_still_off(Sched *s) {
     if (programs_off(s)) return true;
-    pause_run(s, "the git configuration cannot be read, or names a filter, driver or hook with "
-                 "'=' in it");
+    pause_run(s, CONFIG_UNSAFE);
     return false;
 }
 
@@ -1046,8 +1082,9 @@ static bool drop_provisioned(Sched *s, const char *base, const char *ptree, cons
 
 /* ---------- provisioning ---------- */
 
-/* a clone of one dependency directory, never a link to the original. One that
-   is already there is left. NULL, else why not */
+/* a clone of one dependency directory, never a link to the original. A fresh
+   worktree has only tracked files: one that is there already has some, and a
+   clone would not replace them. NULL, else why not */
 static const char *clone_dir(Sched *s, const char *dest, const char *rel) {
     const char *leaf = NULL, *dleaf = NULL, *no = NULL;
     int from = open_below(s->root, rel, false, &leaf);
@@ -1056,7 +1093,9 @@ static const char *clone_dir(Sched *s, const char *dest, const char *rel) {
         no = "is not a directory of the project";
     int to = no ? -1 : open_below(dest, rel, true, &dleaf);
     if (!no && to < 0) no = "cannot be put in place";
-    if (!no && fstatat(to, dleaf, &st, AT_SYMLINK_NOFOLLOW)) {
+    if (!no && !fstatat(to, dleaf, &st, AT_SYMLINK_NOFOLLOW))
+        no = "cannot be cloned: the project tracks files in it";
+    else if (!no) {
 #ifdef __APPLE__
         if (clonefileat(from, leaf, to, dleaf, CLONE_NOFOLLOW)) no = "cannot be cloned (APFS)";
 #else
@@ -1073,10 +1112,12 @@ static const char *clone_dir(Sched *s, const char *dest, const char *rel) {
 static bool net_setup(const Sched *s) { return s->plan->setup && s->setup_net; }
 
 /* a fresh checkout gets the approved directories and the setup command.
-   false: could not, *why malloc'd. Pauses if the plan is not approved */
-static bool provision(Sched *s, const char *dest, char **why) {
+   Not pass: *why malloc'd (NULL if the plan is not approved: that pauses). The
+   setup command's own failure is GATE_FAIL, a timeout too */
+static GateResult sched_gate(Sched *s, const char *cmd, const char *cwd, bool net, char **out);
+static GateResult provision(Sched *s, const char *dest, char **why) {
     *why = NULL;
-    if (!approved(s)) return false;
+    if (!approved(s)) return GATE_COULD_NOT_RUN;
     Buf b = {0};
     for (int d = 0; d < s->plan->ndirs; d++) {
         const char *no = clone_dir(s, dest, s->plan->dirs[d]);
@@ -1086,27 +1127,58 @@ static bool provision(Sched *s, const char *dest, char **why) {
         buf_str(&b, " ");
         buf_str(&b, no);
         *why = b.s;
-        return false;
+        return GATE_COULD_NOT_RUN;
     }
-    if (!s->plan->setup) return true;
+    if (!s->plan->setup) return GATE_PASS;
     status(s, "setup");
     char *out = NULL;
-    GateResult r = gate_check(s->plan->setup, dest, s->opt.gate_timeout_s, s->setup_net, &out);
+    GateResult r = sched_gate(s, s->plan->setup, dest, s->setup_net, &out);
     if (r != GATE_PASS) {
-        buf_str(&b, "the setup command failed:\n");
+        buf_str(&b, r == GATE_FAIL ? "the setup command failed:\n"
+                                   : "the setup command could not run:\n");
         buf_str(&b, out);
         *why = b.s;
     }
     free(out);
-    return r == GATE_PASS;
+    return r;
 }
 
 /* ---------- worktrees and gates ---------- */
 
-/* git's own removal: it unlinks links, never follows them */
+/* git's own removal: it unlinks links, never follows them. It fails on what a
+   command made read-only or immutable, after dropping its own entry, and the
+   next checkout of that path would then never be made: what is left goes
+   here, below .fw/gate and .fw/wt only and with no link on the way */
 static void remove_checkout(Sched *s, const char *path) {
     struct stat st;
-    if (!lstat(path, &st)) GIT(s, s->root, NULL, "worktree", "remove", "--force", path);
+    if (lstat(path, &st)) return;
+    GIT(s, s->root, NULL, "worktree", "remove", "--force", path);
+    if (lstat(path, &st)) return;
+    size_t n = strlen(s->root);
+    const char *rel = !strncmp(path, s->root, n) && path[n] == '/' ? path + n + 1 : NULL;
+    if (!rel || (strncmp(rel, ".fw/gate/", 9) && strncmp(rel, ".fw/wt/", 7)) || strstr(rel, "..")
+        || strstr(rel, "//")) return;
+    const char *leaf = NULL;
+    int dir = open_below(s->root, rel, false, &leaf);
+    if (dir < 0) return;
+    fw_remove_tree_at(dir, leaf);
+    close(dir);
+}
+
+/* a command's mark is written down before it starts: a crash must not leave
+   what it started unknown to the next life, which sweeps it */
+static bool gate_mark_note(const char *mark, bool done, void *ud) {
+    cJSON *ev = ev_new("gate_mark", NULL);
+    cJSON_AddStringToObject(ev, "mark", mark);
+    cJSON_AddBoolToObject(ev, "done", done);
+    return record(ud, ev);
+}
+
+static GateResult sched_gate(Sched *s, const char *cmd, const char *cwd, bool net, char **out) {
+    sandbox_mark_watch(gate_mark_note, s);
+    GateResult r = gate_check(cmd, cwd, s->opt.gate_timeout_s, net, out);
+    sandbox_mark_watch(NULL, NULL);
+    return r;
 }
 
 /* cmd in a clean provisioned checkout of commit, removed after. With the
@@ -1140,13 +1212,17 @@ static GateResult gate_in_checkout(Sched *s, const char *name, const char *commi
     snprintf(gitdir, sizeof gitdir, "--git-dir=%s", admin);
     snprintf(tree, sizeof tree, "--work-tree=%s", path);
     if (!named) *out = str_dup("a clean checkout could not be made");
-    else if (provision(s, path, out) && approved(s)) {
-        /* what is judged is the commit, not what setup wrote over its files */
-        if (s->plan->setup && GIT(s, path, NULL, gitdir, tree, "reset", "-q", "--hard", commit))
-            *out = str_dup("the checkout could not be restored after the setup command");
-        else {
-            status(s, cmd);
-            r = gate_check(cmd, path, s->opt.gate_timeout_s, false, out);
+    else {
+        GateResult made = provision(s, path, out);
+        if (made != GATE_PASS) r = made;   /* a setup that fails is the task's to mend */
+        else if (approved(s)) {
+            /* what is judged is the commit, not what setup wrote over its files */
+            if (s->plan->setup && GIT(s, path, NULL, gitdir, tree, "reset", "-q", "--hard", commit))
+                *out = str_dup("the checkout could not be restored after the setup command");
+            else {
+                status(s, cmd);
+                r = sched_gate(s, cmd, path, false, out);
+            }
         }
     }
     if (!*out) *out = str_dup(*s->paused ? s->paused : "not run");
@@ -1183,8 +1259,12 @@ static void preflight(Sched *s) {
         if (!refs_same(s, why, sizeof why)) pause_refs(s, why);
         else if (r == GATE_COULD_NOT_RUN) pause_run(s, "preflight could not run: %.500s", out);
         else {
-            s->preflighted = true;
-            if (r == GATE_FAIL) status(s, "preflight: the project gate fails on the base already");
+            s->preflighted = true;   /* continue accepts it as it is */
+            if (r == GATE_FAIL) {
+                s->pre_failed = true;
+                pause_run(s, "preflight: the project gate fails on the base already; go on or "
+                             "stop: %.400s", out);
+            }
         }
     }
     free(out);
@@ -1229,6 +1309,23 @@ static bool wt_clean(Sched *s, int i, const char *wt, const char *ref) {
            && !snapshot(s, wt, k->commit, &s->plan->t[i], now)
            && drop_provisioned(s, k->base, k->ptree, k->commit, now)
            && LINE(s, s->root, want, sizeof want, "rev-parse", "--verify", "-q", spec)
+           && !strcmp(now, want);
+}
+
+/* the worktree holds what the parent last saw there (a worker's work, or
+   nothing but provisioning): the owner has not edited it since. Where no
+   worker or owner has been in it, nothing can be lost */
+static bool wt_untouched(Sched *s, int i) {
+    const Task *k = &s->t[i];
+    char wt[PATH_MAX], now[OID_MAX], want[OID_MAX], spec[OID_MAX + 16];
+    struct stat st;
+    if (!k->tree || !*k->base || !*k->ptree || !task_wt(s, i, wt) || lstat(wt, &st)) return true;
+    const char *base = *k->snap_base ? k->snap_base : k->base;
+    if (snapshot(s, wt, base, &s->plan->t[i], now)
+        || !drop_provisioned(s, k->base, k->ptree, base, now)) return false;
+    if (*k->snap_tree) return !strcmp(now, k->snap_tree);
+    snprintf(spec, sizeof spec, "%s^{tree}", k->base);
+    return LINE(s, s->root, want, sizeof want, "rev-parse", "--verify", "-q", spec)
            && !strcmp(now, want);
 }
 
@@ -1530,6 +1627,12 @@ static void verify(Sched *s, int i) {
         return;
     }
     save_diff(s, i, base, tree);
+    cJSON *seen = ev_new("task_snap", t->id);
+    cJSON_AddStringToObject(seen, "base", base);
+    cJSON_AddStringToObject(seen, "tree", tree);
+    set_oid(k->snap_base, base);
+    set_oid(k->snap_tree, tree);
+    record(s, seen);
     char outside[500] = "", odd[300] = "";
     for (int n = 0; n < c.n; n++) {
         bool own = false;
@@ -2042,20 +2145,27 @@ static bool make_worktree(Sched *s, int i) {
     set_oid(k->base, tip);
     bool net = net_setup(s);
     if (!ref_move(s, ref, tip)
-        || (net ? GIT(s, s->root, NULL, "worktree", "add", "-q", "--detach", wt, s->start_at)
-                : GIT(s, s->root, NULL, "worktree", "add", "-q", wt, ref + 11))) {
+        || (net ? GIT(s, s->root, NULL, "worktree", "add", "-q", "-f", "--detach", wt, s->start_at)
+                : GIT(s, s->root, NULL, "worktree", "add", "-q", "-f", wt, ref + 11))) {
         pause_run(s, "%s: no worktree: %.300s", t->id, s->giterr);
         return false;
     }
     /* its git directory, named before the setup command can touch the checkout */
-    char admin[PATH_MAX], gitdir[PATH_MAX + 16], tree[PATH_MAX + 16];
-    if (net && !LINE(s, wt, admin, sizeof admin, "rev-parse", "--absolute-git-dir")) {
-        pause_run(s, "%s: no worktree: %.300s", t->id, s->giterr);
+    char admin[PATH_MAX], gitdir[PATH_MAX + 16], tree[PATH_MAX + 16], under[PATH_MAX + 16];
+    snprintf(under, sizeof under, "%s/worktrees/", s->common);
+    if (!LINE(s, wt, admin, sizeof admin, "rev-parse", "--absolute-git-dir")
+        || strncmp(admin, under, strlen(under))) {
+        pause_run(s, "%s: no worktree: %.300s", t->id, *s->giterr ? s->giterr : "its git directory");
         return false;
     }
+    /* every git command of the parent in this worktree names it from now on */
+    cJSON *named = ev_new("task_admin", t->id);
+    cJSON_AddStringToObject(named, "admin", admin);
+    if (!record(s, named)) return false;
+    snprintf(k->admin, sizeof k->admin, "%s", admin);
     status(s, "provisioning");
     char *why = NULL;
-    if (!provision(s, wt, &why)) {
+    if (provision(s, wt, &why) != GATE_PASS) {
         if (!*s->paused && !g_abort) {
             utf8_sanitize(why);
             set_state(s, i, TS_BLOCKED, why);
@@ -2644,6 +2754,10 @@ static bool task_still(Sched *s, int i, char *err, size_t cap) {
 static bool uncommit(Sched *s, int i, char *err, size_t cap) {
     Task *k = &s->t[i];
     char wt[PATH_MAX], ref[32], onto[OID_MAX];
+    if (!programs_still_off(s)) {
+        snprintf(err, cap, "%.200s", s->paused);
+        return false;
+    }
     if (!task_still(s, i, err, cap)) return false;
     if (!task_refs_ok(s, i) || !task_wt(s, i, wt)) {
         snprintf(err, cap, "%.200s", s->paused);
@@ -2985,10 +3099,19 @@ int sched_next_id(Sched *s) {
     return top + 1;
 }
 
-bool sched_discard(Sched *s, const char *id, char *err, size_t cap) {
+static bool discard(Sched *s, const char *id, bool force, char *err, size_t cap) {
     int i = owner_task(s, id, TS_FAILED, TS_BLOCKED, err, cap);
-    if (i < 0 || !task_still(s, i, err, cap)) return false;
+    if (i < 0) return false;
+    if (!programs_still_off(s)) {
+        snprintf(err, cap, "%.200s", s->paused);
+        return false;
+    }
+    if (!task_still(s, i, err, cap)) return false;
     Task *k = &s->t[i];
+    if (k->tree && !force && !wt_untouched(s, i)) {
+        snprintf(err, cap, SCHED_DIRTY " since the parent last looked: they may be yours");
+        return false;
+    }
     if (k->tree) {
         char wt[PATH_MAX], ref[32];
         struct stat st;
@@ -3007,6 +3130,14 @@ bool sched_discard(Sched *s, const char *id, char *err, size_t cap) {
     tree_keep(k);
     k->tree = false;
     return true;
+}
+
+bool sched_discard(Sched *s, const char *id, char *err, size_t cap) {
+    return discard(s, id, false, err, cap);
+}
+
+bool sched_discard_force(Sched *s, const char *id, char *err, size_t cap) {
+    return discard(s, id, true, err, cap);
 }
 
 /* ---------- the final check ---------- */
@@ -3044,10 +3175,10 @@ static const char *tail_of(const char *s, size_t n) {
     return s;
 }
 
-/* the quote is in what the check printed; a check that printed nothing has only
-   its exit status to show */
+/* the quote is in what the check printed. A check that printed nothing has
+   nothing to quote: its exit status alone ticks no criterion */
 static bool quoted(const char *output, const char *quote) {
-    if (!strcmp(output, "(no output)") || !output[strspn(output, " \t\r\n")]) return true;
+    if (!strcmp(output, "(no output)") || !output[strspn(output, " \t\r\n")]) return false;
     while (*quote == ' ' || *quote == '\n') quote++;
     size_t n = strlen(quote);
     while (n && (quote[n - 1] == ' ' || quote[n - 1] == '\n')) n--;
@@ -3067,6 +3198,7 @@ static cJSON *judged(const cJSON *done, const cJSON *checks, const cJSON *reply)
         j++;
         if (!cJSON_IsString(d)) continue;
         char evidence[500] = "";
+        bool met = false;
         cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(reply, "criteria")) {
             const cJSON *n = cJSON_GetObjectItemCaseSensitive(c, "n"),
                         *at = cJSON_GetObjectItemCaseSensitive(c, "check");
@@ -3074,16 +3206,22 @@ static cJSON *judged(const cJSON *done, const cJSON *checks, const cJSON *reply)
                 || !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(c, "met"))) continue;
             const cJSON *check = at->valueint >= 1 ? cJSON_GetArrayItem(checks, at->valueint - 1) : NULL;
             const char *output = str_of(check, "output"), *quote = str_of(c, "quote");
-            if (strcmp(str_of(check, "result"), "pass") || !quoted(output, quote)) continue;
-            bool silent = !strcmp(output, "(no output)") || !*output;
-            snprintf(evidence, sizeof evidence, "%.200s: %.250s", str_of(check, "cmd"),
-                     silent ? "passed, no output" : quote);
+            if (strcmp(str_of(check, "result"), "pass")) continue;
+            if (!output[strspn(output, " \t\r\n")] || !strcmp(output, "(no output)")) {
+                snprintf(evidence, sizeof evidence, "%.200s: passed with no output: exit status only",
+                         str_of(check, "cmd"));
+                utf8_sanitize(evidence);
+                break;   /* shown, not ticked */
+            }
+            if (!quoted(output, quote)) continue;
+            snprintf(evidence, sizeof evidence, "%.200s: %.250s", str_of(check, "cmd"), quote);
             utf8_sanitize(evidence);
+            met = true;
             break;
         }
         cJSON *one = cJSON_CreateObject();
         cJSON_AddStringToObject(one, "text", d->valuestring);
-        cJSON_AddBoolToObject(one, "met", *evidence != 0);
+        cJSON_AddBoolToObject(one, "met", met);
         cJSON_AddStringToObject(one, "evidence", evidence);
         cJSON_AddItemToArray(out, one);
     }
@@ -3213,6 +3351,17 @@ cJSON *sched_summary(Sched *s) {
 char *sched_full_diff(Sched *s) {
     char tip[OID_MAX];
     return !s->undone && run_tip(s, tip) ? tree_diff(s, s->start_at, tip) : NULL;
+}
+
+/* every task is done, or skipped by the owner: that run can be undone */
+static bool all_settled(const Sched *s) {
+    for (int i = 0; i < s->plan->n; i++)
+        if (s->plan->t[i].state != TS_DONE && !s->plan->t[i].skipped) return false;
+    return true;
+}
+
+bool sched_can_undo(const Sched *s) {
+    return !s->undone && !*s->paused && !lanes_busy(s) && all_settled(s);
 }
 
 /* the plan is done and its run branch is there */
@@ -3396,6 +3545,20 @@ static bool remote_pick(Sched *s, const char *name, char *remote, size_t cap) {
 }
 
 /* without a user or password in it */
+static void url_shown(const char *url, char *out, size_t cap);
+
+/* what a program printed, with the user and password of any address cut out */
+static void scrub_userinfo(char *text) {
+    for (char *p = text; (p = strstr(p, "://")); ) {
+        p += 3;
+        size_t host = strcspn(p, "/ \t\r\n");
+        char *at = NULL;
+        for (char *q = p; q < p + host; q++)
+            if (*q == '@') at = q;
+        if (at) memmove(p, at + 1, strlen(at + 1) + 1);
+    }
+}
+
 static void url_shown(const char *url, char *out, size_t cap) {
     const char *at = strstr(url, "://"), *host = at ? at + 3 : url, *skip = host;
     for (const char *p = host; at && *p && *p != '/'; p++)
@@ -3419,7 +3582,7 @@ bool sched_pr_target(Sched *s, char *remote, size_t rcap, char *url, size_t ucap
 }
 
 static void pr_open(Sched *s, const char *remote, char *msg, size_t cap) {
-    char gh[PATH_MAX], url[PATH_MAX] = "", out[HOST_SHOWN], link[300] = "";
+    char gh[PATH_MAX], url[PATH_MAX] = "", shown[PATH_MAX] = "", out[HOST_SHOWN], link[300] = "";
     struct stat rs;
     if (stat(s->root, &rs) || !fw_find_program("gh", &rs, false, gh)) {
         snprintf(msg, cap, "pushed %s to %s. gh is not installed: open the pull request yourself",
@@ -3451,11 +3614,13 @@ static void pr_open(Sched *s, const char *remote, char *msg, size_t cap) {
         if (LINE(s, s->root, url, sizeof url, "remote", "get-url", "--push", remote)
             && (!strncmp(url, "https://", 8) || !strncmp(url, "ssh://", 6)
                 || !strncmp(url, "git@", 4))) {
+            url_shown(url, shown, sizeof shown);
             argv[n++] = "--repo";
-            argv[n++] = url;
+            argv[n++] = shown;
         }
         int code = host_run(s->root, argv, out, sizeof out);
         free(body.s);
+        scrub_userinfo(out);
         for (const char *p = out; (p = strstr(p, "https://")); p++)
             snprintf(link, sizeof link, "%.*s", (int)strcspn(p, " \r\n"), p);
         if (code)
@@ -3501,6 +3666,7 @@ bool sched_pr(Sched *s, const char *remote, char *msg, size_t cap) {
     for (int i = 0; push[i]; i++) argv[n++] = push[i];
     int code = host_run(s->root, argv, out, sizeof out);
     free(argv);
+    scrub_userinfo(out);
     if (code) {
         snprintf(msg, cap, "the push failed, nothing was forced: %.400s", tail_of(out, 400));
         return false;
@@ -3547,13 +3713,35 @@ static bool revert_merge(Sched *s, char *err, size_t cap) {
 }
 
 bool sched_undo(Sched *s, char *err, size_t cap) {
-    if (!finished(s, err, cap)) return false;
+    if (cap) err[0] = 0;
+    if (s->undone) snprintf(err, cap, "this run was undone");
+    else if (*s->paused) snprintf(err, cap, "the run is paused: continue it first");
+    else if (!all_settled(s) || lanes_busy(s)) snprintf(err, cap, "not every task is done");
+    else if (!refs_record(s)) snprintf(err, cap, "%.200s", s->paused);
+    if (*err) return false;
     if (*s->merged) return revert_merge(s, err, cap);
     char run[96];
     snprintf(run, sizeof run, "refs/heads/%s", s->branch);
     if (checked_out(s, run)) {
         snprintf(err, cap, "the run branch %s is checked out: switch to another one", s->branch);
         return false;
+    }
+    if (!programs_still_off(s)) {
+        snprintf(err, cap, "%.200s", s->paused);
+        return false;
+    }
+    /* first all of them: nothing is removed if one holds work of the owner's */
+    for (int i = 0; i < s->plan->n; i++) {
+        char wt[PATH_MAX], ref[32];
+        struct stat st;
+        task_ref(s, i, ref);
+        if (!s->t[i].tree || !task_wt(s, i, wt) || lstat(wt, &st)) continue;
+        bool done = s->plan->t[i].state == TS_DONE;
+        if (done ? !wt_clean(s, i, wt, ref) : !wt_untouched(s, i)) {
+            snprintf(err, cap, "%s: its worktree %.300s has changes of yours: move them, then undo",
+                     s->plan->t[i].id, wt);
+            return false;
+        }
     }
     for (int i = 0; i < s->plan->n; i++) {
         const Task *k = &s->t[i];
@@ -3782,8 +3970,7 @@ static bool open_run(Sched *s, char *err, size_t cap) {
     }
 
     if (!programs_off(s)) {
-        snprintf(err, cap, "the git configuration cannot be read, or names a filter, driver or hook "
-                           "with '=' in it");
+        snprintf(err, cap, CONFIG_UNSAFE);
         return false;
     }
     if (!filters_unused(s, err, cap)) return false;
@@ -3796,7 +3983,15 @@ static bool open_run(Sched *s, char *err, size_t cap) {
     cJSON *all = run_events(s->run, err, cap);
     if (!all) return false;
     const cJSON *ev;
-    cJSON_ArrayForEach(ev, all) replay_one(s, ev);
+    cJSON *marks = cJSON_CreateObject();   /* of gates and setups not known to be over */
+    cJSON_ArrayForEach(ev, all) {
+        replay_one(s, ev);
+        const char *mark = str_of(ev, "mark");
+        if (strcmp(str_of(ev, "e"), "gate_mark") || !*mark) continue;
+        cJSON_DeleteItemFromObjectCaseSensitive(marks, mark);
+        if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ev, "done")))
+            cJSON_AddTrueToObject(marks, mark);
+    }
     cJSON_Delete(all);
     if (s->undone) {
         snprintf(err, cap, "this run was undone");
@@ -3805,8 +4000,22 @@ static bool open_run(Sched *s, char *err, size_t cap) {
     if (!run_resume(s->run, s->plan, worker_stop, NULL, err, cap)) return false;
     if (!task_sweep(s, -1)) {
         snprintf(err, cap, "processes of an earlier worker could not be stopped");
+        cJSON_Delete(marks);
         return false;
     }
+    for (const cJSON *m = marks->child; m; m = m->next) {
+        cJSON *over = ev_new("gate_mark", NULL);
+        cJSON_AddStringToObject(over, "mark", m->string);
+        cJSON_AddBoolToObject(over, "done", true);
+        if (!sandbox_sweep_mark(m->string)) {
+            snprintf(err, cap, "processes of an earlier gate or setup could not be stopped");
+            cJSON_Delete(over);
+            cJSON_Delete(marks);
+            return false;
+        }
+        record(s, over);
+    }
+    cJSON_Delete(marks);
     if (!fw_dirs(s, err, cap) || !open_branch(s, err, cap)) return false;
 
     if (*s->ref_pause) {   /* the owner has not said to go on */

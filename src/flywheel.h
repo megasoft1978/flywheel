@@ -195,6 +195,15 @@ void  sandbox_task_mark(pid_t pid, unsigned long long start);
 /* kill every process of the commands named for (pid, start), detached ones
    too; grace lets finishing ones finish. false: some are still alive */
 bool  sandbox_sweep_task(pid_t pid, unsigned long long start, bool grace);
+/* Each command of a parent's gate or setup has a mark of its own. fn is told it
+   before the command starts (done false: false there means do not run it) and
+   again once nothing of it is left (done true). NULL: no watcher */
+void  sandbox_mark_watch(bool (*fn)(const char *mark, bool done, void *ud), void *ud);
+/* kill what is left of a command by its mark. false: some are still alive */
+bool  sandbox_sweep_mark(const char *mark);
+/* name below the directory dir and all it holds: no link followed, no other
+   device entered, read-only and immutable parts made writable first */
+bool  fw_remove_tree_at(int dir, const char *name);
 char *deny_check(const char *cmd, const char *cwd);              /* NULL=ok, else static reason */
 char *heredoc_fix(const char *cmd);                              /* returns new or copy */
 bool  cmd_is_write(const char *cmd);
@@ -572,8 +581,13 @@ bool  sched_own_fix(Sched *, const char *id, char *err, size_t cap);
 /* its checks that did not pass, in order: [{"gate","result","output"}] */
 cJSON *sched_failures(Sched *, const char *id);
 int   sched_next_id(Sched *);   /* the number no task of this run has had */
-/* before a task is split: its worktree and branch go */
+/* before a task is split: its worktree and branch go. Refused (err starts with
+   SCHED_DIRTY) when the worktree holds changes the parent has not seen, the
+   owner's hand fixes: sched_discard_force throws them away too, after the
+   owner said so */
+#define SCHED_DIRTY "its worktree has changes"
 bool  sched_discard(Sched *, const char *id, char *err, size_t cap);
+bool  sched_discard_force(Sched *, const char *id, char *err, size_t cap);
 
 /* Finish (6.10) and "After done". Due: every task done and the run branch not
    yet checked as it is */
@@ -597,8 +611,12 @@ bool  sched_pr_target(Sched *, char *remote, size_t rcap, char *url, size_t ucap
    with gh. true: pushed; msg says what came of it */
 bool  sched_pr(Sched *, const char *remote, char *msg, size_t cap);
 char *sched_full_diff(Sched *);   /* start of the plan to the run branch; malloc'd */
-/* before merge: the run branch and worktrees go. after: a revert commit */
+/* before merge: the run branch and worktrees go. after: a revert commit. A
+   worktree with changes of the owner's is kept and the undo refused */
 bool  sched_undo(Sched *, char *err, size_t cap);
+/* every task is done or skipped, nothing runs and the run is not paused or
+   undone already: sched_undo may be tried (it can still refuse) */
+bool  sched_can_undo(const Sched *);
 
 /* planner.c — read the project, agree the goal, ask what is unclear, emit a
    plan (design/orchestration.md 3). It changes nothing in the project. */
