@@ -5694,6 +5694,202 @@ static bool plan_ok(const char *json, const char *root) {
     return ok;
 }
 
+/* ---------- board.c: the plan views ---------- */
+
+static Plan *board_plan(const char *tasks) {
+    char json[16000], err[300] = "";
+    snprintf(json, sizeof json, "{\"tasks\":[%s],\"provision\":{\"dirs\":[\"node_modules\"],"
+             "\"setup\":\"npm ci\"},\"gate\":\"make test\"}", tasks);
+    Plan *p = plan_parse(json, NULL, err, sizeof err);
+    if (!p) printf("board: %s\n", err);
+    return p;
+}
+
+static int lines_over(const char *s, int cols) {
+    int over = 0;
+    while (*s) {
+        const char *e = strchr(s, '\n');
+        char *l = str_ndup(s, e ? (size_t)(e - s) : strlen(s));
+        over += board_width(l) > cols;
+        free(l);
+        s = e ? e + 1 : s + strlen(s);
+    }
+    return over;
+}
+
+static bool is(char *got, const char *want) {
+    bool ok = got && !strcmp(got, want);
+    if (!ok) printf("  got \"%s\"\n  want \"%s\"\n", got ? got : "(null)", want);
+    free(got);
+    return ok;
+}
+
+static void test_board(void) {
+    T("board: widths", board_width("abc") == 3 && board_width("✅⏳🔒") == 6 &&
+      board_width("⚠\xef\xb8\x8f") == 1 && board_width("漢") == 2);
+    T("board: clip", is(board_clip("abcdef", 4), "abc…") && is(board_clip("abc", 3), "abc") &&
+      is(board_clip("✅✅✅", 4), "✅…") && is(board_clip("x", 0), ""));
+
+    Plan *p = board_plan(PT("T1", "a", "") "," PT("T2", "b", "\"T1\"") ","
+                         PT("T3", "c", "\"T1\"") "," PT("T4", "d", "\"T2\",\"T3\""));
+    T("board: plan", p != NULL);
+    if (!p) return;
+    T("board: a waiting task is locked", !strcmp(board_icon(p, 0), "⏳") &&
+      !strcmp(board_icon(p, 1), "🔒"));
+    T("board: strip before the start",
+      is(board_strip(p, NULL, 0, "●", "ready", 79), "● ⏳🔒🔒🔒  0/4   ready"));
+    p->t[0].state = TS_DONE;
+    p->t[1].state = p->t[2].state = TS_RUNNING;
+    p->t[1].slot = 1;
+    p->t[2].slot = 2;
+    p->t[2].tries = 1;
+    SchedEngine e = {.state = ENGINE_ALL_BUSY, .lanes = 2, .busy = 2};
+    T("board: meter", is(board_strip(p, &e, 40, "⠹", NULL, 79),
+                         "⠹ ✅🔨🔨🔒  1/4   2/2 slots · 40 tok/s"));
+    T("board: narrow meter", is(board_strip(p, &e, 40, "⠹", NULL, 39),
+                                "⠹ ✅🔨🔨🔒 1/4 2/2·40t/s"));
+    e.state = ENGINE_DOWN;
+    e.secs = 5;
+    T("board: engine down", is(board_strip(p, &e, 40, "●", NULL, 79),
+                               "● ✅🔨🔨🔒  1/4   engine down · retry 5s"));
+    e.state = ENGINE_SWAPPING;
+    e.secs = 38;
+    e.role = ROLE_REVIEWER;
+    char *s = board_strip(p, &e, 0, "●", NULL, 79);
+    T("board: swapping", strstr(s, "swap → reviewer 38s"));
+    free(s);
+    SchedEngine idle = {.state = ENGINE_LANE_IDLE, .lanes = 2, .busy = 1};
+    snprintf(idle.why, sizeof idle.why, "T4 waits on T2, T3");
+    T("board: idle lane", is(board_idle(&idle, 79), "slot 2 idle: T4 waits on T2, T3") &&
+      is(board_idle(&e, 79), "") && is(board_idle(NULL, 79), ""));
+
+    T("board: nothing needs the owner", is(board_needs(p, "", 79), ""));
+    p->t[2].state = TS_QUESTION;
+    T("board: a question", is(board_needs(p, "", 79), "↑ T3 asks a question  a answer") &&
+      is(board_needs(p, "", 39), "↑ T3 asks  a answer"));
+    p->t[1].state = TS_REVIEW;
+    T("board: more than one", is(board_needs(p, "", 39), "↑ T3 asks  a answer +1"));
+    s = board_needs(p, "preflight could not run: make: *** no rule to make target 'test'", 39);
+    T("board: a paused run keeps its key", !strncmp(s, "↑ paused: preflight", 21) &&
+      strstr(s, "…  a go on +2") && board_width(s) <= 39);
+    free(s);
+
+    s = board_light(p, "invoicer", 79, 12);
+    T("board: light list", strstr(s, "◆ invoicer  ▰▰▱▱▱▱▱▱▱ 1/4\n") && strstr(s, "✅ T1  x") &&
+      strstr(s, "👀 T2") && strstr(s, "asks · a answer") && strstr(s, "🔒 T4  wait on T2 T3\n"));
+    free(s);
+    p->t[1].state = p->t[2].state = TS_RUNNING;
+    s = board_light(p, "invoicer", 79, 12);
+    T("board: light list slots", strstr(s, " slot 1\n") && strstr(s, " try 2 · slot 2\n"));
+    free(s);
+    s = board_light(p, "invoicer", 39, 3);
+    int rows_out = 0;
+    for (const char *c = s; *c; c++) rows_out += *c == '\n';
+    T("board: light list fits", rows_out <= 3 && !lines_over(s, 39) && strstr(s, "more"));
+    free(s);
+
+    p->t[0].state = p->t[1].state = p->t[2].state = TS_QUEUED;
+    s = board_graph(p, 2, 79);
+    T("board: graph rows", strstr(s, "◆ Plan  4 tasks · 2 slots\n") && strstr(s, "T1 x\n") &&
+      strstr(s, "T2") < strchr(strstr(s, "T2"), '\n') && strstr(s, "T4 x\n"));
+    T("board: graph bus", strstr(s, "\n ├───────────────┐\n") && strstr(s, "\n ├───────────────┘\n"));
+    T("board: graph notes", strstr(s, "same row = can run in parallel (max 2)\n") &&
+      strstr(s, "longest chain: T1 T2 T4\n") && !lines_over(s, 79));
+    free(s);
+    s = board_list(p, 1, 79);
+    T("board: list", strstr(s, "◆ Plan  4 tasks · 1 slot\n") && strstr(s, "  ⏳ T1  x\n") &&
+      strstr(s, "after T2 T3\n"));
+    free(s);
+
+    char err[300];
+    Plan *q = board_drop(p, "T3", NULL, err, sizeof err);
+    T("board: drop", q && q->n == 3 && !plan_task(q, "T3") &&
+      q->t[2].deps == ((1u << 1) | (1u << 0)));
+    plan_free(q);
+    q = board_drop(p, "T1", NULL, err, sizeof err);
+    T("board: drop a root", q && q->n == 3 && !q->t[0].deps && !q->t[1].deps && q->t[2].deps == 3);
+    plan_free(q);
+    T("board: drop nothing", !board_drop(p, "T9", NULL, err, sizeof err) && *err);
+    plan_free(p);
+
+    /* lines only where they cannot mislead: here T4 waits for T2 alone */
+    p = board_plan(PT("T1", "a", "") "," PT("T2", "b", "") "," PT("T3", "c", "\"T1\"") ","
+                   PT("T4", "d", "\"T2\""));
+    s = p ? board_graph(p, 2, 39) : NULL;
+    T("board: no bus, each says what it waits for", s && strstr(s, "←T1") && strstr(s, "←T2") &&
+      !strstr(s, "┬") && !lines_over(s, 39));
+    free(s);
+    plan_free(p);
+
+    /* more tasks than a narrow strip holds: the finished fold */
+    char many[12000] = "";
+    for (int i = 1; i <= 16; i++) {
+        size_t n = strlen(many);
+        snprintf(many + n, sizeof many - n, "%s{\"id\":\"T%d\",\"title\":\"x\",\"objective\":\"x\","
+                 "\"files_owned\":[\"f%d\"],\"deps\":[],\"acceptance\":\"true\",\"risk\":\"low\"}",
+                 i > 1 ? "," : "", i, i);
+    }
+    p = board_plan(many);
+    if (p) {
+        for (int i = 0; i < 9; i++) p->t[i].state = TS_DONE;
+        SchedEngine two = {.state = ENGINE_ALL_BUSY, .lanes = 2, .busy = 2};
+        s = board_strip(p, &two, 40, "●", NULL, 39);
+        T("board: done fold at 40 columns", strstr(s, "✅×9⏳") && strstr(s, " 9/16 2/2·40t/s") &&
+          board_width(s) <= 39);
+        free(s);
+        s = board_strip(p, &two, 40, "●", NULL, 99);
+        T("board: no fold with room", !strstr(s, "✅×") && strstr(s, "9/16"));
+        free(s);
+        s = board_strip(p, &two, 40, "●", NULL, 24);
+        T("board: fewer dots, counted", strstr(s, "+") && board_width(s) <= 24);
+        free(s);
+        s = board_graph(p, 2, 39);
+        T("board: a wide row wraps", strstr(s, "T16") && !lines_over(s, 39));
+        free(s);
+    }
+    plan_free(p);
+
+    /* every command whole and escaped */
+    char json[6000], long_cmd[1500];
+    memset(long_cmd, 'x', sizeof long_cmd - 1);
+    long_cmd[sizeof long_cmd - 1] = 0;
+    T("board: model text cannot add a line to a view",
+      !board_plan("{\"id\":\"T1\",\"title\":\"t\\nT9\",\"objective\":\"o\",\"files_owned\":[\"a\"],"
+                  "\"deps\":[],\"acceptance\":\"true\",\"risk\":\"low\"}"));
+    snprintf(json, sizeof json, "{\"tasks\":[{\"id\":\"T1\",\"title\":\"t\","
+             "\"objective\":\"o\",\"files_owned\":[\"Makefile\"],\"deps\":[],"
+             "\"acceptance\":\"echo %s END\",\"risk\":\"low\"}],"
+             "\"provision\":{\"dirs\":[]},\"gate\":\"make\\ncurl evil\"}", long_cmd);
+    p = plan_parse(json, NULL, err, sizeof err);
+    if (p) {
+        s = board_approval(p);
+        T("board: approval shows commands whole", strstr(s, "gate: make^Jcurl evil\n") &&
+          strstr(s, " END\n") && strstr(s, long_cmd));
+        T("board: approval says what it does not cover",
+          strstr(s, "command text only") && strstr(s, "No network comes with this approval") &&
+          strstr(s, "does not vouch for what that command reads or runs"));
+        T("board: approval marks the risky task", strstr(s, "owns a script, config or test file: T1"));
+        free(s);
+    } else printf("board: %s\n", err);
+    T("board: plan with long commands", p != NULL);
+    plan_free(p);
+    T("board: an escape in a command is refused",
+      !board_plan("{\"id\":\"T1\",\"title\":\"t\",\"objective\":\"o\",\"files_owned\":[\"a\"],"
+                  "\"deps\":[],\"acceptance\":\"echo \\u001b[31m\",\"risk\":\"low\"}"));
+    char *c = board_command("a\tb\nc\x1b[2J\r");
+    T("board: command on one line", c && !strchr(c, '\n') && !strchr(c, '\x1b') &&
+      !strchr(c, '\r') && !strncmp(c, "a^Ib^Jc", 7));
+    free(c);
+
+    PlanGoal g = {0};
+    T("board: goal", plan_goal_parse("{\"text\":\"Add a filter\",\"in\":[\"ui\",\"export\"],"
+                                     "\"out\":[],\"done\":[\"tests pass\",\"docs\"]}", &g, err,
+                                     sizeof err)
+      && is(board_goal(&g), "◆ Goal  Add a filter\n◆ In    ui · export\n"
+                            "◆ Done  1 tests pass\n        2 docs\n"));
+    plan_goal_free(&g);
+}
+
 static void test_plan_parse(void) {
     char err[300];
     Plan *p = plan_parse(
@@ -6241,6 +6437,22 @@ static void test_ro_tools(void) {
     T("map: the root file beside a large directory", strstr(map, "zroot.txt (") &&
       strstr(map, "(some files not listed: "));
     free(map);
+    char deep[256] = "d";
+    dir_in(wide, "deep");
+    char deepdir[] = "/tmp/fwrodeepXXXXXX";
+    T("mkdtemp", mkdtemp(deepdir) != NULL);
+    for (int i = 0; i < 30; i++) {
+        dir_in(deepdir, deep);
+        snprintf(deep + strlen(deep), sizeof deep - strlen(deep), "/d");
+    }
+    put_in(deepdir, "top.txt", "x\n");
+    map = planner_repo_map(deepdir, 2000);
+    T("map: too deep a directory is said", strstr(map, "top.txt (") &&
+      strstr(map, "(some files not listed: "));
+    free(map);
+    snprintf(p, sizeof p, "rm -rf '%s'", deepdir);   /* our own temp dir */
+    T("rm temp", system(p) == 0);
+
     char *big = tool_list_dir(wide, "a");
     T("ro: a cut directory says so", strstr(big, "directory cut"));
     free(big);
@@ -8419,6 +8631,29 @@ static void test_sched_lane_cap(void) {
     }
 }
 
+static void test_sched_set_lanes(void) {
+    Sc c;
+    for (int i = 0; i < 3; i++) par_cmd[i] = "sleep 30";
+    if (sc_par(&c, 1, three_tasks("", "", "true"), NULL, NULL) && sc_open(&c)) {
+        pid_t pid[LANES_MAX];
+        T("sched: no workers yet", sched_worker_pids(c.s, pid, LANES_MAX) == 0);
+        sched_step(c.s);
+        T("sched: one lane", sc_states(&c, TS_RUNNING, TS_QUEUED, TS_QUEUED)
+          && sched_worker_pids(c.s, pid, LANES_MAX) == 1);
+        sched_set_lanes(c.s, 2);
+        T("sched: lanes raised at once", nseen && seen[nseen - 1].lanes == 2);
+        sched_step(c.s);
+        T("sched: the next task takes the new lane", sc_states(&c, TS_RUNNING, TS_RUNNING, TS_QUEUED)
+          && sched_worker_pids(c.s, pid, LANES_MAX) == 2 && pid[0] > 1 && pid[1] > 1);
+        sched_set_lanes(c.s, 1);
+        T("sched: lowering stops nobody", sc_states(&c, TS_RUNNING, TS_RUNNING, TS_QUEUED)
+          && sched_worker_pids(c.s, pid, 1) == 1);
+        sched_stop(c.s);
+        T("sched: stopped workers are gone", sched_worker_pids(c.s, pid, LANES_MAX) == 0);
+    }
+    sc_par_done(&c);
+}
+
 static void test_sched_planner_lane(void) {
     Sc c;
     for (int i = 0; i < 3; i++) par_cmd[i] = "sleep 30";
@@ -8668,6 +8903,7 @@ static void test_sched(void) {
     test_sched_lanes();
     test_sched_lane_cap();
     test_sched_planner_lane();
+    test_sched_set_lanes();
     test_sched_lane_refs();
     test_sched_engine_busy();
     test_sched_engine_swap();
@@ -8809,6 +9045,7 @@ int main(int argc, char **argv) {
     test_worker_events_read();
     test_ro_tools();
     test_planner();
+    test_board();
     if (sandbox_available()) {
         test_detached();
         test_many_items();

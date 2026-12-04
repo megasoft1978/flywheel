@@ -243,6 +243,59 @@ static bool handle_security(int cfd, const char *last_msg) {
     return true;
 }
 
+static volatile int g_asks;    /* runs the asking worker has had */
+
+static void reply_ask(int cfd, const char *args) {
+    static char a[1024], j[2048];
+    json_esc(args, a, sizeof a);
+    snprintf(j, sizeof j, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"q%d\","
+             "\"type\":\"function\",\"function\":{\"name\":\"ask\",\"arguments\":\"%s\"}}]},"
+             "\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", g_asks, a);
+    send_all(cfd, j, strlen(j));
+    close(cfd);
+}
+
+/* /plan: the planner's four requests, then the workers of its tasks */
+static bool handle_plan(int cfd, const char *body, const char *last_msg) {
+    if (strstr(last_msg, "PLANWORK_ASK")) {    /* two questions, then a long command */
+        int run = g_asks++;
+        if (run == 0)
+            reply_ask(cfd, "{\"kind\":\"choice\",\"text\":\"Which colour?\","
+                           "\"options\":[\"red\",\"blue\"],\"recommended\":0}");
+        else if (run == 1)
+            reply_ask(cfd, "{\"kind\":\"outside_write\",\"path\":\"/etc/x\",\"reason\":\"wants it\"}");
+        else reply(cfd, NULL, "sleep 30", true);
+    } else if (strstr(last_msg, "PLANWORK_B")) {      /* before A: T2 may name T1 */
+        reply(cfd, NULL, "echo b > b.txt", true);
+    } else if (strstr(last_msg, "PLANWORK_A")) {
+        reply(cfd, NULL, "echo a > a.txt", true);
+    } else if (!strstr(body, "PLANFLOW")) {
+        return false;
+    } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANASK")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"paint\","
+              "\"objective\":\"PLANWORK_ASK\",\"files_owned\":[\"c.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f c.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "Now write the plan")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"first file\","
+              "\"objective\":\"PLANWORK_A\",\"files_owned\":[\"a.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f a.txt\",\"risk\":\"low\"},{\"id\":\"T2\","
+              "\"title\":\"second file\",\"objective\":\"PLANWORK_B\",\"files_owned\":[\"b.txt\"],"
+              "\"deps\":[\"T1\"],\"acceptance\":\"test -f b.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "list the open ambiguities")) {
+        reply(cfd, "content", "{\"ambiguities\":[{\"question\":\"Which format?\",\"options\":["
+              "{\"label\":\"plain\",\"detail\":\"one line\"},{\"label\":\"rich\",\"detail\":\"many\"}],"
+              "\"recommended\":1}]}", false);
+    } else if (strstr(last_msg, "Draft the goal of this task:")) {
+        reply(cfd, "content", "{\"text\":\"Add two files\",\"in\":[\"files\"],\"out\":[],"
+              "\"done\":[\"both exist\"]}", false);
+    } else if (strstr(last_msg, "Task from the owner:")) {
+        reply(cfd, "content", "noted", false);
+    } else return false;
+    return true;
+}
+
 /* count the image parts of this request: in the last message and in all of them */
 static bool handle_images(int cfd, const char *body, const char *last_msg) {
     if (strstr(last_msg, "SHOWPATH")) {          /* image paths in model text */
@@ -338,6 +391,7 @@ static void handle_client(int cfd) {
         return;
     }
 
+    if (handle_plan(cfd, body, last_msg)) return;
     if (handle_images(cfd, body, last_msg)) return;
     if (handle_probe(cfd, last_msg)) return;
     if (handle_security(cfd, last_msg)) return;
@@ -1103,7 +1157,7 @@ static void copy_tests(const char *dir, const char *cmd) {
     keys(s, "/clear\r");
     keys(s, "/");
     CHECK(s, "short menu: last command off screen", find_row(s, "/quit") < 0);
-    for (int i = 0; i < 11; i++) keys(s, "\033[B");
+    for (int i = 0; i < 13; i++) keys(s, "\033[B");
     int quit = find_row(s, "/quit");
     CHECK(s, "short menu: arrows reach /quit", quit >= 0 && find_row(s, "\xe2\x96\xb8 /quit") == quit);
     CHECK(s, "short menu: first command scrolled away", find_row(s, "write .flywheel.md") < 0);
@@ -1118,7 +1172,7 @@ static void copy_tests(const char *dir, const char *cmd) {
     keys(s, "/mouse\r");
     keys(s, "/clear\r");
     keys(s, "/");
-    for (int i = 0; i < 10; i++) keys(s, "\033[B");
+    for (int i = 0; i < 12; i++) keys(s, "\033[B");
     int row = find_row(s, "/exit");
     CHECK(s, "short menu: /exit visible", row >= 0);
     char click[32];
@@ -2248,6 +2302,215 @@ static void startup_tests(const char *dir, const char *fw) {
     mica_session_destroy(s);
 }
 
+/* the plan view of a fresh /plan: goal accepted, the question answered in the
+   owner's words */
+static void plan_to_view(MicaSession *s) {
+    type_str(s, "/plan PLANFLOW add two files");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "plan: goal shown", wait_for_text(s, "esc cancel", 8000));
+    pump(s, 150);
+    CHECK(s, "plan: goal and its keys", find_row(s, "\xe2\x97\x86 Goal  Add two files") >= 0 &&
+          find_row(s, "enter accept \xc2\xb7 e edit \xc2\xb7 r redraft \xc2\xb7 esc cancel") >= 0);
+    keys(s, "\r");
+    CHECK(s, "plan: question", wait_for_text(s, "1 of 1", 5000));
+    pump(s, 150);
+    CHECK(s, "plan: options and the free one", find_row(s, "Which format?") >= 0 &&
+          find_row(s, "plain  (Recommended)") >= 0 && find_row(s, "Other\xe2\x80\xa6 type your answer") >= 0);
+    pump(s, 700);
+    keys(s, "3");
+    keys(s, "tabbed");
+    CHECK(s, "plan: typed answer shown", find_row(s, "tabbed") >= 0);
+    keys(s, "\r");
+    CHECK(s, "plan: the view", wait_for_text(s, "enter start", 8000));
+    pump(s, 200);
+}
+
+static void plan_repo(char *dir) {
+    char sh[1600];
+    assert(mkdtemp(dir) != NULL);
+    snprintf(sh, sizeof sh, "cd '%s' && git init -q && git config user.name t && "
+             "git config user.email t@t.invalid && git config commit.gpgsign false && "
+             "echo '# plan test' > .flywheel.md && git add -A && git commit -qm start", dir);
+    assert(system(sh) == 0);
+}
+
+/* typing never answers a plan's dialog, a running plan is not replaced, and a
+   /plan of several lines is still the command */
+static void plan_guard_tests(const char *cmd) {
+    if (system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1")) {
+        printf("SKIP plan guard TUI checks: no working sandbox here\n");
+        return;
+    }
+    char dir[] = "/tmp/fwplang-XXXXXX", sh[1600];
+    plan_repo(dir);
+    g_asks = 0;
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "guard: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+
+    type_str(s, "/plan PLANFLOW PLANASK");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_SHIFT);
+    type_str(s, "paint it all");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "guard: a /plan of two lines plans", wait_for_text(s, "esc cancel", 8000));
+    pump(s, 150);
+    CHECK(s, "guard: both lines shown", find_row(s, "/plan PLANFLOW PLANASK") >= 0 &&
+          find_row(s, "paint it all") >= 0);
+    keys(s, "\r");
+    CHECK(s, "guard: planner question", wait_for_text(s, "1 of 1", 5000));
+    keys(s, "1\rs2\r");
+    CHECK(s, "guard: typing does not answer the planner", find_row(s, "1 of 1") >= 0 &&
+          find_row(s, "Which format? \xe2\x86\x92") < 0);
+    pump(s, 700);
+    keys(s, "1");
+    CHECK(s, "guard: a key after the quiet moment does",
+          wait_for_text(s, "Which format? \xe2\x86\x92 plain", 5000));
+    CHECK(s, "guard: the view", wait_for_text(s, "enter start", 8000));
+    keys(s, "\r");
+    CHECK(s, "guard: approval", wait_for_text(s, "Start with these commands?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+
+    CHECK(s, "guard: the worker asks", wait_for_text(s, "T1 asks a question", 20000));
+    pump(s, 300);
+    keys(s, "a2\r");        /* one burst: "a" opens it, the rest was typed on */
+    CHECK(s, "guard: typing does not answer a worker",
+          find_row(s, "Which colour?") >= 0 && find_row(s, "T1 \xe2\x86\x90") < 0);
+    pump(s, 700);
+    keys(s, "2");
+    CHECK(s, "guard: answered", wait_for_text(s, "T1 \xe2\x86\x90 blue", 3000));
+
+    CHECK(s, "guard: it asks to write outside", wait_for_text(s, "T1 asks a question", 20000));
+    pump(s, 300);
+    keys(s, "a");
+    CHECK(s, "guard: outside write, Refuse selected",
+          wait_for_text(s, "do it by hand, or refuse", 3000) && find_row(s, "\xe2\x96\xb8 2. Refuse") >= 0);
+    keys(s, "1");
+    CHECK(s, "guard: an early key does not answer it",
+          find_row(s, "do it by hand, or refuse") >= 0 && find_row(s, "T1 \xe2\x86\x90 The owner") < 0);
+    pump(s, 700);
+    keys(s, "\r");
+    CHECK(s, "guard: refused", wait_for_text(s, "T1 \xe2\x86\x90 Refused", 3000));
+
+    for (int i = 0; i < 200 && g_asks < 3; i++) pump(s, 100);
+    CHECK(s, "guard: the worker runs again", g_asks >= 3);
+    pump(s, 300);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "guard: Esc stops it", wait_for_text(s, "paused", 8000));
+    pump(s, 300);
+
+    plan_to_view(s);        /* a second draft, while the first run is stopped */
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 400);
+    keys(s, "a");
+    CHECK(s, "guard: continue offered", wait_for_text(s, "Go on?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    pump(s, 500);
+    keys(s, "/plan\r");
+    CHECK(s, "guard: the draft opens", wait_for_text(s, "enter start", 3000));
+    keys(s, "\r");
+    CHECK(s, "guard: a running plan is not replaced",
+          wait_for_text(s, "a plan is running: Esc stops it first", 3000) &&
+          find_row(s, "Start with these commands?") < 0);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 400);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 500);
+    keys(s, "/exit\r");
+    CHECK(s, "guard: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
+static void plan_tests(const char *cmd) {
+    char dir[] = "/tmp/fwplan-XXXXXX", sh[1600];
+    plan_repo(dir);
+
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "plan: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    plan_to_view(s);
+    CHECK(s, "plan: answer recorded", find_row(s, "Which format? \xe2\x86\x92 tabbed") >= 0);
+    CHECK(s, "plan: graph", find_row(s, "\xe2\x97\x86 Plan  2 tasks \xc2\xb7 1 slot") >= 0 &&
+          find_row(s, "longest chain: T1 T2") >= 0);
+    CHECK(s, "plan: strip before the start", find_row(s, "0/2") >= 0);
+    keys(s, "g");
+    CHECK(s, "plan: list view", find_row(s, "after T1") >= 0 && find_row(s, "g graph") >= 0);
+    keys(s, "x");
+    CHECK(s, "plan: drop asks which", wait_for_text(s, "Which task?", 3000));
+    keys(s, "T9\r");
+    CHECK(s, "plan: no such task", wait_for_text(s, "not dropped: there is no such task", 3000));
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "plan: Esc keeps the draft", wait_for_text(s, "draft kept: /plan opens it again", 3000));
+    pump(s, 200);
+    keys(s, "/lanes 2\r");
+    CHECK(s, "plan: lanes set", wait_for_text(s, "lanes: 2", 3000));
+    keys(s, "/lanes 9\r");
+    CHECK(s, "plan: lanes bounded", wait_for_text(s, "lanes must be 1 to 4", 3000));
+    keys(s, "/lanes 1\r");
+    keys(s, "/plan\r");
+    CHECK(s, "plan: /plan reopens the draft", wait_for_text(s, "enter start", 3000));
+
+    if (system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1")) {
+        printf("SKIP plan run TUI checks: no working sandbox here\n");
+    } else {
+        keys(s, "\r");
+        CHECK(s, "plan: approval", wait_for_text(s, "Start with these commands?", 3000));
+        pump(s, 150);
+        CHECK(s, "plan: approval shows the commands", find_row(s, "gate: true") >= 0 &&
+              find_row(s, "test -f a.txt") >= 0 && find_row(s, "test -f b.txt") >= 0);
+        CHECK(s, "plan: approval says what it does not cover",
+              find_row(s, "Approval covers this command text only") >= 0 &&
+              find_row(s, "No network comes with this approval") >= 0);
+        CHECK(s, "plan: No selected", find_row(s, "\xe2\x96\xb8 2. No, back to the plan") >= 0);
+        pump(s, 600);
+        keys(s, "n");
+        CHECK(s, "plan: No goes back to the plan", wait_for_text(s, "enter start", 3000) &&
+              find_row(s, "plan started") < 0);
+        keys(s, "\r");
+        CHECK(s, "plan: approval again", wait_for_text(s, "Start with these commands?", 3000));
+        pump(s, 700);
+        keys(s, "y");
+        CHECK(s, "plan: started", wait_for_text(s, "plan started on branch", 8000));
+        CHECK(s, "plan: runs to the end", wait_for_text(s, "plan done: 2 tasks on branch", 40000));
+        pump(s, 300);
+        CHECK(s, "plan: strip all done", find_row(s, "2/2") >= 0);
+        keys(s, " ");
+        CHECK(s, "plan: space opens the light list",
+              find_row(s, "\xe2\x96\xb0\xe2\x96\xb0\xe2\x96\xb0 2/2") >= 0);
+        keys(s, " ");
+        CHECK(s, "plan: space closes it", find_row(s, "\xe2\x96\xb0\xe2\x96\xb0\xe2\x96\xb0 2/2") < 0);
+        CHECK(s, "plan: the project's checkout is untouched", !made(dir, "a.txt") && !made(dir, "b.txt"));
+    }
+    keys(s, "/exit\r");
+    CHECK(s, "plan: exit", wait_for_exit(s, 5000));
+    mica_session_destroy(s);
+
+    char loose[2200];
+    snprintf(loose, sizeof loose, "%s --unsafe", cmd);
+    s = mica_session_create(dir, loose, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "plan unsafe: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    plan_to_view(s);
+    keys(s, "\r");
+    CHECK(s, "plan unsafe: never started",
+          wait_for_text(s, "not started: a plan never runs under --unsafe", 3000) &&
+          find_row(s, "Start with these commands?") < 0);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 300);
+    keys(s, "/exit\r");
+    CHECK(s, "plan unsafe: exit", wait_for_exit(s, 5000));
+    mica_session_destroy(s);
+
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     const char *fw_bin = (argc > 1) ? argv[1] : "./flywheel";
@@ -2620,6 +2883,8 @@ int main(int argc, char **argv) {
     signal_tests(testdir, cmd);
     sandbox_tests(testdir, cmd);
     branch_tests(testdir, cmd);
+    plan_tests(cmd);
+    plan_guard_tests(cmd);
     startup_tests(testdir, abs_fw);
     stop_mock_server(srv_th);
 

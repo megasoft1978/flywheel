@@ -59,6 +59,20 @@ Options: `-C DIR` working directory, `-m MODEL`, `-e URL` endpoint, `--unsafe`, 
 name) or URL, or paste the clipboard's with `^V` or `/paste`; click one to preview it
 ([details](docs/advanced.md#images)).
 
+### Plans
+
+In an interactive session, `/plan <what you want done>` splits a task into several. You confirm the
+goal, answer the planner's questions and read the plan (`g` list or graph, `e` edit, `x` drop a
+task, `esc` keep the draft). `enter` shows every command the plan will run; nothing starts before you
+approve them. Approval covers that command text, not the scripts or tests it invokes. A plan needs
+the sandbox (macOS) and never runs under `--unsafe`. Tasks run on their own branch, which you merge
+yourself.
+
+While it runs, a strip at the bottom shows one icon per task and you can keep chatting. `space` (empty
+input) lists the tasks, `a` answers a worker's question, `@T2 text` sends a message to task T2, `esc`
+stops, `/lanes 1-4` sets how many tasks run at once. There is no review screen yet: a task marked
+risky waits for review, so its plan does not finish.
+
 ## Safety
 
 > [!WARNING]

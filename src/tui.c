@@ -60,6 +60,8 @@ static void handle_key(unsigned char ch, bool busy);
 static void drain_queue(void);
 static void tui_pump(void);
 static void preview_image(const ImagePart *p);
+static void chat_request(bool begin, void *ud);
+static void chat_first(void *ud);
 static char *HIST[MAXHIST];
 static int hist_n, hpos = -1;
 
@@ -93,6 +95,27 @@ static bool qheld;                /* one was not sent: the rest wait for the use
 static Images pending;            /* attached, waiting for the next message */
 static bool want_exit;
 
+/* /plan and the plan being run (design/orchestration.md 3, 4, 7) */
+static struct {
+    Run *draft_run; Plan *draft;       /* a plan that waits for the owner's start */
+    bool viewing;                      /* its view is open */
+    Run *run; Sched *sched;            /* the one being run */
+    Run *planning;                     /* planner_run is on it */
+    int drafts;                        /* goal drafts shown so far */
+    SchedStatus st;
+    SchedEngine engine; bool has_engine;
+    char ids[PLAN_MAX_TASKS][8]; int n;
+    int seen[PLAN_MAX_TASKS];          /* the state last reported, plus 1 */
+    double tps[PLAN_MAX_TASKS];        /* of each task's last turn */
+    unsigned long long asked, belled;  /* questions shown, needs rung for */
+    bool belled_paused, told_paused, told_done;
+    bool light;                        /* the light list is open */
+    bool stepping, dirty, answer_next;
+    char doing[80];                    /* the scheduler's step now running */
+    char note[200];                    /* a warning that stays: the preflight */
+    double next;
+} orch;
+
 static const struct { const char *cmd, *desc; } SLASH[] = {
     {"/init",   "write .flywheel.md project notes + check engine"},
     {"/clear",  "clear conversation and screen"},
@@ -104,6 +127,8 @@ static const struct { const char *cmd, *desc; } SLASH[] = {
     {"/copy",   "copy the last reply to the clipboard"},
     {"/mouse",  "mouse on/off (off: select text natively)"},
     {"/help",   "keys, mouse, and commands"},
+    {"/plan",   "plan a task and run it (/plan GOAL)"},
+    {"/lanes",  "tasks run at once, 1-4 (/lanes N)"},
     {"/exit",   "quit flywheel"},
     {"/quit",   "quit flywheel"},
     {NULL, NULL}
@@ -157,9 +182,12 @@ typedef struct {
     bool approval;            /* every option but the last one grants something */
     int body_scroll, body_vis, body_total, body_w;
     int body_seen;            /* body lines 0..body_seen-1 have been on screen */
+    const char *footer;       /* the bottom line, in place of the menu's own */
 } Modal;
 
 static Modal *active_modal = NULL;
+/* a choice of keys is awaited: this stands in the input box, whose text stays */
+static const char *key_hint = NULL;
 
 static int menu_sel = 0;
 static bool menu_dismissed = false;
@@ -384,13 +412,20 @@ static void modes_off(void) {
    async-signal-safe calls (proc_listchildpids is a bare system call). */
 static void on_fatal(int sig) {
     if (getpid() == tui_pid) {   /* not a forked child that has not exec'd yet */
+        /* workers sweep their own commands on SIGINT: not to be killed outright */
+        pid_t worker[LANES_MAX];
+        int workers = orch.sched ? sched_worker_pids(orch.sched, worker, LANES_MAX) : 0;
+        for (int i = 0; i < workers; i++) kill(worker[i], SIGINT);
 #ifdef __APPLE__
         if (sig == SIGTERM || sig == SIGHUP) {
             /* each tool command leads its own group, so it would outlive us */
             pid_t kid[64] = {0};
             proc_listchildpids(tui_pid, kid, sizeof kid);
-            for (size_t i = 0; i < sizeof kid / sizeof *kid; i++)
-                if (kid[i] > 1 && getpgid(kid[i]) == kid[i]) killpg(kid[i], SIGKILL);
+            for (size_t i = 0; i < sizeof kid / sizeof *kid; i++) {
+                bool is_worker = false;
+                for (int w = 0; w < workers; w++) is_worker = is_worker || kid[i] == worker[w];
+                if (!is_worker && kid[i] > 1 && getpgid(kid[i]) == kid[i]) killpg(kid[i], SIGKILL);
+            }
         }
 #endif
         /* In the background the terminal is someone else's by now. An error
@@ -472,7 +507,7 @@ static int layout_input(VLine *vlines, int maxv, int inner_w, int *cur_vl, int *
 }
 
 static int menu_matches(const char **out, int max) {
-    if (active_modal || menu_dismissed || ilen <= 0 || inbuf[0] != '/') return 0;
+    if (active_modal || key_hint || menu_dismissed || ilen <= 0 || inbuf[0] != '/') return 0;
     if (strchr(inbuf, ' ') || strchr(inbuf, '\n')) return 0;
     char prefix[64] = {0};
     for (int i = 0; i < ilen && i < 60; i++) { prefix[i] = inbuf[i]; prefix[i + 1] = 0; }
@@ -1403,6 +1438,56 @@ static void draw_titled_top(const char *title, int box_w) {
     fputs("╮" RESET, stdout);
 }
 
+/* ---------- the plan's lines around the input box ---------- */
+
+/* the plan the strip is about, NULL: none on screen */
+static const Plan *shown_plan(void) {
+    if (orch.viewing) return orch.draft;
+    return orch.sched ? sched_plan(orch.sched) : NULL;
+}
+
+static char *plan_strip(const Plan *p) {
+    double tps = 0;
+    for (int i = 0; i < p->n; i++)
+        if (p->t[i].state == TS_RUNNING) tps += orch.tps[i];
+    bool run = !orch.viewing;
+    const char *word = !run ? "ready"
+                     : orch.st == SCHED_PAUSED ? "paused"
+                     : orch.st == SCHED_DONE ? "done" : NULL;
+    const char *lead = run && !word && ((orch.has_engine && orch.engine.busy) || orch.stepping)
+                     ? SPIN_FRAMES[(int)(mono_now() * 10) % 10] : "●";
+    return board_strip(p, run && orch.has_engine ? &orch.engine : NULL, tps, lead, word, cols - 1);
+}
+
+/* the second line: what needs the owner, else what the parent is doing */
+static char *plan_second(const Plan *p, bool *needs) {
+    *needs = false;
+    if (orch.viewing || !orch.sched) return str_dup("");
+    if (orch.stepping && working) {      /* the chat's Esc reaches the step too */
+        char b[300];
+        snprintf(b, sizeof b, "Esc also stops the plan · step: %s",
+                 *orch.doing ? orch.doing : "scheduling");
+        *needs = true;
+        return board_clip(b, cols - 1);
+    }
+    char *s = board_needs(p, sched_why(orch.sched), cols - 1);
+    if (*s) { *needs = true; return s; }
+    free(s);
+    if (orch.stepping && *orch.doing) return board_clip(orch.doing, cols - 1);
+    if (*orch.note) { *needs = true; return board_clip(orch.note, cols - 1); }
+    return board_idle(orch.has_engine && orch.st != SCHED_DONE ? &orch.engine : NULL, cols - 1);
+}
+
+/* lines of s (each ending in \n) from row r down; returns the row after */
+static int draw_lines(int r, const char *s, const char *color) {
+    for (const char *e; *s; s = *e ? e + 1 : e, r++) {
+        e = strchr(s, '\n');
+        if (!e) e = s + strlen(s);
+        printf("\033[%d;1H" CLR_LINE "\033[?7l%s%.*s" RESET "\033[?7h", r, color, (int)(e - s), s);
+    }
+    return r;
+}
+
 static void render_screen(void) {
     get_size();
     int box_w = cols - 2;
@@ -1416,6 +1501,10 @@ static void render_screen(void) {
     int mc = 0, ch = 0, chips = 0;
     VBuf mb = {0};
     int modal_blank = 0;
+    VBuf hb = {0};                 /* the key hint, wrapped */
+    char *strip = NULL, *second = NULL, *light = NULL;
+    int light_n = 0;
+    bool needs = false, bar = true;
 
     if (active_modal) {
         Modal *m = active_modal;
@@ -1441,20 +1530,39 @@ static void render_screen(void) {
         if (fits && m->body_scroll <= m->body_seen && m->body_scroll + vis_b > m->body_seen)
             m->body_seen = m->body_scroll + vis_b;
     } else {
-        nv = layout_input(vl, MAX_VLINES, inner_w, &cur_vl, &cur_col);
-        vis = nv > 4 ? 4 : nv;
-        if (cur_vl >= vis) vstart = cur_vl - vis + 1;
-        if (vstart + vis > nv) vstart = nv - vis;
-        if (vstart < 0) vstart = 0;
+        if (key_hint) {
+            wrap_modal_body(&hb, key_hint, inner_w - 2);
+            vis = hb.n > 4 ? 4 : hb.n;
+        } else {
+            nv = layout_input(vl, MAX_VLINES, inner_w, &cur_vl, &cur_col);
+            vis = nv > 4 ? 4 : nv;
+            if (cur_vl >= vis) vstart = cur_vl - vis + 1;
+            if (vstart + vis > nv) vstart = nv - vis;
+            if (vstart < 0) vstart = 0;
+        }
         mc = menu_count();
         chips = pending.n > CHIP_ROWS ? CHIP_ROWS : pending.n;
-        ch = vis + 2 + mc + 1 + chips;
+        const Plan *plan = shown_plan();
+        if (plan) {   /* the strip stands for the idle status bar */
+            strip = plan_strip(plan);
+            second = plan_second(plan, &needs);
+            bar = working || notice[0] || !sandbox_on();
+        }
+        int below = bar + (strip != NULL) + (second && *second);
+        if (plan && orch.light && !key_hint) {
+            int room = rows - (vis + 2 + below + chips) - 3;
+            if (room > 12) room = 12;
+            if (room >= 2) light = board_light(plan, g_stat.proj_name, cols - 1, room);
+            for (const char *s = light; s && *s; s++) light_n += *s == '\n';
+            below += light_n;
+        }
+        ch = vis + 2 + mc + below + chips;
         if (ch > rows - 2) {      /* short window: show what fits */
             mc -= ch - (rows - 2);
             if (mc < 0) mc = 0;
-            int room = rows - 2 - (vis + 3 + mc);
+            int room = rows - 2 - (vis + 2 + below + mc);
             if (chips > room) chips = room > 0 ? room : 0;
-            ch = vis + 3 + mc + chips;
+            ch = vis + 2 + below + mc + chips;
         }
         /* the selection runs over every match; the visible rows follow it */
         int total = menu_count();
@@ -1558,12 +1666,16 @@ static void render_screen(void) {
         }
         if (m->approval && paste_suspect)
             snprintf(line, sizeof line, " paste interrupted: Esc to deny");
+        if (m->footer)
+            snprintf(line, sizeof line, " %s%s", m->footer,
+                     m->body_total > m->body_vis ? " · PgUp/PgDn" : "");
         printf("\033[%d;1H" CLR_LINE, rows);
         int used = draw_sandbox_badge();
         printf(DIM "%.*s" RESET, fit_bytes(line, cols - 1 - used), line);
         /* Hide cursor on modal menu (or park at selected row) */
         printf("\033[%d;3H", m->opt_row_start + m->sel + 1);
     } else {
+        if (light) r = draw_lines(r, light, "");
         /* Pending images above the input box; the last row counts what is left */
         if (chips) {
             chip_top = r - 1;
@@ -1586,6 +1698,11 @@ static void render_screen(void) {
         /* Input text lines */
         int input_top_row = r;
         for (int li = 0; li < vis; li++, r++) {
+            if (key_hint) {
+                printf("\033[%d;1H" CLR_LINE DIM "│" RESET " " CYAN "%s" RESET "\033[%d;%dH" DIM "│" RESET,
+                       r, hb.v[li].s, r, cols);
+                continue;
+            }
             VLine *l = &vl[vstart + li];
             printf("\033[%d;1H" CLR_LINE DIM "│" RESET, r);
             if (vstart + li == 0) {
@@ -1622,12 +1739,18 @@ static void render_screen(void) {
             }
         }
 
-        /* Status line at bottom row */
-        draw_status_bar();
+        /* the plan's strip, then the status line at the bottom row */
+        if (strip) {
+            printf("\033[%d;1H" CLR_LINE "\033[?7l%s\033[?7h", r++, strip);
+            if (second && *second)
+                printf("\033[%d;1H" CLR_LINE "\033[?7l%s%s" RESET "\033[?7h", r++,
+                       needs ? YELLOW : DIM, second);
+        }
+        if (bar) draw_status_bar();
 
         /* Cursor at exact cell inside input box: │(1) ›(2) ' '(3) text(4..) */
         int crow = input_top_row + (cur_vl - vstart);
-        int ccol = cur_col + 4;
+        int ccol = key_hint ? 3 : cur_col + 4;
         if (ccol > cols - 1) ccol = cols - 1;
         printf("\033[%d;%dH", crow, ccol);
     }
@@ -1635,6 +1758,10 @@ static void render_screen(void) {
     end_sync();
     vb_free(&vb);
     vb_free(&mb);
+    vb_free(&hb);
+    free(strip);
+    free(second);
+    free(light);
 }
 
 static void set_status(const char *s) { clean_line(status, sizeof status, s); }
@@ -2330,7 +2457,8 @@ void tui_run_task(const char *prompt) {
 
     Ui ui = {.emit_text = ui_text, .emit_think = ui_think, .emit_tool = ui_tool,
              .emit_out = ui_out, .emit_status = ui_status, .emit_event = ui_event,
-             .emit_stats = ui_stats, .approve_cmd = ui_approve, .interactive = true};
+             .emit_stats = ui_stats, .approve_cmd = ui_approve, .interactive = true,
+             .emit_request = chat_request, .emit_first = chat_first};
     char sum[256];
     g_abort = 0;
     working = true;
@@ -2399,6 +2527,954 @@ static void effort_note(void) {
     char b[300];
     snprintf(b, sizeof b, "  effort %s is not allowed by %s: using %s", g_cfg.effort, p->name, p->def_effort);
     push_raw(b);
+}
+
+/* ---------- /plan: dialogs (design/orchestration.md 3 and 7) ---------- */
+
+enum { K_ESC = 27, K_UP = 256, K_DOWN, K_PGUP, K_PGDN };
+
+/* one key for a plan dialog, 0 if none yet. Pasted bytes are never keys */
+static int dialog_key(void) {
+    if (g_resized) { g_resized = 0; render_screen(); }
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(0, &rf);
+    struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
+    unsigned char ch, eb[32];
+    if (select(1, &rf, NULL, NULL, &tv) <= 0) { paste_tick(); return 0; }
+    if (read(0, &ch, 1) != 1) return 0;
+    if (pasting) { paste_feed(ch); return 0; }
+    notice[0] = 0;
+    if (ch == 3) { paste_suspect = false; return K_ESC; }
+    if (ch == '\n') return '\r';
+    if (ch != 27) return ch;
+    int en = read_esc_seq(eb, sizeof eb);
+    if (en == 1) { paste_suspect = false; return K_ESC; }
+    if (en >= 6 && !memcmp(eb, "\033[200~", 6)) {
+        paste_begin(true);
+        set_notice("pastes are not taken here");
+        render_screen();
+    } else if (en >= 6 && !memcmp(eb, PASTE_END, 6)) paste_suspect = false;
+    else if (en >= 4 && eb[1] == '[' && eb[2] == '<') {
+        int btn = atoi((const char *)eb + 3);
+        if (btn == 64 || btn == 65) return btn == 64 ? K_PGUP : K_PGDN;
+    } else if (eb[1] == '[' || eb[1] == 'O') {
+        char k = (char)eb[en - 1];
+        if (k == 'A') return K_UP;
+        if (k == 'B') return K_DOWN;
+        if (k == '~' && en >= 3 && eb[2] == '5') return K_PGUP;
+        if (k == '~' && en >= 3 && eb[2] == '6') return K_PGDN;
+    }
+    return 0;
+}
+
+/* waits under the transcript for one of keys ('\r' is Enter); K_ESC on Esc */
+static int key_prompt(const char *hint, const char *keys) {
+    tui_pump();      /* what was typed before the question is not its answer */
+    key_hint = hint;
+    scroll_off = 0;
+    render_screen();
+    int k;
+    for (;;) {
+        k = dialog_key();
+        if (k == K_ESC || (k > 0 && k < 128 && strchr(keys, k))) break;
+        if (k == K_PGUP || k == K_PGDN) {
+            scroll_off += k == K_PGUP ? 8 : -8;
+            render_screen();
+        } else if (k == 15) toggle_tool(-1);
+    }
+    key_hint = NULL;
+    render_screen();
+    return k;
+}
+
+/* model text on one line: it cannot pose as another option */
+static void cat_line(MdBuf *m, const char *s) {
+    char *c = clean_text(s ? s : "", false, true);
+    for (char *p = c; p && *p; p++)
+        if (*p == '\n' || *p == '\t') *p = ' ';
+    md_cat(m, c ? c : "");
+    free(c);
+}
+
+/* the owner's own words under question; false on Esc. Enter wants some text */
+static bool text_dialog(const char *title, const char *question, char *out, size_t cap) {
+    size_t n = 0;
+    out[0] = 0;
+    Modal m = {.title = title, .prompt = "", .opt_row_start = -1,
+               .footer = "type · Enter send · Esc back"};
+    bool ok = false;
+    for (;;) {
+        MdBuf body = {0};
+        cat_line(&body, question);
+        md_cat(&body, "\n\n› ");
+        cat_line(&body, out);
+        md_cat(&body, "▏");
+        m.body = body.b;
+        active_modal = &m;
+        render_screen();             /* the first one sets the width, and the top */
+        m.body_scroll = 1 << 20;     /* the end, where the typing is */
+        render_screen();
+        int k;
+        while (!(k = dialog_key())) { }
+        free(body.b);
+        if (k == K_ESC) break;
+        if (k == '\r' && n) { ok = true; break; }
+        if ((k == 127 || k == 8) && n) {
+            n = (size_t)utf8_prev(out, (int)n);
+            out[n] = 0;
+        } else if (k >= 32 && k < 256 && k != 127 && n + 1 < cap) {
+            out[n++] = (char)k;
+            out[n] = 0;
+        }
+    }
+    active_modal = NULL;
+    render_screen();
+    return ok;
+}
+
+#define ASK_CANCEL (-1)
+#define ASK_SKIP   (-2)
+
+/* dialog_key for a question that typing must not answer: Enter, a digit and s
+   count only after MODAL_GUARD_S without input, and not after an interrupted
+   paste */
+static int question_key(double *since) {
+    bool was_pasting = pasting;
+    int k = dialog_key();
+    if (was_pasting || pasting) { *since = mono_now(); return 0; }
+    if (!k) return 0;
+    bool guard = mono_now() - *since < MODAL_GUARD_S;
+    if (guard) *since = mono_now();
+    bool answers = k == '\r' || k == 's' || (k >= '0' && k <= '9');
+    return answers && (guard || paste_suspect) ? 0 : k;
+}
+
+/* n options (at most 4; detail may be NULL) and the owner's own words as one
+   more. Returns the option, n for those words (then in text), or ASK_* */
+static int question_dialog(const char *title, const char *question, const char *const *label,
+                           const char *const *detail, int n, int rec, bool skip,
+                           char *text, size_t cap) {
+    int sel = rec >= 0 && rec < n ? rec : 0, result = ASK_CANCEL;
+    Modal m = {.title = title, .prompt = "", .opt_row_start = -1,
+               .footer = skip ? "↑↓ · Enter · s let the planner decide · Esc cancel"
+                              : "↑↓ · Enter · Esc later"};
+    double since = 0;
+    bool opened = false;
+    for (;;) {
+        MdBuf body = {0};
+        cat_line(&body, question);
+        md_cat(&body, "\n\n");
+        size_t at = 0;
+        for (int i = 0; i <= n; i++) {
+            if (i == sel) at = body.n;
+            char head[24];
+            snprintf(head, sizeof head, "%s %d. ", i == sel ? "›" : " ", i + 1);
+            md_cat(&body, head);
+            if (i == n) md_cat(&body, "Other… type your answer");
+            else {
+                cat_line(&body, label[i]);
+                if (i == rec) md_cat(&body, "  (Recommended)");
+                if (detail && detail[i] && *detail[i]) {
+                    md_cat(&body, "\n     ");
+                    cat_line(&body, detail[i]);
+                }
+            }
+            if (i < n) md_cat(&body, "\n");
+        }
+        m.body = body.b;
+        active_modal = &m;
+        render_screen();
+        /* keep the selected option on screen */
+        char *upto = str_ndup(body.b, at);
+        VBuf before = {0};
+        wrap_modal_body(&before, upto, m.body_w);
+        int line = before.n, was = m.body_scroll;
+        vb_free(&before);
+        free(upto);
+        if (line < m.body_scroll) m.body_scroll = line;
+        if (line + 2 > m.body_scroll + m.body_vis) m.body_scroll = line + 2 - m.body_vis;
+        if (m.body_scroll != was) render_screen();
+        if (!opened) {          /* what was typed before it is not its answer */
+            drain_typeahead();
+            since = mono_now();
+            opened = true;
+        }
+        int k;
+        while (!(k = question_key(&since))) { }
+        if (k == K_PGUP || k == K_PGDN) {   /* read on without moving the choice */
+            int page = m.body_vis > 0 ? m.body_vis : 1;
+            m.body_scroll += k == K_PGUP ? -page : page;
+            render_screen();
+            while ((k = question_key(&since)) == 0 || k == K_PGUP || k == K_PGDN) {
+                if (!k) continue;
+                m.body_scroll += k == K_PGUP ? -page : page;
+                render_screen();
+            }
+        }
+        free(body.b);
+        m.body = NULL;
+        int pick = -1;
+        if (k == K_ESC) break;
+        if (k == 's' && skip) { result = ASK_SKIP; break; }
+        if (k == K_UP) sel = sel > 0 ? sel - 1 : n;
+        else if (k == K_DOWN) sel = sel < n ? sel + 1 : 0;
+        else if (k == '\r') pick = sel;
+        else if (k >= '1' && k <= '1' + n) pick = sel = k - '1';
+        if (pick < 0) continue;
+        if (pick < n) { result = pick; break; }
+        if (text_dialog(title, question, text, cap)) { result = n; break; }
+        since = mono_now();
+    }
+    active_modal = NULL;
+    render_screen();
+    return result;
+}
+
+/* a block of the transcript; item >= 0 replaces that one. Returns its index */
+static int show_block(int item, char *text) {
+    size_t n = text ? strlen(text) : 0;
+    while (n && text[n - 1] == '\n') text[--n] = 0;
+    TItem *it;
+    if (item >= 0 && item < nitems && items[item].kind == T_RAW) {
+        it = &items[item];
+        it->len = 0;
+        if (it->text) it->text[0] = 0;
+    } else it = item_new(T_RAW);
+    item_append(it, text ? text : "");
+    free(text);
+    scroll_off = 0;
+    render_screen();
+    return (int)(it - items);
+}
+
+/* a line of ours with a foreign part: fmt has one %s for it */
+static void push_with(const char *fmt, const char *foreign) {
+    char safe[600], b[900];
+    clean_line(safe, sizeof safe, foreign ? foreign : "");
+    snprintf(b, sizeof b, fmt, safe);
+    push_raw(b);
+}
+
+/* the owner edits text in a file of the run's directory; NULL: not edited */
+static char *edit_text(const char *dir, const char *name, const char *text) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path) return NULL;
+    unlink(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return NULL;
+    size_t len = strlen(text);
+    bool wrote = write(fd, text, len) == (ssize_t)len;
+    if (close(fd) || !wrote) { unlink(path); return NULL; }
+
+    const char *ed = getenv("VISUAL");
+    if (!ed || !*ed) ed = getenv("EDITOR");
+    if (!ed || !*ed) ed = "vi";
+    char script[1100];
+    snprintf(script, sizeof script, "%.1000s \"$1\"", ed);
+    term_raw(false);
+    printf("\033[r\033[%d;1H\n", rows);
+    fflush(stdout);
+    struct sigaction ign = {0}, was_int, was_quit;
+    ign.sa_handler = SIG_IGN;   /* ^C belongs to the editor */
+    sigaction(SIGINT, &ign, &was_int);
+    sigaction(SIGQUIT, &ign, &was_quit);
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        execl("/bin/sh", "sh", "-c", script, "sh", path, (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    pid_t got = -1;
+    if (pid > 0)
+        while ((got = waitpid(pid, &st, 0)) < 0 && errno == EINTR) { }
+    sigaction(SIGINT, &was_int, NULL);
+    sigaction(SIGQUIT, &was_quit, NULL);
+    term_raw(true);
+    g_abort = 0;
+    char *out = got == pid && pid > 0 && WIFEXITED(st) && !WEXITSTATUS(st) ? read_file(path) : NULL;
+    unlink(path);
+    if (!out) push_raw(YELLOW "  the editor failed: nothing changed" RESET);
+    render_screen();
+    return out;
+}
+
+/* json in the owner's editor, indented */
+static char *edit_json(const char *dir, const char *name, const char *json) {
+    cJSON *doc = json ? cJSON_Parse(json) : NULL;
+    char *nice = doc ? cJSON_Print(doc) : NULL;
+    cJSON_Delete(doc);
+    char *out = nice ? edit_text(dir, name, nice) : NULL;
+    free(nice);
+    return out;
+}
+
+/* ---------- /plan: the planner ---------- */
+
+static char plan_phase[48];
+
+static void plan_status(const char *what, void *ud) {
+    (void)ud;
+    clean_line(plan_phase, sizeof plan_phase, what);
+    g_stat.phase = plan_phase;
+    render_screen();
+}
+
+static void plan_tool(const char *name, const char *detail, void *ud) {
+    (void)ud;
+    think_close();
+    char n[40], d[400], b[500];
+    snprintf(b, sizeof b, DIM "  %s %s" RESET, clean_line(n, sizeof n, name),
+             clean_line(d, sizeof d, detail));
+    push_raw(b);
+}
+
+/* the replies are JSON: counted, not shown */
+static void plan_text(const char *piece, void *ud) {
+    (void)ud;
+    if (piece && *piece) g_stat.stream_chunks++;
+}
+
+static GoalChoice plan_confirm_goal(PlanGoal *g, void *ud) {
+    (void)ud;
+    think_close();
+    working = false;
+    set_status("planner waits for you");
+    orch.drafts++;
+    char head[48];
+    snprintf(head, sizeof head, DIM "  goal draft %d" RESET, orch.drafts);
+    push_raw(head);
+    int item = show_block(-1, board_goal(g));
+    GoalChoice choice;
+    for (;;) {
+        int k = key_prompt("enter accept · e edit · r redraft · esc cancel", "\rer");
+        if (k == '\r') {
+            push_raw(GREEN "  ✓ Goal accepted" RESET);
+            choice = GOAL_ACCEPT;
+            break;
+        }
+        if (k == 'r') { choice = GOAL_REDRAFT; break; }
+        if (k == K_ESC) { choice = GOAL_CANCEL; break; }
+        cJSON *doc = plan_goal_json(g);
+        char *json = cJSON_PrintUnformatted(doc);
+        cJSON_Delete(doc);
+        char *edited = edit_json(run_dir(orch.planning), "goal-edit.json", json);
+        free(json);
+        char why[300];
+        if (!edited) continue;
+        if (plan_goal_parse(edited, g, why, sizeof why)) item = show_block(item, board_goal(g));
+        else push_with(YELLOW "  edit not taken: %s" RESET, why);
+        free(edited);
+    }
+    working = true;
+    set_status("working…");
+    render_screen();
+    return choice;
+}
+
+static bool plan_ask(const PlanQuestion *q, int i, int n, PlanAnswer *a, void *ud) {
+    (void)ud;
+    think_close();
+    working = false;
+    set_status("planner waits for you");
+    char title[48];
+    snprintf(title, sizeof title, "❓ %d of %d", i + 1, n);
+    int r = question_dialog(title, q->question, (const char *const *)q->label,
+                            (const char *const *)q->detail, q->n, q->recommended, true,
+                            a->text, sizeof a->text);
+    working = true;
+    set_status("working…");
+    if (r == ASK_CANCEL) return false;
+    if (r == ASK_SKIP) a->kind = ANSWER_PLANNER;
+    else if (r < q->n) { a->kind = ANSWER_OPTION; a->option = r; }
+    else a->kind = ANSWER_TEXT;
+    char qs[400], as[300], b[800];
+    snprintf(b, sizeof b, "  ❓ %s " DIM "→" RESET " %s", clean_line(qs, sizeof qs, q->question),
+             clean_line(as, sizeof as, a->kind == ANSWER_OPTION ? q->label[a->option]
+                        : a->kind == ANSWER_TEXT ? a->text : "the planner decides"));
+    push_raw(b);
+    return true;
+}
+
+static bool plan_bad_reply(const char *what, const char *error, void *ud) {
+    (void)ud;
+    const char *opts[] = {"Ask again", "Give up"};
+    char title[64];
+    snprintf(title, sizeof title, "The planner's %s was not usable", what);
+    working = false;
+    int pick = tui_choose_menu(title, error, "Ask once more?", opts, 2, NULL, false);
+    working = true;
+    return pick == 0;
+}
+
+/* ---------- /plan: view, edit, approve ---------- */
+
+static int plan_lanes(void) {
+    RoleTable t;
+    char err[300];
+    int lanes = 1;
+    if (roles_load(&t, g_cfg.cwd, err, sizeof err)) {
+        lanes = t.lanes;
+        roles_free(&t);
+    }
+    return lanes;
+}
+
+static void draft_drop(void) {
+    plan_free(orch.draft);
+    run_close(orch.draft_run);
+    orch.draft = NULL;
+    orch.draft_run = NULL;
+}
+
+static void run_forget(void) {
+    sched_close(orch.sched);
+    orch.sched = NULL;
+    run_close(orch.run);
+    orch.run = NULL;
+    orch.has_engine = orch.light = orch.answer_next = false;
+    orch.asked = orch.belled = 0;
+    orch.belled_paused = orch.told_paused = orch.told_done = false;
+    orch.doing[0] = orch.note[0] = 0;
+    memset(orch.seen, 0, sizeof orch.seen);
+    memset(orch.tps, 0, sizeof orch.tps);
+}
+
+/* takes next if it can be saved */
+static bool draft_replace(Plan *next) {
+    if (!run_save_plan(orch.draft_run, next)) {
+        plan_free(next);
+        push_raw(YELLOW "  the plan could not be saved: nothing changed" RESET);
+        return false;
+    }
+    plan_free(orch.draft);
+    orch.draft = next;
+    return true;
+}
+
+static void draft_edit(void) {
+    char *json = plan_json(orch.draft);
+    char *edited = edit_json(run_dir(orch.draft_run), "plan-edit.json", json);
+    free(json);
+    if (!edited) return;
+    char why[300];
+    Plan *next = plan_parse(edited, run_root(orch.draft_run), why, sizeof why);
+    free(edited);
+    if (next) draft_replace(next);
+    else push_with(YELLOW "  edit not taken: %s" RESET, why);
+}
+
+static void draft_drop_task(void) {
+    char typed[16], id[32], why[300];
+    if (!text_dialog("Drop a task", "Which task? Type its id, for example T3.",
+                     typed, sizeof typed)) return;
+    const char *num = typed[0] == 'T' || typed[0] == 't' ? typed + 1 : typed;
+    snprintf(id, sizeof id, "T%s", num);
+    Plan *next = board_drop(orch.draft, id, run_root(orch.draft_run), why, sizeof why);
+    if (!next) push_with(YELLOW "  not dropped: %s" RESET, why);
+    else if (draft_replace(next)) push_with("  dropped %s", id);
+}
+
+static void on_sched_task(const PlanTask *t, const char *why, void *ud);
+static void on_sched_worker(const char *task, const cJSON *ev, void *ud);
+static void on_sched_status(const char *what, void *ud);
+static void on_sched_engine(const SchedEngine *e, void *ud);
+
+/* the setup command may get the network, only if the owner says so */
+static void ask_setup_network(void) {
+    const Plan *p = sched_plan(orch.sched);
+    if (!p->setup) return;
+    char *cmd = board_command(p->setup);
+    MdBuf body = {0};
+    md_cat(&body, "setup: ");
+    md_cat(&body, cmd);
+    md_cat(&body, "\n\nWithout the network it cannot download anything. A grant is for this "
+                  "command line only. It does not vouch for the scripts, config or packages the "
+                  "command reads or runs: they get the network too. It then runs only on the "
+                  "commit the plan starts from.");
+    const char *opts[] = {"Allow network for this setup command", "No network"};
+    int pick = tui_choose_menu("⚠ Network for setup", body.b, "Allow it?", opts, 2, "yn", true);
+    if (pick == 0 && !sched_setup_network(orch.sched, p->setup))
+        push_raw(YELLOW "  the grant could not be saved: setup has no network" RESET);
+    free(body.b);
+    free(cmd);
+}
+
+/* true: the run has started. false: still a draft */
+static bool draft_start(void) {
+    /* approving would close the running one */
+    if (orch.sched && orch.st == SCHED_BUSY) {
+        push_raw(YELLOW "  a plan is running: Esc stops it first" RESET);
+        return false;
+    }
+    if (g_cfg.unsafe || g_cfg.outside_writes || !sandbox_available()) {
+        push_with(YELLOW "  ✗ not started: %s. The draft is kept." RESET,
+                  g_cfg.unsafe ? "a plan never runs under --unsafe"
+                  : g_cfg.outside_writes ? "a plan never runs with outside writes allowed"
+                  : "a plan needs the sandbox and there is none here");
+        return false;
+    }
+    char *body = board_approval(orch.draft);
+    const char *opts[] = {"Approve and start", "No, back to the plan"};
+    int pick = tui_choose_menu("⚠ Approve the plan's commands", body, "Start with these commands?",
+                               opts, 2, "yn", true);
+    free(body);
+    if (pick != 0) return false;
+    if (!run_approve(orch.draft_run, orch.draft)) {
+        push_raw(YELLOW "  ✗ not started: the approval could not be saved" RESET);
+        return false;
+    }
+    run_forget();
+    orch.n = orch.draft->n;
+    for (int i = 0; i < orch.n; i++) memcpy(orch.ids[i], orch.draft->t[i].id, sizeof orch.ids[i]);
+    SchedOpts opt = {0};
+    SchedUi ui = {.on_task = on_sched_task, .on_worker = on_sched_worker,
+                  .on_status = on_sched_status, .on_engine = on_sched_engine};
+    char err[400];
+    Sched *s = sched_open(orch.draft_run, &opt, &ui, err, sizeof err);
+    if (!s) {
+        push_with(YELLOW "  ✗ not started: %s. The draft is kept." RESET, err);
+        return false;
+    }
+    orch.viewing = false;
+    orch.sched = s;
+    orch.run = orch.draft_run;
+    orch.draft_run = NULL;
+    plan_free(orch.draft);
+    orch.draft = NULL;
+    orch.st = SCHED_BUSY;
+    orch.next = 0;
+    push_with("  ▶ plan started on branch %s", sched_branch(s));
+    ask_setup_network();
+    return true;
+}
+
+/* the kept draft: graph or list until it starts or the owner leaves */
+static void plan_view(void) {
+    bool graph = true;
+    int item = -1;
+    orch.viewing = true;
+    for (;;) {
+        int lanes = plan_lanes();
+        item = show_block(item, graph ? board_graph(orch.draft, lanes, cols - 1)
+                                      : board_list(orch.draft, lanes, cols - 1));
+        int k = key_prompt(graph ? "enter start · g list · e edit · x drop task · esc keep draft"
+                                 : "enter start · g graph · e edit · x drop task · esc keep draft",
+                           "\rgex");
+        if (k == K_ESC) {
+            push_raw(DIM "  draft kept: /plan opens it again" RESET);
+            break;
+        }
+        if (k == 'g') { graph = !graph; continue; }
+        if (k == '\r') {
+            if (draft_start()) break;
+        } else if (k == 'e') draft_edit();
+        else draft_drop_task();
+        item = -1;      /* shown again below what was said */
+    }
+    orch.viewing = false;
+    render_screen();
+}
+
+static void plan_command(const char *goal) {
+    while (*goal == ' ' || *goal == '\n') goal++;
+    if (!*goal) {
+        if (orch.draft) plan_view();
+        else if (orch.sched) show_block(-1, board_list(sched_plan(orch.sched), plan_lanes(), cols - 1));
+        else push_raw("  usage: /plan <what you want done>");
+        return;
+    }
+    if (orch.sched && orch.st == SCHED_BUSY) {
+        push_raw(YELLOW "  a plan is running: Esc stops it first" RESET);
+        return;
+    }
+    if (g_cfg.pick_model) {
+        char *models = http_get("/models");
+        fw_pick_model(models);
+        free(models);
+        effort_note();
+    }
+    char err[400] = "";
+    Run *run = run_create(g_cfg.cwd, err, sizeof err);
+    if (!run) {
+        push_with(YELLOW "  ✗ no plan: %s" RESET, err);
+        return;
+    }
+    scroll_off = 0;
+    TItem *u = item_new(T_USER);
+    item_append(u, "/plan ");
+    char *shown = clean_text(goal, true, false);
+    item_append(u, shown ? shown : "");
+    free(shown);
+    PlannerUi ui = {.on_status = plan_status, .on_tool = plan_tool, .on_text = plan_text,
+                    .on_think = ui_think, .confirm_goal = plan_confirm_goal, .ask = plan_ask,
+                    .bad_reply = plan_bad_reply};
+    orch.planning = run;
+    orch.drafts = 0;
+    g_abort = 0;
+    working = true;
+    g_stat.phase = "planning";
+    g_stat.task_toks = g_stat.stream_chunks = 0;
+    g_stat.last_tps = 0;
+    clock_gettime(CLOCK_MONOTONIC, &g_stat.task_t0);
+    set_status("working…");
+    render_screen();
+    fw_tick_hook = tui_pump;
+    Plan *plan = NULL;
+    PlannerResult res = planner_run(run, goal, &ui, &plan, err, sizeof err);
+    fw_tick_hook = NULL;
+    working = false;
+    orch.planning = NULL;
+    think_close();
+    set_status("ready");
+    g_abort = 0;
+    if (res != PLANNER_OK) {
+        run_close(run);
+        if (res == PLANNER_CANCELLED) push_raw(YELLOW "  ✗ planning cancelled" RESET);
+        else {
+            push_with(YELLOW "  ✗ planning failed: %s" RESET, err);
+            if (http_unreachable) push_no_server();
+        }
+        return;
+    }
+    draft_drop();
+    orch.draft_run = run;
+    orch.draft = plan;
+    plan_view();
+}
+
+static void lanes_command(const char *arg) {
+    while (*arg == ' ') arg++;
+    RoleTable t;
+    char err[300];
+    if (!roles_load(&t, g_cfg.cwd, err, sizeof err)) {
+        push_with(YELLOW "  %s" RESET, err);
+        return;
+    }
+    if (!*arg) {
+        char b[120];
+        snprintf(b, sizeof b, "  lanes: %d (tasks run at once; /lanes 1-%d sets it)", t.lanes, LANES_MAX);
+        push_raw(b);
+    } else if (arg[0] < '1' || arg[0] > '0' + LANES_MAX || arg[1]) {
+        push_raw(YELLOW "  lanes must be 1 to 4" RESET);
+    } else {
+        t.lanes = arg[0] - '0';
+        if (!roles_save(&t, g_cfg.cwd, err, sizeof err)) push_with(YELLOW "  %s" RESET, err);
+        else {
+            if (orch.sched) sched_set_lanes(orch.sched, t.lanes);
+            char b[80];
+            snprintf(b, sizeof b, "  lanes: %d", t.lanes);
+            push_raw(b);
+        }
+    }
+    roles_free(&t);
+}
+
+/* ---------- the running plan ---------- */
+
+static int orch_index(const char *id) {
+    for (int i = 0; i < orch.n; i++)
+        if (!strcmp(orch.ids[i], id)) return i;
+    return -1;
+}
+
+/* the scheduler's callbacks: they do not call back into it */
+static void on_sched_task(const PlanTask *t, const char *why, void *ud) {
+    (void)ud;
+    int i = orch_index(t->id);
+    orch.dirty = true;
+    if (i < 0 || orch.seen[i] == (int)t->state + 1) return;
+    orch.seen[i] = (int)t->state + 1;
+    if (t->state != TS_QUESTION) orch.asked &= ~(1ULL << i);
+    if (t->state != TS_RUNNING) orch.tps[i] = 0;
+    char title[200], reason[300], b[700];
+    clean_line(title, sizeof title, t->title);
+    clean_line(reason, sizeof reason, why);
+    const char *icon, *said;
+    switch (t->state) {
+    case TS_RUNNING: icon = "🔨"; said = ""; reason[0] = 0; break;
+    case TS_DONE:    icon = "✅"; said = " · merged"; reason[0] = 0; orch.note[0] = 0; break;
+    case TS_FAILED:  icon = "❌"; said = " · failed"; break;
+    case TS_BLOCKED: icon = "🔒"; said = " · blocked"; break;
+    case TS_REVIEW:  icon = "👀"; said = " · waits for review"; break;
+    case TS_PAUSED:  icon = "⏸"; said = " · paused"; break;
+    case TS_QUEUED:
+        if (!*reason || !strcmp(reason, "stopped")) return;
+        icon = "⏳"; said = " · queued again"; break;
+    default: return;     /* a question is shown with its text, after the step */
+    }
+    snprintf(b, sizeof b, "  %s %s %s%s%s%s", icon, t->id, title, said,
+             *reason ? ": " : "", reason);
+    push_raw(b);
+}
+
+static void on_sched_worker(const char *task, const cJSON *ev, void *ud) {
+    (void)ud;
+    int i = orch_index(task);
+    const char *e = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev, "e"));
+    if (i < 0 || !e || strcmp(e, "turn_end")) return;
+    const cJSON *toks = cJSON_GetObjectItemCaseSensitive(ev, "completion_tokens");
+    const cJSON *secs = cJSON_GetObjectItemCaseSensitive(ev, "gen_secs");
+    if (cJSON_IsNumber(toks) && cJSON_IsNumber(secs) && secs->valuedouble > 0) {
+        orch.tps[i] = toks->valuedouble / secs->valuedouble;
+        orch.dirty = true;
+    }
+}
+
+static void on_sched_status(const char *what, void *ud) {
+    (void)ud;
+    clean_line(orch.doing, sizeof orch.doing, what);
+    if (!strncmp(what, "preflight: ", 11)) {   /* the base already fails its gate */
+        clean_line(orch.note, sizeof orch.note, what);
+        push_with(YELLOW "  ⚠ %s" RESET, what);
+    }
+    render_screen();
+}
+
+static void on_sched_engine(const SchedEngine *e, void *ud) {
+    (void)ud;
+    orch.engine = *e;
+    orch.has_engine = true;
+    orch.dirty = true;
+}
+
+/* keys while a step runs (gates and git can take long) */
+static void orch_pump(void) {
+    tui_pump();
+    if (working) return;   /* the chat's pump draws */
+    static double last;
+    double now = mono_now();
+    if (now - last >= 0.1) { last = now; render_screen(); }
+}
+
+static bool orch_needs_answer(void) {
+    if (!orch.sched) return false;
+    if (*sched_why(orch.sched)) return true;
+    const Plan *p = sched_plan(orch.sched);
+    for (int i = 0; i < p->n; i++)
+        if (p->t[i].state == TS_QUESTION) return true;
+    return false;
+}
+
+/* what a step left to say: questions, the pause, the end; one bell for each */
+static void orch_report(void) {
+    const Plan *p = sched_plan(orch.sched);
+    const char *why = sched_why(orch.sched);
+    unsigned long long needs = 0;
+    for (int i = 0; i < p->n; i++) {
+        TaskState st = p->t[i].state;
+        if (st == TS_QUESTION || st == TS_REVIEW || st == TS_FAILED || st == TS_BLOCKED)
+            needs |= 1ULL << i;
+        const cJSON *q = st == TS_QUESTION ? sched_question(orch.sched, p->t[i].id) : NULL;
+        if (!q || (orch.asked & (1ULL << i))) continue;
+        orch.asked |= 1ULL << i;
+        const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q, "text"));
+        if (!text) text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q, "command"));
+        if (!text) text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q, "path"));
+        char title[160], said[400], b[700];
+        snprintf(b, sizeof b, YELLOW "  ❓ %s %s asks:" RESET " %s", p->t[i].id,
+                 clean_line(title, sizeof title, p->t[i].title),
+                 clean_line(said, sizeof said, text ? text : ""));
+        push_raw(b);
+    }
+    bool paused = *why && strcmp(why, "stopped");
+    if ((needs & ~orch.belled) || (paused && !orch.belled_paused)) {
+        fputs("\a", stdout);
+        fflush(stdout);
+    }
+    orch.belled = needs;
+    orch.belled_paused = paused;
+    if (*why && !orch.told_paused) push_with(YELLOW "  ⏸ plan paused: %s (a continues)" RESET, why);
+    orch.told_paused = *why != 0;
+    if (orch.st == SCHED_DONE && !orch.told_done) {
+        orch.told_done = true;
+        char branch[300], b[500];
+        snprintf(b, sizeof b, GREEN "  ✅ plan done:" RESET " %d task%s on branch %s (merge it yourself)",
+                 p->n, p->n == 1 ? "" : "s",
+                 clean_line(branch, sizeof branch, sched_branch(orch.sched)));
+        push_raw(b);
+    }
+}
+
+/* one scheduler step. From the idle loop, or from the chat between requests */
+static void orch_step(void) {
+    if (!orch.sched || orch.stepping || orch.st == SCHED_DONE) return;
+    void (*hook)(void) = fw_tick_hook;
+    if (!working) g_abort = 0;   /* left over from an aborted task */
+    orch.stepping = true;
+    fw_tick_hook = orch_pump;
+    SchedStatus st = sched_step(orch.sched);
+    fw_tick_hook = hook;
+    orch.stepping = false;
+    if (st != orch.st) orch.dirty = true;
+    orch.st = st;
+    orch.doing[0] = 0;
+    if (!working) g_abort = 0;   /* an Esc has stopped the plan by now */
+    orch_report();
+}
+
+static void chat_request(bool begin, void *ud) {
+    (void)ud;
+    if (!orch.sched) return;
+    if (begin) {
+        sched_role(orch.sched, ROLE_PLANNER, SCHED_ROLE_BEGIN);
+        if (!g_abort) orch_step();   /* gates and merges go on between turns */
+    } else sched_role(orch.sched, ROLE_PLANNER, SCHED_ROLE_END);
+}
+
+static void chat_first(void *ud) {
+    (void)ud;
+    if (orch.sched) sched_role(orch.sched, ROLE_PLANNER, SCHED_ROLE_TOKEN);
+}
+
+/* a: the paused plan's reason, else the first open question */
+static void plan_answer(void) {
+    if (!orch.sched) return;
+    char err[400] = "";
+    if (*sched_why(orch.sched)) {
+        const char *opts[] = {"Continue", "Not now"};
+        char *why = str_dup(sched_why(orch.sched));
+        int pick = tui_choose_menu("⏸ Plan paused", why, "Go on?", opts, 2, "yn", true);
+        free(why);
+        if (pick != 0) return;
+        if (!sched_continue(orch.sched)) push_with(YELLOW "  cannot continue: %s" RESET,
+                                                   sched_why(orch.sched));
+        orch.st = SCHED_BUSY;
+        orch.told_paused = false;
+        orch.next = 0;
+        render_screen();
+        return;
+    }
+    const Plan *p = sched_plan(orch.sched);
+    int i = 0;
+    while (i < p->n && p->t[i].state != TS_QUESTION) i++;
+    if (i == p->n) return;
+    char id[8], title[200], safe[160];
+    snprintf(id, sizeof id, "%s", p->t[i].id);
+    snprintf(title, sizeof title, "❓ %s %s", id, clean_line(safe, sizeof safe, p->t[i].title));
+    cJSON *q = cJSON_Duplicate(sched_question(orch.sched, id), 1);
+    if (!q) return;
+    const char *kind = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q, "kind"));
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q, "text"));
+    char typed[PLANNER_ANSWER_MAX];
+    const char *answer = NULL;
+    bool grant = false, send = false;
+    if (kind && !strcmp(kind, "network")) {
+        const char *cmd = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q, "command"));
+        char *shown = board_command(cmd ? cmd : "");
+        MdBuf body = {0};
+        md_cat(&body, id);
+        md_cat(&body, " asks for the network for exactly this command:\n\n");
+        md_cat(&body, shown);
+        md_cat(&body, "\n\nOne grant, one run of this command line. It does not vouch for the "
+                      "scripts, config or tests the command reads or runs, which workers may have "
+                      "changed: they get the network too.");
+        const char *opts[] = {"Allow once", "Refuse"};
+        int pick = tui_choose_menu("⚠ Network access request", body.b,
+                                   "Allow it? (Esc: decide later)", opts, 2, "yn", true);
+        grant = pick == 0;
+        send = pick >= 0;
+        free(body.b);
+        free(shown);
+    } else if (kind && !strcmp(kind, "outside_write")) {
+        const char *path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q, "path"));
+        const char *reason = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(q, "reason"));
+        MdBuf body = {0};
+        md_cat(&body, "It wants to write outside the project:\n");
+        cat_line(&body, path);
+        md_cat(&body, "\n");
+        cat_line(&body, reason);
+        md_cat(&body, "\n\nThis cannot be granted: do it by hand, or refuse.");
+        const char *opts[] = {"I did it by hand", "Refuse"};
+        int pick = tui_choose_menu(title, body.b, "Your answer:", opts, 2, NULL, true);
+        answer = pick == 0 ? "The owner did it by hand." : "Refused: do without it.";
+        send = pick >= 0;
+        free(body.b);
+    } else {
+        cJSON *list = cJSON_GetObjectItemCaseSensitive(q, "options"), *o;
+        const char *label[4];
+        int n = 0;
+        cJSON_ArrayForEach(o, list)
+            if (n < 4 && cJSON_IsString(o)) label[n++] = o->valuestring;
+        const cJSON *rec = cJSON_GetObjectItemCaseSensitive(q, "recommended");
+        int r = question_dialog(title, text ? text : "", label, NULL, n,
+                                cJSON_IsNumber(rec) ? rec->valueint : -1, false,
+                                typed, sizeof typed);
+        if (r >= 0) {
+            answer = r < n ? label[r] : typed;
+            send = true;
+        }
+    }
+    if (send) {
+        if (!sched_answer(orch.sched, id, answer, grant, err, sizeof err))
+            push_with(YELLOW "  not answered: %s" RESET, err);
+        else {
+            char b[500], a[300];
+            snprintf(b, sizeof b, "  %s " DIM "←" RESET " %s", id,
+                     clean_line(a, sizeof a, answer ? answer : grant ? "network, once" : "refused"));
+            push_raw(b);
+            orch.st = SCHED_BUSY;
+            orch.next = 0;
+        }
+    }
+    cJSON_Delete(q);
+    render_screen();
+}
+
+/* "@T2 text" for a task of the plan */
+static bool is_steer(const char *s) {
+    if (!orch.sched || s[0] != '@' || s[1] != 'T' || s[2] < '0' || s[2] > '9') return false;
+    size_t n = 2;
+    while (s[n] >= '0' && s[n] <= '9') n++;
+    return n < 8 && s[n] == ' ';
+}
+
+static void steer(const char *s) {
+    char id[8];
+    size_t n = strcspn(s, " ");
+    snprintf(id, sizeof id, "%.*s", (int)(n - 1), s + 1);
+    const char *text = s + n;
+    while (*text == ' ') text++;
+    if (!sched_steer(orch.sched, id, text)) {
+        push_with(YELLOW "  not sent: %s is unknown or done, or the text is empty or too long" RESET, id);
+        return;
+    }
+    char safe[400], b[500];
+    snprintf(b, sizeof b, "  " CYAN "→ %s" RESET " %s", id, clean_line(safe, sizeof safe, text));
+    push_raw(b);
+}
+
+/* Esc with nothing else to close: stop the workers; the run can go on later */
+static void orch_stop(void) {
+    if (!orch.sched || orch.st != SCHED_BUSY) return;
+    sched_stop(orch.sched);
+    orch.st = SCHED_PAUSED;
+    orch_report();
+    render_screen();
+}
+
+/* from the idle loop, about every 100 ms */
+static void orch_tick(void) {
+    if (!orch.sched || mono_now() < orch.next) return;
+    orch_step();
+    orch.next = mono_now() + 0.1;
+    if (orch.dirty || (orch.has_engine && orch.engine.busy)) {
+        orch.dirty = false;
+        render_screen();
+    }
+    if (want_exit) return;
+    if (qn) drain_queue();            /* typed while the step ran */
+    if (orch.answer_next) {
+        orch.answer_next = false;
+        if (orch_needs_answer()) plan_answer();
+    }
+}
+
+static void orch_shutdown(void) {
+    run_forget();
+    draft_drop();
 }
 
 /* ---------- /copy ---------- */
@@ -2851,19 +3927,25 @@ static void run_slash(const char *cmd) {
     } else if (!strcmp(cmd, "/mouse")) {
         toggle_mouse();
     } else if (!strcmp(cmd, "/help")) {
-        char b[900];
+        char b[1200];
         snprintf(b, sizeof b,
-                 "commands: /init /clear /model /allow /status /paste /copy /mouse /help /preview /exit\n"
+                 "commands: /init /clear /model /allow /status /paste /copy /mouse /help /preview /plan /lanes /exit\n"
                  "keys: ↑↓ history · Alt+Enter newline (Shift+Enter if the terminal sends it) · ^O expand/collapse cmd · PgUp/PgDn%s scroll · Esc aborts · ^C clear · ^D quit\n"
+                 "plan: /plan GOAL · space (empty input) tasks · a answer · @T2 text steers · Esc stops\n"
                  "copy: /copy takes the last reply · /mouse lets the terminal select text\n"
                  "images: drag a file in, give an image URL, or ^V / /paste for the clipboard's\n"
                  "        click one, or /preview [N], to see it\n"
                  "mouse on: hold %s and drag to select",
                  mouse_on ? " or wheel" : "", select_key());
         push_raw(b);
+    } else if (!strncmp(cmd, "/plan", 5) && (!cmd[5] || cmd[5] == ' ' || cmd[5] == '\n')) {
+        plan_command(cmd + 5);
+    } else if (!strncmp(cmd, "/lanes", 6) && (!cmd[6] || cmd[6] == ' ')) {
+        lanes_command(cmd + 6);
     } else if (!strncmp(cmd, "/model", 6)) {
         if (cmd[6] == ' ' && cmd[7]) {
             g_cfg.pick_model = false;
+            g_cfg.model_flag = true;    /* outranks the role table, as -m does */
             free(g_cfg.model);
             g_cfg.model = str_dup(cmd + 7);
             char b[300], m[256];
@@ -2889,6 +3971,7 @@ static void run_slash(const char *cmd) {
             if (nm > 1) {
                 int pick = tui_choose_menu("Model", NULL, "Choose a model:", mnames, nm, NULL, false);
                 if (pick >= 0 && pick < nm) {
+                    g_cfg.model_flag = true;
                     free(g_cfg.model);
                     g_cfg.model = str_dup(mnames[pick]);
                 }
@@ -3083,6 +4166,10 @@ static void keep_unsent(const char *raw) {
    A path starts with '/' too, so known commands are told apart first. */
 static void submit(const char *cmd, const char *raw) {
     if (cmd[0] == 22) { paste_clipboard(cmd[1] == 'q'); return; }   /* see clipboard_key */
+    if (is_steer(cmd)) { steer(cmd); return; }
+    /* a typed "/plan " is the command however many lines follow; a pasted block
+       is a token in raw, so it stays a message */
+    if (!strncmp(raw, "/plan", 5) && (raw[5] == ' ' || raw[5] == '\n')) { run_slash(cmd); return; }
     if (is_slash(cmd) && known_command(cmd)) { run_slash(cmd); return; }
     char *refs[IMG_MAX_COUNT + 1], *scan = scan_text(raw);
     bool only = false;
@@ -3160,14 +4247,35 @@ static void handle_key(unsigned char ch, bool busy) {
         return;
     }
     notice[0] = 0;
+    bool step = orch.stepping && !working;   /* busy with the plan, not the chat */
+    if (ch == ' ' && !ilen && orch.sched) {
+        orch.light = !orch.light;
+        render_screen();
+        return;
+    }
+    if (ch == 'a' && !ilen && (!busy || step) && orch_needs_answer()) {
+        if (step) {
+            orch.answer_next = true;
+            set_notice("the question opens when this step ends");
+            render_screen();
+        } else plan_answer();
+        return;
+    }
     if (ch == 22) { clipboard_key(busy, false); return; }   /* ^V */
     if (ch == 27) {
         int escn = read_esc_seq(escbuf, sizeof escbuf);
         if (escn == 1) {
             int late = esc_late;
             paste_suspect = false;
-            if (busy) { g_abort = 1; queue_clear(); set_status("aborting…"); render_screen(); }
+            if (busy && !step) { g_abort = 1; queue_clear(); set_status("aborting…"); render_screen(); }
             else if (menu_count()) { menu_dismissed = true; render_screen(); }
+            else if (orch.light) { orch.light = false; render_screen(); }
+            else if (step) {
+                g_abort = 1;
+                queue_clear();
+                set_notice("stopping the plan…");
+                render_screen();
+            } else orch_stop();
             if (late >= 0) handle_key((unsigned char)late, busy);
             return;
         }
@@ -3237,10 +4345,14 @@ if (busy) {
         return;
     }
 
-    if (ch == 4 && ilen == 0 && !busy) { want_exit = true; return; }     /* ^D quit */
+    if (ch == 4 && ilen == 0 && (!busy || step)) {                      /* ^D quit */
+        want_exit = true;
+        if (step) g_abort = 1;
+        return;
+    }
     if (ch == 3) {
         paste_suspect = false;
-        if (busy) { g_abort = 1; queue_clear(); set_status("aborting…"); render_screen(); return; }
+        if (busy && !step) { g_abort = 1; queue_clear(); set_status("aborting…"); render_screen(); return; }
         ilen = icur = 0; inbuf[0] = 0; hpos = -1; menu_sel = 0; menu_dismissed = false;
         if (pending.n) {
             images_free(&pending);
@@ -3282,7 +4394,7 @@ if (busy) {
                 memcpy(inbuf, pick, (size_t)newlen);
                 icur = newlen;
                 inbuf[ilen] = 0;
-                if (!strcmp(pick, "/model")) ins(" ", 1);
+                if (!strcmp(pick, "/model") || !strcmp(pick, "/plan")) ins(" ", 1);
             }
             menu_sel = 0;
             render_screen();
@@ -3325,7 +4437,19 @@ if (busy) {
         }
         char *raw = str_dup(inbuf);
         ilen = icur = 0; inbuf[0] = 0; hpos = -1; menu_sel = 0; menu_dismissed = false;
+        if (step && isexit) {            /* stop the step and leave */
+            want_exit = true;
+            g_abort = 1;
+            free(cmd); free(raw);
+            return;
+        }
         if (busy) {
+            /* a running chat does not hold up steering; a running step does */
+            if (!orch.stepping && is_steer(cmd)) {
+                steer(cmd);
+                free(cmd); free(raw);
+                return;
+            }
             qscan[qn] = raw;
             qmsg[qn++] = cmd;
             render_screen();
@@ -3421,14 +4545,17 @@ void tui_repl(void) {
         FD_ZERO(&rf);
         FD_SET(0, &rf);
         struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
-        if (select(1, &rf, NULL, NULL, &tv) <= 0) { paste_tick(); continue; }
-
-        unsigned char ch;
-        ssize_t n = read(0, &ch, 1);
-        if (n <= 0) { if (n == 0) break; continue; }
-        handle_key(ch, false);
+        if (select(1, &rf, NULL, NULL, &tv) <= 0) paste_tick();
+        else {
+            unsigned char ch;
+            ssize_t n = read(0, &ch, 1);
+            if (n <= 0) { if (n == 0) break; continue; }
+            handle_key(ch, false);
+        }
+        if (!want_exit) orch_tick();
         if (want_exit) break;
     }
+    orch_shutdown();           /* stops the workers; the run stays on disk */
     term_raw(false);
     printf("\033[r\033[%d;1H\n", rows);
     fflush(stdout);

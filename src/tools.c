@@ -4352,7 +4352,11 @@ static bool ro_walk_dir(RoWalk *w, int dir, const char *rel, int depth) {
             w->cut = true;
             go = false;
         } else if (S_ISDIR(v[i].st.st_mode)) {
-            if (depth >= RO_DEPTH || ro_bulk_dir(v[i].name)) continue;
+            if (ro_bulk_dir(v[i].name)) continue;
+            if (depth >= RO_DEPTH) {   /* the caller says something was left out */
+                w->cut = true;
+                continue;
+            }
             int fd = openat(dir, v[i].name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
             if (fd < 0) continue;
             go = ro_walk_dir(w, fd, sub, depth + 1);

@@ -332,8 +332,12 @@ static ChatResp *request(Planner *p, const cJSON *tools, const char *name, const
             status(p, "the server refused the JSON schema: asking without it");
         } else if (!g_abort && attempt < 3 && chat_error_transient(why)) {
             status(p, "the server did not answer: retrying");
-            struct timespec ts = {.tv_sec = 2 << attempt++};
-            nanosleep(&ts, NULL);
+            /* in short steps: the caller's keys and cancel stay live */
+            for (int i = (2 << attempt++) * 10; i > 0 && !g_abort; i--) {
+                if (fw_tick_hook) fw_tick_hook();
+                struct timespec ts = {.tv_nsec = 100000000};
+                nanosleep(&ts, NULL);
+            }
         } else {
             snprintf(p->err, p->cap, "request failed: %.200s", why);
             chat_resp_free(r);

@@ -223,7 +223,7 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
 
         StreamCb scb = {.on_text = ui->emit_text, .on_think = ui->emit_think,
                         .ud = ui->ud, .stream = 1,
-                        .on_first = g_cfg.worker ? worker_first_token : NULL};
+                        .on_first = g_cfg.worker ? worker_first_token : ui->emit_first};
         /* transient transport errors (server busy, connection reset, engine
            restart) must not kill a benchmark run — retry with backoff.
            user aborts and malformed-response errors stay fatal. */
@@ -234,7 +234,9 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
             /* a request may not outlive the wall clock */
             long left = g_cfg.wall ? g_cfg.wall - (long)(time(NULL) - wall0) : 0;
             g_cfg.req_timeout = g_cfg.wall ? (left > 1 ? (int)left : 1) : 0;
+            if (ui->emit_request) ui->emit_request(true, ui->ud);
             r = chat(msgs, &scb);
+            if (ui->emit_request) ui->emit_request(false, ui->ud);
             if (!r || !r->error) break;
             if (!chat_error_transient(r->error) || wall_over(wall0)) break;
             /* a full server is not a failing one: waiting it out is no attempt */

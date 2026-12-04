@@ -2294,6 +2294,20 @@ SchedStatus sched_step(Sched *s) {
     return st;
 }
 
+void sched_set_lanes(Sched *s, int lanes) {
+    s->setting = lanes < 1 ? 1 : lanes > LANES_MAX ? LANES_MAX : lanes;
+    s->lanes = s->cap && s->cap < s->setting ? s->cap : s->setting;
+    s->cap_asked = false;   /* one lane never asked the engine for its cap */
+    engine_tell(s);
+}
+
+int sched_worker_pids(const Sched *s, pid_t *out, int max) {
+    int n = 0;
+    for (int k = 0; k < LANES_MAX && n < max; k++)
+        if (s->lane[k].task >= 0 && s->lane[k].pid > 1) out[n++] = s->lane[k].pid;
+    return n;
+}
+
 void sched_stop(Sched *s) {
     pause_run(s, "stopped");
     engine_tell(s);

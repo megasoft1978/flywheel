@@ -361,6 +361,10 @@ typedef struct {
     void (*emit_status)(const char *, void *);      /* status-line text */
     void (*emit_event)(const char *kind, const char *detail, void *); /* prune/gate/reset/done */
     void (*emit_stats)(const AgentStats *, void *); /* live telemetry updates */
+    /* around each model request, true before it and false after; emit_first at
+       its first delta. A scheduler gives the chat a lane in between */
+    void (*emit_request)(bool begin, void *);
+    void (*emit_first)(void *);
     /* NULL = auto-approve (non-interactive; refused with no sandbox
        and no --unsafe). gate: cmd is the verification
        gate; it is never set for anything the model asked for */
@@ -527,6 +531,11 @@ bool  sched_continue(Sched *);
    END (no worker is stopped for it); TOKEN: its first token came */
 typedef enum { SCHED_ROLE_BEGIN, SCHED_ROLE_TOKEN, SCHED_ROLE_END } SchedRoleStep;
 void  sched_role(Sched *, Role, SchedRoleStep);
+/* 1 to LANES_MAX from now on; what the engine serves still caps it. Running
+   workers are not stopped */
+void  sched_set_lanes(Sched *, int lanes);
+/* the running workers; async-signal-safe, for a parent that is dying */
+int   sched_worker_pids(const Sched *, pid_t *out, int max);
 void  sched_stop(Sched *);     /* stops the workers, tasks back to queued, pauses */
 void  sched_close(Sched *);    /* stops the workers; the run can be opened again */
 
@@ -685,4 +694,31 @@ const char *fw_start_detached(char *const argv[], const char *log);
 pid_t fw_splash_pid(const EngineOps *, int port);
 /* setup's serve step: 0 ok, 1 failed; *ready: it started a server that answers */
 int   fw_engine_serve(const EngineOps *, const ServePlan *, bool *ready);
+
+/* board.c — the text of the TUI's plan views (design/orchestration.md 3, 7),
+   with no terminal I/O. Every result is malloc'd, safe to print (model text is
+   escaped) and made of lines ending in \n, except the strip and needs-you line */
+int   board_width(const char *);               /* terminal cells */
+char *board_clip(const char *, int width);     /* cut at width, ending in … */
+const char *board_icon(const Plan *, int i);   /* a queued task that waits is 🔒 */
+/* one line: lead, a dot per task, done count, then word or, with word NULL,
+   the engine's meter (e may be NULL). Done tasks fold into ✅×N to fit cols */
+char *board_strip(const Plan *, const SchedEngine *e, double tps, const char *lead,
+                  const char *word, int cols);
+/* "slot N idle: why" or ""  */
+char *board_idle(const SchedEngine *, int cols);
+/* what waits for the owner, "" if nothing; paused: sched_why */
+char *board_needs(const Plan *, const char *paused, int cols);
+char *board_goal(const PlanGoal *);
+char *board_graph(const Plan *, int lanes, int cols);
+char *board_list(const Plan *, int lanes, int cols);
+/* at most max_rows lines */
+char *board_light(const Plan *, const char *name, int cols, int max_rows);
+/* the approval screen's body: every command whole */
+char *board_approval(const Plan *);
+/* one command on one line, whole and escaped, as plan_commands_text shows it */
+char *board_command(const char *);
+/* a copy of p without task id: what waited for it waits for what it waited
+   for. NULL: why in err */
+Plan *board_drop(const Plan *, const char *id, const char *root, char *err, size_t cap);
 #endif
