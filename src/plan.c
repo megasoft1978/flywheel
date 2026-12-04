@@ -984,18 +984,27 @@ bool run_resume(Run *r, Plan *p, RunStopFn stop, void *ud, char *err, size_t cap
         return false;
     }
     /* every worker ever recorded, whether or not its task is still planned:
-       pid and start time together name one process, so a finished one or a
-       reused pid is left alone */
+       pid and start time together name one process, so a reused pid is never
+       signalled; a finished worker's commands are swept by their mark */
     const cJSON *ev;
     bool ok = true;
     cJSON_ArrayForEach(ev, all) {
         if (strcmp(ev_str(ev, "e"), "worker")) continue;
         double pid = ev_num(ev, "pid", INT_MAX), start = ev_num(ev, "start", 9e15);
-        if (pid <= 1 || start <= 0 || (pid_t)pid == getpid() ||
-            fw_proc_start((pid_t)pid) != (unsigned long long)start) continue;
-        if (!stop || !stop((pid_t)pid, (unsigned long long)start, ud) ||
-            fw_proc_start((pid_t)pid) == (unsigned long long)start) {
-            snprintf(err, cap, "worker %ld of an earlier run is still alive", (long)pid);
+        if (pid <= 1 || start <= 0 || (pid_t)pid == getpid()) continue;
+        if (fw_proc_start((pid_t)pid) == (unsigned long long)start) {
+            if (!stop || !stop((pid_t)pid, (unsigned long long)start, ud) ||
+                fw_proc_start((pid_t)pid) == (unsigned long long)start) {
+                snprintf(err, cap, "worker %ld of an earlier run is still alive", (long)pid);
+                ok = false;
+                break;
+            }
+        }
+        /* a worker that is gone may have left commands behind, still writing its
+           worktree: they carry its name, whether it is alive or not */
+        if (!sandbox_sweep_task((pid_t)pid, (unsigned long long)start, false)) {
+            snprintf(err, cap, "commands of worker %ld of an earlier run are still running",
+                     (long)pid);
             ok = false;
             break;
         }
