@@ -166,6 +166,81 @@ const Profile *profile_detect(const char *cwd);
 /* runs the profile's check; *failed from its exit status. Never NULL. */
 char *gate_run(const Profile *, const char *cwd, int timeout_s, bool *failed);
 
+/* plan.c — task plans and run state (design/orchestration.md 1-3) */
+#define PLAN_MAX_TASKS 64         /* deps are a bit per task */
+#define PLAN_MAX_FILES 3
+#define PLAN_MAX_DIRS  16
+typedef enum {
+    TS_QUEUED, TS_BLOCKED, TS_RUNNING, TS_QUESTION, TS_FAILED, TS_REVIEW, TS_DONE, TS_PAUSED,
+    TS_COUNT
+} TaskState;
+
+typedef struct {
+    char id[8];                   /* T1 to T999 */
+    char *title, *objective;
+    char *files[PLAN_MAX_FILES];  /* project-relative */
+    int nfiles;
+    unsigned long long deps;      /* bit i: waits for t[i] */
+    char *acceptance;             /* shell command */
+    bool risk_high;
+    /* runtime: never read from the model, rebuilt from events.jsonl */
+    TaskState state;
+    int tries, review_fixes, merge_fixes, slot;
+} PlanTask;
+
+typedef struct {
+    PlanTask t[PLAN_MAX_TASKS];
+    int n;
+    char *dirs[PLAN_MAX_DIRS];    /* dependency directories to provision */
+    int ndirs;
+    char *setup;                  /* may be NULL */
+    char *gate;                   /* project gate command */
+} Plan;
+
+const char *plan_schema(void);    /* JSON schema for the server */
+/* json is untrusted. root (the project) also checks its paths on disk; NULL
+   skips that. NULL with err saying why */
+Plan *plan_parse(const char *json, const char *root, char *err, size_t cap);
+char *plan_json(const Plan *);    /* canonical, without runtime fields; malloc'd */
+bool  plan_hash(const Plan *, char out[65]);  /* SHA-256 of plan_json */
+void  plan_free(Plan *);
+PlanTask *plan_task(Plan *, const char *id);
+/* every command approval covers, one per line, escaped, never cut; malloc'd */
+char *plan_commands_text(const Plan *);
+/* owns a script, build or test file the commands may rely on: risky */
+bool  plan_owns_config(const PlanTask *);
+const char *task_state_name(TaskState);
+
+/* ~/.config/flywheel/runs/<project-hash>/<run-id>/; an open Run holds its lock.
+   An edited plan must not give a dropped task's id to a new task. */
+typedef struct Run Run;
+Run  *run_create(const char *root, char *err, size_t cap);
+Run  *run_open(const char *root, const char *id, char *err, size_t cap);
+void  run_close(Run *);
+const char *run_id(const Run *);
+const char *run_dir(const Run *);
+bool  run_write_json(Run *, const char *name, const cJSON *);  /* e.g. goal.json; atomic */
+cJSON *run_read_json(Run *, const char *name);
+bool  run_task_dir(Run *, const char *id, char *out, size_t cap);  /* makes T<n>/ */
+bool  run_save_plan(Run *, const Plan *);
+Plan *run_load_plan(Run *, char *err, size_t cap);
+bool  run_approve(Run *, const Plan *);
+bool  run_approved(Run *, const Plan *);  /* check before every task start and gate */
+/* events.jsonl: ev needs a string "e"; "t" is added. ev stays the caller's */
+bool  run_event(Run *, const cJSON *ev);
+cJSON *run_events(Run *, char *err, size_t cap);  /* array; NULL if damaged */
+bool  run_task_state(Run *, const PlanTask *);    /* records state and counters */
+bool  run_worker(Run *, const char *id, pid_t pid);
+bool  run_replay(Run *, Plan *, char *err, size_t cap);  /* state from events */
+/* stop(pid, start, ud) must recheck fw_proc_start(pid) == start before every
+   signal it sends: the pid may have exited and been reused since it was read.
+   It returns true once pid is gone. */
+typedef bool (*RunStopFn)(pid_t pid, unsigned long long start, void *ud);
+/* replay, stop workers still alive, then put running tasks back to queued.
+   false: err, nothing requeued unless a write failed part way */
+bool  run_resume(Run *, Plan *, RunStopFn stop, void *ud, char *err, size_t cap);
+unsigned long long fw_proc_start(pid_t);          /* 0: no such live process */
+
 /* agent.c — shared driver for --once and interactive tasks */
 typedef struct {
     int turns, calls, prunes, gates, resets;

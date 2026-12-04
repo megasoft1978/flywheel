@@ -2,7 +2,7 @@ CC      = clang
 CFLAGS  = -O2 -Wall -Wextra -std=c17 -D_POSIX_C_SOURCE=200809L
 LDFLAGS = -lcurl
 SRC     = src/main.c src/util.c src/agent.c src/http.c src/msgs.c src/tools.c src/bench.c \
-          src/args.c src/sim.c src/profile.c src/tui.c src/image.c \
+          src/args.c src/sim.c src/profile.c src/tui.c src/image.c src/plan.c \
           third_party/cjson/cJSON.c
 BIN     = flywheel
 # sanitizer builds get their own directory: make does not track CFLAGS, so
@@ -55,7 +55,7 @@ test: $(BIN) test-unit test-mica test-http
 
 # built twice: libcurl transport and the FW_MINI_HTTP one
 UNIT_SRC = tests/test_unit.c src/tools.c src/args.c src/sim.c src/util.c src/msgs.c \
-           src/agent.c src/http.c src/profile.c src/bench.c src/image.c third_party/cjson/cJSON.c
+           src/agent.c src/http.c src/profile.c src/bench.c src/image.c src/plan.c third_party/cjson/cJSON.c
 
 $(TESTDIR)/test_unit: $(UNIT_SRC)
 	$(CC) $(CFLAGS) -Isrc -Ithird_party/cjson -o $@ $^ -lcurl

