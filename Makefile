@@ -101,7 +101,7 @@ LIMITS_SRC = tests/test_http_limits.c src/http.c src/models.c src/util.c src/msg
              src/args.c third_party/cjson/cJSON.c
 FUZZ_COMMON = tests/fuzz_driver.c src/util.c src/msgs.c src/tools.c src/args.c \
               third_party/cjson/cJSON.c
-FUZZ_BINS = $(SAN)/fuzz_args $(SAN)/fuzz_sse $(SAN)/fuzz_deny
+FUZZ_BINS = $(SAN)/fuzz_args $(SAN)/fuzz_sse $(SAN)/fuzz_deny $(SAN)/fuzz_plan
 FUZZ_RUNS ?= 20000
 FUZZ_SECONDS ?= 30
 FUZZ_SEED ?= 1
@@ -130,6 +130,11 @@ $(SAN)/fuzz_sse: tests/fuzz_sse.c src/http.c src/models.c $(FUZZ_COMMON) src/fly
 $(SAN)/fuzz_deny: tests/fuzz_deny.c $(FUZZ_COMMON) src/flywheel.h
 	@mkdir -p $(SAN)
 	$(CC) $(HARDEN_CFLAGS) -o $@ tests/fuzz_deny.c $(FUZZ_COMMON)
+
+# plan.c uses util, tools and cJSON only
+$(SAN)/fuzz_plan: tests/fuzz_plan.c src/plan.c $(FUZZ_COMMON) src/flywheel.h
+	@mkdir -p $(SAN)
+	$(CC) $(HARDEN_CFLAGS) -o $@ tests/fuzz_plan.c src/plan.c $(FUZZ_COMMON)
 
 # bounded: FUZZ_RUNS inputs or FUZZ_SECONDS per target, 5s per input
 fuzz: $(FUZZ_BINS)

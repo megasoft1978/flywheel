@@ -321,6 +321,7 @@ const char *plan_schema(void);    /* JSON schema for the server */
 /* json is untrusted. root (the project) also checks its paths on disk; NULL
    skips that. NULL with err saying why */
 Plan *plan_parse(const char *json, const char *root, char *err, size_t cap);
+extern ssize_t (*plan_read_fn)(int, void *, size_t);   /* run state reads; tests replace it */
 char *plan_json(const Plan *);    /* canonical, without runtime fields; malloc'd */
 bool  plan_hash(const Plan *, char out[65]);  /* SHA-256 of plan_json */
 void  plan_free(Plan *);

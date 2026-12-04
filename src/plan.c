@@ -566,7 +566,11 @@ static int state_file(int dfd, const char *name, int flags, off_t *size) {
     return fd;
 }
 
-/* the whole file, NUL terminated; NULL with errno set */
+/* read(2); tests replace it to make a read fail or end early */
+ssize_t (*plan_read_fn)(int, void *, size_t) = read;
+
+/* the whole file, NUL terminated; NULL with errno set. A file that ends before
+   the size it had when it was opened is an error (EIO), never a shorter state */
 static char *state_read(int dfd, const char *name, size_t *len) {
     off_t size;
     int fd = state_file(dfd, name, O_RDONLY, &size);
@@ -574,16 +578,15 @@ static char *state_read(int dfd, const char *name, size_t *len) {
     char *buf = size <= STATE_MAX ? malloc((size_t)size + 1) : NULL;
     size_t n = 0;
     while (buf && n < (size_t)size) {
-        ssize_t got = read(fd, buf + n, (size_t)size - n);
+        ssize_t got = plan_read_fn(fd, buf + n, (size_t)size - n);
         if (got < 0 && errno == EINTR) continue;
-        if (got < 0) {
-            int keep = errno;
+        if (got <= 0) {
+            int keep = got < 0 ? errno : EIO;
             close(fd);
             free(buf);
             errno = keep;
             return NULL;
         }
-        if (got == 0) break;
         n += (size_t)got;
     }
     close(fd);

@@ -6254,6 +6254,83 @@ out:
     T("cleanup", !system(path));
 }
 
+/* a read of the run state that fails, or ends early, is an error: never a
+   shorter state that parses */
+static int rd_mode, rd_calls;
+static ssize_t rd_hook(int fd, void *buf, size_t n) {
+    int call = rd_calls++;
+    if (rd_mode == 1) { errno = EIO; return -1; }                 /* a read error */
+    if (rd_mode == 2) return call ? 0 : read(fd, buf, n / 2);     /* half, then the end */
+    if (rd_mode == 3 && !call) { errno = EINTR; return -1; }      /* interrupted: tried again */
+    return read(fd, buf, n);
+}
+
+static void test_run_state_reads(void) {
+    char home[] = "/tmp/fwrdhomeXXXXXX", root[] = "/tmp/fwrdprojXXXXXX";
+    char err[300];
+    if (!mkdtemp(home) || !mkdtemp(root)) { T("mkdtemp", false); return; }
+    char *was = str_dup(getenv("HOME")), *cwd = g_cfg.cwd;
+    setenv("HOME", home, 1);
+    g_cfg.cwd = str_dup(root);
+    Run *r = run_create(root, err, sizeof err);
+    Plan *p = plan_parse(PLAN(PT("T1", "a", "") "," PT("T2", "b", "")), root, err, sizeof err);
+    if (!r || !p || !run_save_plan(r, p) || !run_approve(r, p)) {
+        T("reads: set up", false);
+        goto out;
+    }
+    cJSON *doc = cJSON_Parse("{\"text\":\"goal\"}");
+    T("reads: goal written", run_write_json(r, "goal.json", doc));
+    cJSON_Delete(doc);
+    T("reads: every way works at first", run_load_plan(r, err, sizeof err) != NULL);
+    plan_read_fn = rd_hook;
+
+    rd_mode = 1;
+    rd_calls = 0;
+    Plan *q = run_load_plan(r, err, sizeof err);
+    T("reads: a read error is an error", !q && strstr(err, "cannot read plan.json") &&
+      strstr(err, strerror(EIO)));
+    cJSON *all = run_events(r, err, sizeof err);
+    T("reads: events with a read error are not an empty run", !all && strstr(err, "cannot read events.jsonl"));
+    cJSON_Delete(all);
+    T("reads: json with a read error", !run_read_json(r, "goal.json"));
+    T("reads: approval with a read error is not approval", !run_approved(r, p));
+
+    rd_mode = 2;
+    rd_calls = 0;
+    q = run_load_plan(r, err, sizeof err);
+    T("reads: a short read is an error", !q && strstr(err, "cannot read plan.json"));
+    rd_calls = 0;
+    all = run_events(r, err, sizeof err);
+    T("reads: short events are an error", !all && err[0]);
+    cJSON_Delete(all);
+    rd_calls = 0;
+    T("reads: a short json is none", !run_read_json(r, "goal.json"));
+    rd_calls = 0;
+    T("reads: a short approval is none", !run_approved(r, p));
+
+    rd_mode = 3;
+    rd_calls = 0;
+    q = run_load_plan(r, err, sizeof err);
+    T("reads: an interrupted read is tried again", q && q->n == 2);
+    plan_free(q);
+    rd_mode = 0;
+    plan_read_fn = read;
+    q = run_load_plan(r, err, sizeof err);
+    T("reads: and all is as before", q && q->n == 2 && run_approved(r, q));
+    plan_free(q);
+out:
+    plan_read_fn = read;
+    plan_free(p);
+    run_close(r);
+    setenv("HOME", was, 1);
+    free(was);
+    free(g_cfg.cwd);
+    g_cfg.cwd = cwd;
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", home, root);   /* our own temp dirs */
+    T("cleanup", !system(cmd));
+}
+
 /* ---------- planner.c and the read-only tools ---------- */
 
 /* out holds none of the marker, and is an error */
@@ -10184,6 +10261,7 @@ int main(int argc, char **argv) {
     test_unicode_stores();
     test_keeps_user_files();
     test_plan_parse();
+    test_run_state_reads();
     test_plan_paths();
     test_run_state();
     test_worker_events_read();
