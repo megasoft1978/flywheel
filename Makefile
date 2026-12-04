@@ -10,6 +10,9 @@ BIN     = flywheel
 TESTDIR = tests
 SAN     = build-asan
 SAN_CFLAGS = -g -O1 -Wall -Wextra -std=c17 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -fsanitize=address,undefined -fno-sanitize-recover=all
+# macOS: ASan's allocation stacks crash in a fork handler (the unit tests fork a
+# lot). Options already set are kept; this one is appended.
+ASAN_RUN = ASAN_OPTIONS="$${ASAN_OPTIONS:+$$ASAN_OPTIONS:}malloc_context_size=1"
 
 $(BIN): $(SRC)
 	$(CC) $(CFLAGS) -Isrc -Ithird_party/cjson -o $@ $(SRC) $(LDFLAGS)
@@ -69,7 +72,7 @@ $(TESTDIR)/test_mica_tui: tests/test_mica_tui.c $(MICA_DIR)/src/session.c $(MICA
 
 sanitize:
 	mkdir -p $(SAN)
-	$(MAKE) -B BIN=$(SAN)/flywheel TESTDIR=$(SAN) CFLAGS='$(SAN_CFLAGS)' test-unit test-image test-mica
+	$(ASAN_RUN) $(MAKE) -B BIN=$(SAN)/flywheel TESTDIR=$(SAN) CFLAGS='$(SAN_CFLAGS)' test-unit test-image test-mica
 
 # image loading, URL fetch guards and image message parts; both transports.
 # FW_IMAGE_TEST (tests only) lets one loopback port through the address filter.
@@ -112,8 +115,8 @@ $(SAN)/test_http_limits_mini: $(LIMITS_SRC) src/minihttp.c src/flywheel.h
 	$(CC) $(HARDEN_CFLAGS) $(HTTP_CAPS) -DFW_MINI_HTTP -o $@ $(LIMITS_SRC) src/minihttp.c
 
 test-http: $(SAN)/test_http_limits $(SAN)/test_http_limits_mini
-	./$(SAN)/test_http_limits
-	./$(SAN)/test_http_limits_mini
+	$(ASAN_RUN) ./$(SAN)/test_http_limits
+	$(ASAN_RUN) ./$(SAN)/test_http_limits_mini
 
 $(SAN)/fuzz_args: tests/fuzz_args.c $(FUZZ_COMMON) src/flywheel.h
 	@mkdir -p $(SAN)
@@ -133,7 +136,7 @@ fuzz: $(FUZZ_BINS)
 	@for t in $(FUZZ_BINS); do \
 	    FUZZ_RUNS=$(FUZZ_RUNS) FUZZ_SECONDS=$(FUZZ_SECONDS) FUZZ_SEED=$(FUZZ_SEED) \
 	    FUZZ_CRASH=$$t.crash UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_stacktrace=1 \
-	    ASAN_OPTIONS=abort_on_error=1 ./$$t || exit 1; \
+	    ASAN_OPTIONS=abort_on_error=1:malloc_context_size=1 ./$$t || exit 1; \
 	done
 
 .PHONY: test-http fuzz
