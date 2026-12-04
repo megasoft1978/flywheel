@@ -62,6 +62,13 @@ static void tui_pump(void);
 static void preview_image(const ImagePart *p);
 static void chat_request(bool begin, void *ud);
 static void chat_first(void *ud);
+static bool plan_key_wanted(int key);
+static void plan_key(int key);
+static void done_card(void);
+static int stuck_waiting(void);
+static void stuck_open(int i);
+static void orch_resume(void);
+static void orch_stop(void);
 static char *HIST[MAXHIST];
 static int hist_n, hpos = -1;
 
@@ -110,7 +117,11 @@ static struct {
     unsigned long long asked, belled;  /* questions shown, needs rung for */
     bool belled_paused, told_paused, told_done;
     bool light;                        /* the light list is open */
-    bool stepping, dirty, answer_next;
+    bool stepping, dirty;
+    int key_next;                      /* pressed while a step ran */
+    bool card;                         /* the done plan's keys are on */
+    bool final_tried;                  /* it did not run: not again by itself */
+    unsigned long long told_stuck;
     char doing[80];                    /* the scheduler's step now running */
     char note[200];                    /* a warning that stays: the preflight */
     double next;
@@ -1475,6 +1486,8 @@ static char *plan_second(const Plan *p, bool *needs) {
     free(s);
     if (orch.stepping && *orch.doing) return board_clip(orch.doing, cols - 1);
     if (*orch.note) { *needs = true; return board_clip(orch.note, cols - 1); }
+    if (orch.card)
+        return board_clip("m merge · p open PR · d full diff · u undo all · esc close", cols - 1);
     return board_idle(orch.has_engine && orch.st != SCHED_DONE ? &orch.engine : NULL, cols - 1);
 }
 
@@ -2904,7 +2917,7 @@ static bool plan_bad_reply(const char *what, const char *error, void *ud) {
     char title[64];
     snprintf(title, sizeof title, "The planner's %s was not usable", what);
     working = false;
-    int pick = tui_choose_menu(title, error, "Ask once more?", opts, 2, NULL, false);
+    int pick = tui_choose_menu(title, error, "Ask once more?", opts, 2, NULL, true);
     working = true;
     return pick == 0;
 }
@@ -2934,8 +2947,9 @@ static void run_forget(void) {
     orch.sched = NULL;
     run_close(orch.run);
     orch.run = NULL;
-    orch.has_engine = orch.light = orch.answer_next = false;
-    orch.asked = orch.belled = 0;
+    orch.has_engine = orch.light = orch.card = orch.final_tried = false;
+    orch.key_next = 0;
+    orch.asked = orch.belled = orch.told_stuck = 0;
     orch.belled_paused = orch.told_paused = orch.told_done = false;
     orch.doing[0] = orch.note[0] = 0;
     memset(orch.seen, 0, sizeof orch.seen);
@@ -3002,6 +3016,25 @@ static void ask_setup_network(void) {
     free(cmd);
 }
 
+static void on_sched_task(const PlanTask *t, const char *why, void *ud);
+static void on_sched_worker(const char *task, const cJSON *ev, void *ud);
+static void on_sched_status(const char *what, void *ud);
+static void on_sched_engine(const SchedEngine *e, void *ud);
+
+/* the scheduler of an approved run; the callbacks know its tasks by these ids */
+static Sched *plan_open(Run *run, const Plan *p, char *err, size_t cap) {
+    orch.n = p->n;
+    for (int i = 0; i < orch.n; i++) memcpy(orch.ids[i], p->t[i].id, sizeof orch.ids[i]);
+    memset(orch.seen, 0, sizeof orch.seen);
+    memset(orch.tps, 0, sizeof orch.tps);
+    orch.asked = orch.belled = orch.told_stuck = 0;
+    orch.card = orch.final_tried = orch.told_done = false;
+    SchedOpts opt = {.reviewer = true};
+    SchedUi ui = {.on_task = on_sched_task, .on_worker = on_sched_worker,
+                  .on_status = on_sched_status, .on_engine = on_sched_engine};
+    return sched_open(run, &opt, &ui, err, cap);
+}
+
 /* true: the run has started. false: still a draft */
 static bool draft_start(void) {
     /* approving would close the running one */
@@ -3027,13 +3060,8 @@ static bool draft_start(void) {
         return false;
     }
     run_forget();
-    orch.n = orch.draft->n;
-    for (int i = 0; i < orch.n; i++) memcpy(orch.ids[i], orch.draft->t[i].id, sizeof orch.ids[i]);
-    SchedOpts opt = {0};
-    SchedUi ui = {.on_task = on_sched_task, .on_worker = on_sched_worker,
-                  .on_status = on_sched_status, .on_engine = on_sched_engine};
     char err[400];
-    Sched *s = sched_open(orch.draft_run, &opt, &ui, err, sizeof err);
+    Sched *s = plan_open(orch.draft_run, orch.draft, err, sizeof err);
     if (!s) {
         push_with(YELLOW "  ✗ not started: %s. The draft is kept." RESET, err);
         return false;
@@ -3082,6 +3110,7 @@ static void plan_command(const char *goal) {
     while (*goal == ' ' || *goal == '\n') goal++;
     if (!*goal) {
         if (orch.draft) plan_view();
+        else if (orch.sched && orch.st == SCHED_DONE) done_card();
         else if (orch.sched) show_block(-1, board_list(sched_plan(orch.sched), plan_lanes(), cols - 1));
         else push_raw("  usage: /plan <what you want done>");
         return;
@@ -3188,6 +3217,7 @@ static void on_sched_task(const PlanTask *t, const char *why, void *ud) {
     if (i < 0 || orch.seen[i] == (int)t->state + 1) return;
     orch.seen[i] = (int)t->state + 1;
     if (t->state != TS_QUESTION) orch.asked &= ~(1ULL << i);
+    if (t->state != TS_FAILED && t->state != TS_BLOCKED) orch.told_stuck &= ~(1ULL << i);
     if (t->state != TS_RUNNING) orch.tps[i] = 0;
     char title[200], reason[300], b[700];
     clean_line(title, sizeof title, t->title);
@@ -3255,7 +3285,7 @@ static bool orch_needs_answer(void) {
     const Plan *p = sched_plan(orch.sched);
     for (int i = 0; i < p->n; i++)
         if (p->t[i].state == TS_QUESTION) return true;
-    return false;
+    return stuck_waiting() >= 0;
 }
 
 /* what a step left to say: questions, the pause, the end; one bell for each */
@@ -3265,8 +3295,17 @@ static void orch_report(void) {
     unsigned long long needs = 0;
     for (int i = 0; i < p->n; i++) {
         TaskState st = p->t[i].state;
-        if (st == TS_QUESTION || st == TS_REVIEW || st == TS_FAILED || st == TS_BLOCKED)
+        if (st == TS_QUESTION || (st == TS_REVIEW && sched_review_ready(orch.sched, p->t[i].id))
+            || ((st == TS_FAILED || st == TS_BLOCKED) && !p->t[i].skipped))
             needs |= 1ULL << i;
+        if ((st == TS_FAILED || st == TS_BLOCKED) && !p->t[i].skipped
+            && !(orch.told_stuck & (1ULL << i))) {
+            orch.told_stuck |= 1ULL << i;
+            cJSON *failures = sched_failures(orch.sched, p->t[i].id);
+            show_block(-1, board_stuck(p, i, sched_task_why(orch.sched, p->t[i].id), failures));
+            cJSON_Delete(failures);
+            push_with("  ↑ %s needs you · a on an empty line decides", p->t[i].id);
+        }
         const cJSON *q = st == TS_QUESTION ? sched_question(orch.sched, p->t[i].id) : NULL;
         if (!q || (orch.asked & (1ULL << i))) continue;
         orch.asked |= 1ULL << i;
@@ -3291,7 +3330,7 @@ static void orch_report(void) {
     if (orch.st == SCHED_DONE && !orch.told_done) {
         orch.told_done = true;
         char branch[300], b[500];
-        snprintf(b, sizeof b, GREEN "  ✅ plan done:" RESET " %d task%s on branch %s (merge it yourself)",
+        snprintf(b, sizeof b, GREEN "  ✅ plan done:" RESET " %d task%s on branch %s (final check next)",
                  p->n, p->n == 1 ? "" : "s",
                  clean_line(branch, sizeof branch, sched_branch(orch.sched)));
         push_raw(b);
@@ -3350,7 +3389,10 @@ static void plan_answer(void) {
     const Plan *p = sched_plan(orch.sched);
     int i = 0;
     while (i < p->n && p->t[i].state != TS_QUESTION) i++;
-    if (i == p->n) return;
+    if (i == p->n) {
+        if ((i = stuck_waiting()) >= 0) stuck_open(i);
+        return;
+    }
     char id[8], title[200], safe[160];
     snprintf(id, sizeof id, "%s", p->t[i].id);
     snprintf(title, sizeof title, "❓ %s %s", id, clean_line(safe, sizeof safe, p->t[i].title));
@@ -3437,13 +3479,434 @@ static void steer(const char *s) {
     snprintf(id, sizeof id, "%.*s", (int)(n - 1), s + 1);
     const char *text = s + n;
     while (*text == ' ') text++;
-    if (!sched_steer(orch.sched, id, text)) {
+    char err[400];
+    if (*sched_commit(orch.sched, id)) {   /* in review: a comment sends it back */
+        if (!sched_comment(orch.sched, id, text, err, sizeof err)) {
+            push_with(YELLOW "  not sent: %s" RESET, err);
+            return;
+        }
+        orch_resume();
+    } else if (!sched_steer(orch.sched, id, text)) {
         push_with(YELLOW "  not sent: %s is unknown or done, or the text is empty or too long" RESET, id);
         return;
     }
     char safe[400], b[500];
     snprintf(b, sizeof b, "  " CYAN "→ %s" RESET " %s", id, clean_line(safe, sizeof safe, text));
     push_raw(b);
+}
+
+/* ---------- review, stuck, finish (design/orchestration.md 6.7-6.10, 7) ---------- */
+
+/* long model or project text, to read and scroll */
+static void view_text(const char *title, const char *text) {
+    const char *opts[] = {"Back"};
+    char *safe = clean_text(text, true, true);
+    tui_choose_menu(title, safe ? safe : "", "", opts, 1, NULL, false);
+    free(safe);
+}
+
+static int plan_index(const Plan *p, const char *id) {
+    for (int i = 0; i < p->n; i++)
+        if (!strcmp(p->t[i].id, id)) return i;
+    return -1;
+}
+
+static int review_waiting(void) {
+    if (!orch.sched) return -1;
+    const Plan *p = sched_plan(orch.sched);
+    for (int i = 0; i < p->n; i++)
+        if (p->t[i].state == TS_REVIEW) return i;
+    return -1;
+}
+
+/* a stuck task for the owner; a skipped one only once nothing else runs */
+static int stuck_waiting(void) {
+    if (!orch.sched) return -1;
+    const Plan *p = sched_plan(orch.sched);
+    for (int skipped = 0; skipped <= (orch.st != SCHED_BUSY); skipped++)
+        for (int i = 0; i < p->n; i++)
+            if ((p->t[i].state == TS_FAILED || p->t[i].state == TS_BLOCKED)
+                && p->t[i].skipped == (skipped != 0)) return i;
+    return -1;
+}
+
+/* something changed for the scheduler: step it again */
+static void orch_resume(void) {
+    orch.st = SCHED_BUSY;
+    orch.next = 0;
+    orch.dirty = true;
+}
+
+/* a long call of the scheduler outside its step: the keys stay alive and Esc
+   stops it */
+typedef struct {
+    void (*hook)(void);
+} Aside;
+
+static Aside aside_begin(void) {
+    Aside a = {fw_tick_hook};
+    if (!working) g_abort = 0;
+    orch.stepping = true;
+    fw_tick_hook = orch_pump;
+    render_screen();
+    return a;
+}
+
+static bool aside_end(Aside a) {   /* true: the owner stopped it */
+    bool stopped = g_abort != 0;
+    fw_tick_hook = a.hook;
+    orch.stepping = false;
+    orch.doing[0] = 0;
+    if (!working) g_abort = 0;
+    return stopped;
+}
+
+static void review_open(void) {
+    int i = review_waiting();
+    if (i < 0) return;
+    char id[8], err[400] = "";
+    snprintf(id, sizeof id, "%s", sched_plan(orch.sched)->t[i].id);
+    if (!sched_review_ready(orch.sched, id)) {
+        set_notice("the second review has not finished yet");
+        render_screen();
+        return;
+    }
+    for (;;) {
+        char commit[96], title[64];
+        snprintf(commit, sizeof commit, "%s", sched_commit(orch.sched, id));
+        char *diff = *commit ? sched_diff(orch.sched, id) : NULL;
+        if (!diff) {
+            push_with(YELLOW "  %s: its diff cannot be read" RESET, id);
+            return;
+        }
+        char *body = board_review(sched_plan(orch.sched), i, sched_task_why(orch.sched, id),
+                                  sched_verdict(orch.sched, id), diff);
+        const char *opts[] = {"Approve and merge", "Comment a line", "Reject with a note",
+                              "Full diff", "Later"};
+        snprintf(title, sizeof title, "👀 %s ready for you", id);
+        int pick = tui_choose_menu(title, body, "Your call:", opts, 5, "ycnd", true);
+        free(body);
+        if (pick == 3) {
+            view_text(title, diff);
+            free(diff);
+            continue;
+        }
+        free(diff);
+        char typed[1000];
+        if (pick == 0) {
+            if (!sched_approve(orch.sched, id, commit, err, sizeof err))
+                push_with(YELLOW "  not approved: %s" RESET, err);
+            else push_with("  👀 %s approved", id);
+        } else if (pick == 1) {
+            if (!text_dialog(title, "file:line and what to change", typed, sizeof typed)) continue;
+            if (!sched_comment(orch.sched, id, typed, err, sizeof err))
+                push_with(YELLOW "  not sent: %s" RESET, err);
+        } else if (pick == 2) {
+            if (!text_dialog(title, "Why is it rejected?", typed, sizeof typed)) continue;
+            if (!sched_reject(orch.sched, id, typed, err, sizeof err))
+                push_with(YELLOW "  not rejected: %s" RESET, err);
+        } else return;
+        orch_resume();
+        render_screen();
+        return;
+    }
+}
+
+/* the second review of one task, from the idle loop */
+static void review_run(void) {
+    char id[8];
+    snprintf(id, sizeof id, "%s", sched_review_next(orch.sched));
+    char *diff = sched_diff(orch.sched, id), doing[40];
+    PlannerUi ui = {.on_status = on_sched_status};
+    snprintf(doing, sizeof doing, "second review of %s", id);
+    clean_line(orch.doing, sizeof orch.doing, doing);
+    Aside a = aside_begin();
+    sched_review(orch.sched, &ui);
+    bool stopped = aside_end(a);
+    int i = plan_index(sched_plan(orch.sched), id);
+    const cJSON *v = sched_last_verdict(orch.sched, id);
+    if (v && i >= 0)
+        show_block(-1, board_review(sched_plan(orch.sched), i, sched_task_why(orch.sched, id), v,
+                                    diff ? diff : ""));
+    free(diff);
+    if (stopped) orch_stop();
+    else orch_resume();
+    if (i >= 0 && sched_plan(orch.sched)->t[i].state == TS_REVIEW)
+        push_with("  ↑ %s ready for review · r on an empty line", id);
+    else if (v) push_with("  → sent to %s's worker as steering", id);
+    orch_report();
+    render_screen();
+}
+
+/* the plan is done: the check's result and what the owner can do now */
+static void done_card(void) {
+    const Plan *p = sched_plan(orch.sched);
+    const cJSON *final = sched_final_result(orch.sched);
+    cJSON *goal = run_read_json(orch.run, "goal.json"), *sum = sched_summary(orch.sched);
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(goal, "text"));
+    if (final) show_block(-1, board_final(p, final));
+    show_block(-1, board_done(p, text ? text : "", sched_branch(orch.sched), final, sum));
+    cJSON_Delete(goal);
+    cJSON_Delete(sum);
+    orch.card = true;
+    render_screen();
+}
+
+static void final_run(void) {
+    PlannerUi ui = {.on_status = on_sched_status};
+    Aside a = aside_begin();
+    bool ok = sched_final(orch.sched, &ui);
+    aside_end(a);
+    if (!ok) {
+        orch.final_tried = true;
+        push_raw(YELLOW "  ⚠ the final check did not run" RESET);
+    }
+    done_card();
+    fputs("\a", stdout);
+    fflush(stdout);
+}
+
+/* what waits for no key: the second review, then the final check */
+static void orch_background(void) {
+    if (!orch.sched || orch.stepping || working || want_exit) return;
+    if (sched_review_next(orch.sched)) review_run();
+    else if (orch.st == SCHED_DONE && !orch.final_tried && sched_final_due(orch.sched))
+        final_run();
+}
+
+static void card_merge(const char *from) {
+    const cJSON *final = sched_final_result(orch.sched);
+    MdBuf body = {0};
+    md_cat(&body, "Merge branch ");
+    cat_line(&body, sched_branch(orch.sched));
+    md_cat(&body, " into ");
+    cat_line(&body, *from ? from : "(no branch: detached HEAD)");
+    md_cat(&body, " with a merge commit. Refused on a tree that is not clean.\n");
+    if (!final) md_cat(&body, "\n⚠ The final check has NOT run.");
+    else {
+        if (!board_suite_ok(final)) md_cat(&body, "\n⚠ The final check FAILED.");
+        const cJSON *c;
+        cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(final, "criteria"))
+            if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(c, "met"))) {
+                md_cat(&body, "\n⚠ Not every Done criterion has evidence.");
+                break;
+            }
+    }
+    const char *opts[] = {"Merge", "No"};
+    int pick = tui_choose_menu("⚠ Merge into your branch", body.b, "Merge?", opts, 2, "yn", true);
+    free(body.b);
+    if (pick != 0) return;
+    char err[600] = "";
+    if (!sched_merge(orch.sched, err, sizeof err)) push_with(YELLOW "  ✗ not merged: %s" RESET, err);
+    else push_with(GREEN "  ✓ merged into %s" RESET, from);
+}
+
+static void card_pr(void) {
+    char remote[200], url[PATH_MAX], err[900] = "";
+    if (!sched_pr_target(orch.sched, remote, sizeof remote, url, sizeof url, err, sizeof err)) {
+        push_with(YELLOW "  ✗ no pull request: %s" RESET, err);
+        return;
+    }
+    MdBuf body = {0};
+    md_cat(&body, "Push branch ");
+    cat_line(&body, sched_branch(orch.sched));
+    md_cat(&body, " to remote ");
+    cat_line(&body, remote);
+    md_cat(&body, " (");
+    cat_line(&body, url);
+    md_cat(&body, ") and open a pull request with gh. Nothing is forced.");
+    const char *opts[] = {"Push and open it", "No"};
+    int pick = tui_choose_menu("⚠ Push and open a pull request", body.b, "Push?", opts, 2, "yn",
+                               true);
+    free(body.b);
+    if (pick != 0) return;
+    clean_line(orch.doing, sizeof orch.doing, "pushing");
+    Aside a = aside_begin();
+    bool ok = sched_pr(orch.sched, remote, err, sizeof err);
+    aside_end(a);
+    push_with(ok ? "  %s" : YELLOW "  ✗ %s" RESET, err);
+}
+
+static void card_undo(const char *from, bool merged) {
+    MdBuf body = {0};
+    if (merged) {
+        md_cat(&body, "A revert commit goes on ");
+        cat_line(&body, from);
+        md_cat(&body, ". No reset, no force push. A pull request you opened stays: close it "
+                      "yourself.");
+    } else {
+        md_cat(&body, "The run branch ");
+        cat_line(&body, sched_branch(orch.sched));
+        md_cat(&body, " and the task worktrees are removed: the plan's work is lost.");
+    }
+    const char *opts[] = {"Undo", "No"};
+    int pick = tui_choose_menu("⚠ Undo the plan", body.b, "Undo it all?", opts, 2, "yn", true);
+    free(body.b);
+    if (pick != 0) return;
+    char err[600] = "";
+    if (!sched_undo(orch.sched, err, sizeof err)) push_with(YELLOW "  ✗ not undone: %s" RESET, err);
+    else if (merged) {
+        orch.card = false;
+        push_with(GREEN "  ✓ undone: a revert commit is on %s" RESET, from);
+    } else {
+        draft_drop();
+        push_raw(GREEN "  ✓ undone: the run branch and worktrees are gone" RESET);
+    }
+}
+
+/* m, p, d, u on the done plan's card */
+static void card_key(int key) {
+    if (!orch.sched || !orch.card) return;
+    cJSON *sum = sched_summary(orch.sched);
+    const char *f = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(sum, "from"));
+    char from[300];
+    snprintf(from, sizeof from, "%s", f ? f : "");
+    bool merged = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sum, "merged"));
+    cJSON_Delete(sum);
+    if (key == 'm') card_merge(from);
+    else if (key == 'p') card_pr();
+    else if (key == 'u') card_undo(from, merged);
+    else if (key == 'd') {
+        char *diff = sched_full_diff(orch.sched);
+        if (diff && *diff) view_text("Diff of the whole plan", diff);
+        else push_raw("  no diff to show");
+        free(diff);
+    }
+    render_screen();
+}
+
+/* the task is replaced by the planner's smaller ones; they start only after the
+   owner has approved their commands */
+static void split_task(const char *id) {
+    const Plan *p = sched_plan(orch.sched);
+    int i = plan_index(p, id);
+    if (i < 0) return;
+    cJSON *failures = sched_failures(orch.sched, id);
+    char *failure = board_logs(failures, sched_task_why(orch.sched, id));
+    cJSON_Delete(failures);
+    char root[PATH_MAX], err[400] = "";
+    snprintf(root, sizeof root, "%s", run_root(orch.run));
+    PlannerUi ui = {.on_status = plan_status, .on_text = plan_text, .on_think = ui_think,
+                    .bad_reply = plan_bad_reply};
+    void (*hook)(void) = fw_tick_hook;
+    g_abort = 0;
+    working = true;
+    g_stat.phase = "splitting";
+    set_status("working…");
+    render_screen();
+    fw_tick_hook = tui_pump;
+    sched_role(orch.sched, ROLE_PLANNER, SCHED_ROLE_BEGIN);
+    Plan *parts = planner_split(root, &p->t[i], failure ? failure : "", &ui, err, sizeof err);
+    sched_role(orch.sched, ROLE_PLANNER, SCHED_ROLE_END);
+    fw_tick_hook = hook;
+    working = false;
+    think_close();
+    set_status("ready");
+    g_abort = 0;
+    free(failure);
+    Plan *next = parts ? board_split(sched_plan(orch.sched), id, parts, sched_next_id(orch.sched),
+                                     root, err, sizeof err) : NULL;
+    plan_free(parts);
+    if (!next) {
+        push_with(YELLOW "  ✗ not split: %s" RESET, err);
+        return;
+    }
+    show_block(-1, board_list(next, plan_lanes(), cols - 1));
+    char *body = board_approval(next);
+    const char *opts[] = {"Approve the new plan", "No, keep the old one"};
+    int pick = tui_choose_menu("⚠ Approve the plan's commands", body,
+                               "Replace the task? Running workers restart.", opts, 2, "yn", true);
+    free(body);
+    if (pick != 0) {
+        push_raw("  the plan is unchanged");
+    } else if (!sched_discard(orch.sched, id, err, sizeof err)) {
+        push_with(YELLOW "  ✗ not split: %s" RESET, err);
+    } else {
+        sched_close(orch.sched);
+        orch.sched = NULL;
+        if (!run_save_plan(orch.run, next) || !run_approve(orch.run, next))
+            snprintf(err, sizeof err, "the new plan could not be saved");
+        else orch.sched = plan_open(orch.run, next, err, sizeof err);
+        if (!orch.sched) {
+            push_with(YELLOW "  ✗ the run could not be reopened: %s" RESET, err);
+            draft_drop();
+        } else {
+            orch_resume();
+            push_with("  ▶ %s split: the new tasks are queued", id);
+        }
+    }
+    plan_free(next);
+    render_screen();
+}
+
+static void stuck_open(int i) {
+    char id[8], title[64], err[400] = "";
+    snprintf(id, sizeof id, "%s", sched_plan(orch.sched)->t[i].id);
+    for (;;) {
+        const Plan *p = sched_plan(orch.sched);
+        bool blocked = p->t[i].state == TS_BLOCKED;
+        cJSON *failures = sched_failures(orch.sched, id);
+        char *body = board_stuck(p, i, sched_task_why(orch.sched, id), failures);
+        char split[64], skip[64], prompt[64];
+        snprintf(split, sizeof split, "Planner splits %s into smaller steps", id);
+        snprintf(skip, sizeof skip, "Skip %s", id);
+        snprintf(prompt, sizeof prompt, "How should %s continue?", id);
+        snprintf(title, sizeof title, "%s %s", blocked ? "🔒" : "❌", id);
+        const char *opts[] = {blocked ? "Try again" : "Retry with my hint  (type it next)", split,
+                              "I fix it myself  (opens its worktree)", skip, "Show the logs  (l)",
+                              "Later"};
+        int pick = tui_choose_menu(title, body, prompt, opts, 6, "1234l", true);
+        free(body);
+        char *logs = pick == 4 ? board_logs(failures, sched_task_why(orch.sched, id)) : NULL;
+        cJSON_Delete(failures);
+        if (pick == 4) {
+            view_text(title, logs ? logs : "");
+            free(logs);
+            continue;
+        }
+        if (pick == 0) {
+            char hint[1000] = "";
+            if (!blocked && !text_dialog(title, "Your hint for the next try", hint, sizeof hint))
+                continue;
+            if (!sched_retry(orch.sched, id, hint, err, sizeof err))
+                push_with(YELLOW "  not retried: %s" RESET, err);
+            else orch_resume();
+        } else if (pick == 1) split_task(id);
+        else if (pick == 2) {
+            const char *wt = sched_hand_over(orch.sched, id, err, sizeof err);
+            if (!wt) {
+                push_with(YELLOW "  %s" RESET, err);
+                break;
+            }
+            push_with("  fix it in %s", wt);
+            MdBuf m = {0};
+            md_cat(&m, "Fix it in this worktree, with your own tools:\n\n");
+            cat_line(&m, wt);
+            md_cat(&m, "\n\nDo not commit. Then it is snapshotted and checked like a worker's "
+                       "change.");
+            const char *go[] = {"Fixed: check it now", "Later"};
+            int check = tui_choose_menu(title, m.b, "Check it?", go, 2, NULL, true);
+            free(m.b);
+            if (check != 0) break;
+            clean_line(orch.doing, sizeof orch.doing, "checking your fix");
+            Aside a = aside_begin();
+            bool ok = sched_own_fix(orch.sched, id, err, sizeof err);
+            bool stopped = aside_end(a);
+            if (!ok) push_with(YELLOW "  %s" RESET, err);
+            orch_resume();
+            if (stopped) orch_stop();
+            else orch_report();
+        } else if (pick == 3) {
+            if (!sched_skip(orch.sched, id, err, sizeof err))
+                push_with(YELLOW "  not skipped: %s" RESET, err);
+            else {
+                push_with("  ⏭ %s skipped: what depends on it stays on hold", id);
+                orch_resume();
+            }
+        }
+        break;
+    }
+    render_screen();
 }
 
 /* Esc with nothing else to close: stop the workers; the run can go on later */
@@ -3453,6 +3916,21 @@ static void orch_stop(void) {
     orch.st = SCHED_PAUSED;
     orch_report();
     render_screen();
+}
+
+/* a key of the plan on an empty line: is there something it opens? */
+static bool plan_key_wanted(int key) {
+    if (!orch.sched) return false;
+    if (key == 'a') return orch_needs_answer();
+    if (key == 'r') return review_waiting() >= 0;
+    return orch.card && (key == 'm' || key == 'p' || key == 'd' || key == 'u');
+}
+
+static void plan_key(int key) {
+    if (!plan_key_wanted(key)) return;
+    if (key == 'a') plan_answer();
+    else if (key == 'r') review_open();
+    else card_key(key);
 }
 
 /* from the idle loop, about every 100 ms */
@@ -3466,10 +3944,10 @@ static void orch_tick(void) {
     }
     if (want_exit) return;
     if (qn) drain_queue();            /* typed while the step ran */
-    if (orch.answer_next) {
-        orch.answer_next = false;
-        if (orch_needs_answer()) plan_answer();
-    }
+    int key = orch.key_next;
+    orch.key_next = 0;
+    if (key) plan_key(key);
+    orch_background();
 }
 
 static void orch_shutdown(void) {
@@ -3931,7 +4409,8 @@ static void run_slash(const char *cmd) {
         snprintf(b, sizeof b,
                  "commands: /init /clear /model /allow /status /paste /copy /mouse /help /preview /plan /lanes /exit\n"
                  "keys: ↑↓ history · Alt+Enter newline (Shift+Enter if the terminal sends it) · ^O expand/collapse cmd · PgUp/PgDn%s scroll · Esc aborts · ^C clear · ^D quit\n"
-                 "plan: /plan GOAL · space (empty input) tasks · a answer · @T2 text steers · Esc stops\n"
+                 "plan: /plan GOAL · space (empty input) tasks · a answer or decide · r review · @T2 text steers · Esc stops\n"
+                 "plan done: m merge · p open PR · d full diff · u undo\n"
                  "copy: /copy takes the last reply · /mouse lets the terminal select text\n"
                  "images: drag a file in, give an image URL, or ^V / /paste for the clipboard's\n"
                  "        click one, or /preview [N], to see it\n"
@@ -4253,12 +4732,12 @@ static void handle_key(unsigned char ch, bool busy) {
         render_screen();
         return;
     }
-    if (ch == 'a' && !ilen && (!busy || step) && orch_needs_answer()) {
+    if (!ilen && (!busy || step) && plan_key_wanted(ch)) {
         if (step) {
-            orch.answer_next = true;
-            set_notice("the question opens when this step ends");
+            orch.key_next = ch;
+            set_notice("it opens when this step ends");
             render_screen();
-        } else plan_answer();
+        } else plan_key(ch);
         return;
     }
     if (ch == 22) { clipboard_key(busy, false); return; }   /* ^V */
@@ -4270,6 +4749,7 @@ static void handle_key(unsigned char ch, bool busy) {
             if (busy && !step) { g_abort = 1; queue_clear(); set_status("aborting…"); render_screen(); }
             else if (menu_count()) { menu_dismissed = true; render_screen(); }
             else if (orch.light) { orch.light = false; render_screen(); }
+            else if (orch.card && !step) { orch.card = false; render_screen(); }
             else if (step) {
                 g_abort = 1;
                 queue_clear();

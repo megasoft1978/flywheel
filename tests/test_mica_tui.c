@@ -257,7 +257,13 @@ static void reply_ask(int cfd, const char *args) {
 
 /* /plan: the planner's four requests, then the workers of its tasks */
 static bool handle_plan(int cfd, const char *body, const char *last_msg) {
-    if (strstr(last_msg, "PLANWORK_ASK")) {    /* two questions, then a long command */
+    /* first: the reviewer's requests quote the task's objective */
+    if (strstr(last_msg, "For each numbered Done criterion")) {
+        reply(cfd, "content", "{\"criteria\":[{\"n\":1,\"met\":true,\"check\":1,\"quote\":\"\"}]}",
+              false);
+    } else if (strstr(last_msg, "Review this change. Task")) {
+        reply(cfd, "content", "{\"verdict\":\"pass\",\"comments\":[]}", false);
+    } else if (strstr(last_msg, "PLANWORK_ASK")) {    /* two questions, then a long command */
         int run = g_asks++;
         if (run == 0)
             reply_ask(cfd, "{\"kind\":\"choice\",\"text\":\"Which colour?\","
@@ -275,6 +281,11 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
         reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"paint\","
               "\"objective\":\"PLANWORK_ASK\",\"files_owned\":[\"c.txt\"],\"deps\":[],"
               "\"acceptance\":\"test -f c.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANRISK")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"risky file\","
+              "\"objective\":\"PLANWORK_A\",\"files_owned\":[\"a.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f a.txt\",\"risk\":\"high\"}],"
               "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
     } else if (strstr(last_msg, "Now write the plan")) {
         reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"first file\","
@@ -2425,6 +2436,84 @@ static void plan_guard_tests(const char *cmd) {
     system(sh);
 }
 
+/* review of a risky task, then the card of the done plan and its keys */
+static void plan_review_tests(const char *cmd) {
+    if (system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1")) {
+        printf("SKIP plan review TUI checks: no working sandbox here\n");
+        return;
+    }
+    char dir[] = "/tmp/fwplanr-XXXXXX", sh[1600];
+    plan_repo(dir);
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "review: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    type_str(s, "/plan PLANFLOW PLANRISK");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "review: goal", wait_for_text(s, "esc cancel", 8000));
+    pump(s, 150);
+    keys(s, "\r");
+    CHECK(s, "review: planner question", wait_for_text(s, "1 of 1", 5000));
+    pump(s, 700);
+    keys(s, "1");
+    CHECK(s, "review: the view", wait_for_text(s, "enter start", 8000));
+    keys(s, "\r");
+    CHECK(s, "review: approval", wait_for_text(s, "Start with these commands?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "review: ready for the owner", wait_for_text(s, "T1 ready for review", 30000));
+    pump(s, 300);
+    keys(s, "ry");          /* one burst: "r" opens it, the "y" was typed on */
+    CHECK(s, "review: the dialog", wait_for_text(s, "T1 ready for you", 3000));
+    pump(s, 100);
+    CHECK(s, "review: Later selected, typing does not approve",
+          find_row(s, "\xe2\x96\xb8 5. Later") >= 0 && find_row(s, "T1 approved") < 0);
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "review: approved", wait_for_text(s, "T1 approved", 5000));
+    CHECK(s, "done: the check ran", wait_for_text(s, "m merge", 30000) &&
+          find_row(s, "1/1 met") >= 0);
+    pump(s, 700);
+    keys(s, "d");
+    CHECK(s, "done: d shows the diff", wait_for_text(s, "Diff of the whole plan", 3000));
+    pump(s, 700);
+    keys(s, "\r");
+    pump(s, 400);
+    keys(s, "m");
+    CHECK(s, "done: merge asks first", wait_for_text(s, "Merge into your branch", 3000));
+    pump(s, 700);
+    keys(s, "\r");
+    pump(s, 400);
+    CHECK(s, "done: No is selected", !made(dir, "a.txt") && find_row(s, "merged into") < 0);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 400);
+    keys(s, "m");
+    pump(s, 400);
+    CHECK(s, "done: Esc closes the card, m is text again",
+          find_row(s, "Merge into your branch") < 0);
+    keys(s, "\x7f/plan\r");
+    CHECK(s, "done: /plan reopens it", wait_for_text(s, "m merge", 5000));
+    pump(s, 700);
+    keys(s, "m");
+    CHECK(s, "done: merge asks again", wait_for_text(s, "Merge into your branch", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "done: merged", wait_for_text(s, "merged into", 8000) && made(dir, "a.txt"));
+    pump(s, 700);
+    keys(s, "u");
+    CHECK(s, "done: undo asks first", wait_for_text(s, "Undo it all?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "done: undone by a revert", wait_for_text(s, "a revert commit is on", 8000) &&
+          !made(dir, "a.txt"));
+    pump(s, 300);
+    keys(s, "/exit\r");
+    CHECK(s, "review: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
 static void plan_tests(const char *cmd) {
     char dir[] = "/tmp/fwplan-XXXXXX", sh[1600];
     plan_repo(dir);
@@ -2885,6 +2974,7 @@ int main(int argc, char **argv) {
     branch_tests(testdir, cmd);
     plan_tests(cmd);
     plan_guard_tests(cmd);
+    plan_review_tests(cmd);
     startup_tests(testdir, abs_fw);
     stop_mock_server(srv_th);
 

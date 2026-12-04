@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -31,13 +33,16 @@ typedef struct {
     char base[OID_MAX], ptree[OID_MAX]; /* base commit; the worktree once provisioned */
     char commit[OID_MAX], tip[OID_MAX]; /* its branch if committed; tip: merge fix against */
     bool stale;                         /* committed under another plan */
+    char onto[OID_MAX];                 /* sent back: the files are changes to this */
+    cJSON *verdict;                     /* the last second review, or NULL */
+    char unreviewed[OID_MAX];           /* its review was stopped, in this life */
     char was_commit[OID_MAX], was_tip[OID_MAX];   /* before the last commit */
     char *why, *failure, *review;       /* review: why the commit waits for one */
     cJSON *question;                    /* open, or NULL */
     cJSON *answers;                     /* [{"question","answer"}] */
 } Task;
 
-typedef struct { int id; char task[8]; char *text; bool done; } Steer;
+typedef struct { int id; char task[8]; char *text; bool done, review; } Steer;
 typedef struct { char task[8]; pid_t pid; unsigned long long start; } Worker;
 typedef struct { int *v; int n; } Ids;
 
@@ -91,12 +96,19 @@ struct Sched {
     char **filters, **drivers;  /* configured names */
     int nfilters, ndrivers;
     bool preflighted, setup_net;
+    bool own_fix;               /* verifying the owner's fix: no retry follows */
+    cJSON *final;               /* the last final check, or NULL */
+    char final_skipped[OID_MAX];   /* it was stopped at this tip, in this life */
+    char merged[OID_MAX];       /* the merge into the starting branch */
+    bool reverted, undone;
+    char handed[PATH_MAX];      /* sched_hand_over's answer */
     char giterr[400];
 };
 
 static void pause_run(Sched *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void stop_lanes(Sched *s);
 static void engine_reset(Sched *s);
+static bool programs_still_off(Sched *s);
 
 /* ---------- small things ---------- */
 
@@ -232,7 +244,7 @@ static void steer_delivered(Sched *s, const int *ids, int n) {
     else cJSON_Delete(ev);
 }
 
-static bool steer_keep(Sched *s, int id, const char *task, const char *text) {
+static bool steer_keep(Sched *s, int id, const char *task, const char *text, bool review) {
     Steer *v = realloc(s->steers, (size_t)(s->nsteers + 1) * sizeof *v);
     if (!v) return false;
     s->steers = v;
@@ -241,6 +253,7 @@ static bool steer_keep(Sched *s, int id, const char *task, const char *text) {
     snprintf(v->task, sizeof v->task, "%s", task);
     v->text = str_dup(text);
     v->done = false;
+    v->review = review;
     return true;
 }
 
@@ -276,6 +289,7 @@ static void commit_keep(Task *k, const char *commit, const char *review) {
 static void tree_keep(Task *k) {
     k->tree = true;
     k->base[0] = k->ptree[0] = k->commit[0] = k->tip[0] = k->was_commit[0] = k->was_tip[0] = 0;
+    k->onto[0] = 0;
     k->stale = false;
     set_str(&k->review, NULL);
 }
@@ -305,6 +319,15 @@ static void replay_one(Sched *s, const cJSON *ev) {
         s->ref_pause[0] = 0;
     } else if (!strcmp(e, "setup_net")) {
         s->setup_net = s->plan->setup && !strcmp(str_of(ev, "command"), s->plan->setup);
+    } else if (!strcmp(e, "final")) {
+        cJSON_Delete(s->final);
+        s->final = cJSON_Duplicate(ev, true);
+    } else if (!strcmp(e, "run_merged")) {
+        set_oid(s->merged, str_of(ev, "commit"));
+    } else if (!strcmp(e, "run_reverted")) {
+        s->reverted = true;
+    } else if (!strcmp(e, "run_undone")) {
+        s->undone = true;
     } else if (!strcmp(e, "worker")) {
         const cJSON *pid = cJSON_GetObjectItemCaseSensitive(ev, "pid"),
                     *start = cJSON_GetObjectItemCaseSensitive(ev, "start");
@@ -313,7 +336,8 @@ static void replay_one(Sched *s, const cJSON *ev) {
             worker_keep(s, id, (pid_t)pid->valuedouble, (unsigned long long)start->valuedouble);
     } else if (!strcmp(e, "task_steer")) {
         const cJSON *n = cJSON_GetObjectItemCaseSensitive(ev, "id");
-        if (cJSON_IsNumber(n)) steer_keep(s, n->valueint, id, str_of(ev, "text"));
+        if (cJSON_IsNumber(n))
+            steer_keep(s, n->valueint, id, str_of(ev, "text"), !strcmp(str_of(ev, "from"), "review"));
     } else if (!strcmp(e, "steer_done")) {
         const cJSON *n;
         cJSON_ArrayForEach(n, cJSON_GetObjectItemCaseSensitive(ev, "ids"))
@@ -333,7 +357,20 @@ static void replay_one(Sched *s, const cJSON *ev) {
     } else if (!strcmp(e, "task_commit")) {
         commit_keep(k, str_of(ev, "commit"), str_of(ev, "review"));
         k->stale = strcmp(str_of(ev, "plan"), s->hash) != 0;
-    } else if (!strcmp(e, "task_reset")) commit_drop(k);
+    } else if (!strcmp(e, "task_reset")) {
+        commit_drop(k);
+        set_oid(k->onto, str_of(ev, "onto"));
+    } else if (!strcmp(e, "task_approved")) {
+        if (!strcmp(str_of(ev, "commit"), k->commit)) set_str(&k->review, NULL);
+    } else if (!strcmp(e, "task_review")) {
+        cJSON_Delete(k->verdict);
+        k->verdict = cJSON_Duplicate(ev, true);
+    } else if (!strcmp(e, "task_skip")) {
+        t->skipped = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ev, "skipped"));
+    } else if (!strcmp(e, "task_discard")) {
+        tree_keep(k);
+        k->tree = false;
+    }
     else if (!strcmp(e, "task_merge")) set_oid(k->tip, str_of(ev, "tip"));
     else if (!strcmp(e, "task_question")) {
         cJSON_Delete(k->question);
@@ -347,15 +384,16 @@ static void replay_one(Sched *s, const cJSON *ev) {
 
 /* ---------- git, as the parent runs it ---------- */
 
+static const char *const GIT_FIXED[] = {
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
+    "-c", "maintenance.auto=false", "-c", "rerere.enabled=false",
+    "-c", "core.quotePath=false", "-c", "merge.autoStash=false", NULL};
+
 /* git in dir, without hooks, monitors or an inherited repository. index: a
    private index file or NULL; in: its stdin. Returns the exit status, -1 if it
    did not run; *out (may be NULL) gets stdout, malloc'd, *len bytes */
 static int git_exec(Sched *s, const char *dir, const char *index, const Buf *in, char **out,
                     size_t *len, const char *const *args) {
-    static const char *const fixed[] = {
-        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
-        "-c", "maintenance.auto=false", "-c", "rerere.enabled=false",
-        "-c", "core.quotePath=false", "-c", "merge.autoStash=false", NULL};
     static const char *const unset[] = {
         "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
         "GIT_NAMESPACE", "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", NULL};
@@ -374,7 +412,7 @@ static int git_exec(Sched *s, const char *dir, const char *index, const Buf *in,
         argv[n++] = s->git;
         argv[n++] = "-C";
         argv[n++] = dir;
-        for (int i = 0; fixed[i]; i++) argv[n++] = fixed[i];
+        for (int i = 0; GIT_FIXED[i]; i++) argv[n++] = GIT_FIXED[i];
         for (int i = 0; i < s->nover; i++) {
             argv[n++] = "-c";
             argv[n++] = s->over[i];
@@ -524,6 +562,15 @@ static bool programs_off(Sched *s) {
     }
     free(list);
     return ok;
+}
+
+/* again before git next reads or writes a file of the owner's choosing: what was
+   configured since the run was opened is off too */
+static bool programs_still_off(Sched *s) {
+    if (programs_off(s)) return true;
+    pause_run(s, "the git configuration cannot be read, or names a filter, driver or hook with "
+                 "'=' in it");
+    return false;
 }
 
 /* a project whose own files need a filter cannot be checked out without it */
@@ -850,6 +897,7 @@ static const char OWNED_DIR[] = "a file the task owns is a directory";
 static const char *snapshot(Sched *s, const char *wt, const char *base, const PlanTask *t,
                             char tree[OID_MAX]) {
     char idx[PATH_MAX];
+    if (!programs_still_off(s)) return "the git configuration is not safe to run";
     if (!index_path(s, idx)) return "the run path is too long";
     if (GITX(s, wt, idx, NULL, NULL, NULL, "read-tree", base)
         || GITX(s, wt, idx, NULL, NULL, NULL, "add", "-u", "--", ".")) return s->giterr;
@@ -1073,6 +1121,10 @@ static GateResult gate_in_checkout(Sched *s, const char *name, const char *commi
         *out = str_dup("the checkout path is too long");
         return GATE_COULD_NOT_RUN;
     }
+    if (!programs_still_off(s)) {
+        *out = str_dup(s->paused);
+        return GATE_COULD_NOT_RUN;
+    }
     remove_checkout(s, path);   /* of an interrupted gate */
     struct stat st;
     const char *first = net_setup(s) ? s->start_at : commit;
@@ -1156,7 +1208,7 @@ static void attempt_failed(Sched *s, int i, const char *why) {
     char *text = b.s;
     if (text) utf8_sanitize(text);
     set_str(&k->failure, text);
-    if (*k->tip) set_state(s, i, TS_FAILED, text);
+    if (*k->tip || s->own_fix) set_state(s, i, TS_FAILED, text);
     else if (t->tries < SCHED_RETRIES) {
         t->tries++;
         set_state(s, i, TS_QUEUED, text);
@@ -1266,7 +1318,7 @@ static int merge_start(Sched *s, int i, char *why, size_t cap) {
     char wt[PATH_MAX], head[OID_MAX];
     Task *k = &s->t[i];
     *why = 0;
-    if (!task_wt(s, i, wt)) return 0;
+    if (!programs_still_off(s) || !task_wt(s, i, wt)) return 0;
     if (!LINE(s, wt, head, sizeof head, "rev-parse", "--verify", "-q", "MERGE_HEAD")
         || strcmp(head, k->tip)) {
         /* the commit is the snapshot: nothing of the task is outside it */
@@ -1277,6 +1329,78 @@ static int merge_start(Sched *s, int i, char *why, size_t cap) {
             || !LINE(s, wt, head, sizeof head, "rev-parse", "--verify", "-q", "MERGE_HEAD")) return 0;
     }
     return conflicts_editable(s, wt, why, cap) ? 1 : -1;
+}
+
+/* the worker merges the run tip into its commit and mends what does not fit;
+   once. failure: what the checks said of the merge, NULL for a conflict */
+static void merge_fix(Sched *s, int i, const char *tip, const char *failure) {
+    PlanTask *t = &s->plan->t[i];
+    Task *k = &s->t[i];
+    if (t->merge_fixes >= SCHED_MERGE_FIXES) {
+        set_str(&k->failure, failure);
+        set_state(s, i, TS_FAILED, failure ? failure : "merge conflict with the run branch again");
+        return;
+    }
+    t->merge_fixes++;
+    if (!run_task_state(s->run, t)) {
+        pause_run(s, "cannot write the run's events");
+        return;
+    }
+    set_oid(k->tip, tip);
+    cJSON *ev = ev_new("task_merge", t->id);
+    cJSON_AddStringToObject(ev, "tip", tip);
+    if (!record(s, ev)) return;
+    char unfit[400];
+    int started = merge_start(s, i, unfit, sizeof unfit);
+    if (!started) {
+        pause_run(s, "%s: the merge could not be started: %.300s", t->id, s->giterr);
+        return;
+    }
+    if (started < 0) {
+        utf8_sanitize(unfit);
+        set_state(s, i, TS_FAILED, unfit);
+        return;
+    }
+    set_str(&k->failure, failure);
+    set_state(s, i, TS_QUEUED, failure ? "it does not pass with the other tasks' work: the worker "
+                                         "mends it" : "merge conflict: the worker resolves it");
+}
+
+/* tasks that passed alone can break together: the project gate on the merge
+   itself, before the run branch holds it. false: not to be moved */
+static bool merged_passes(Sched *s, int i, const char *tip, const char *merged) {
+    PlanTask *t = &s->plan->t[i];
+    Task *k = &s->t[i];
+    status(s, "gate on the merged branch");
+    char *out = NULL, why[400];
+    GateResult r = gate_in_checkout(s, t->id, merged, s->plan->gate, &out);
+    if (*s->paused || g_abort) {
+        free(out);
+        return false;
+    }
+    record_gate(s, t->id, s->plan->gate, r, out);
+    bool ok = refs_same(s, why, sizeof why);
+    if (!ok) pause_refs(s, why);
+    else if (r != GATE_PASS) {
+        ok = false;
+        Buf b = {0};
+        buf_str(&b, "the project gate ");
+        buf_str(&b, r == GATE_FAIL ? "failed" : "could not run");
+        buf_str(&b, " on the merged branch: ");
+        buf_str(&b, s->plan->gate);
+        buf_str(&b, "\n");
+        size_t len = strlen(out);
+        buf_str(&b, len > FAILURE_MAX ? out + len - FAILURE_MAX : out);
+        if (b.s) utf8_sanitize(b.s);
+        if (r == GATE_FAIL) merge_fix(s, i, tip, b.s ? b.s : "the merged branch does not pass");
+        else {
+            set_str(&k->failure, b.s);
+            set_state(s, i, TS_BLOCKED, b.s);
+        }
+        free(b.s);
+    }
+    free(out);
+    return ok;
 }
 
 /* the task's commit into the run branch */
@@ -1309,37 +1433,14 @@ static void merge_task(Sched *s, int i) {
         }
         free(out);
         if (code == 1) {   /* conflict */
-            if (t->merge_fixes >= SCHED_MERGE_FIXES) {
-                set_state(s, i, TS_FAILED, "merge conflict with the run branch again");
-                return;
-            }
-            t->merge_fixes++;
-            if (!run_task_state(s->run, t)) {
-                pause_run(s, "cannot write the run's events");
-                return;
-            }
-            set_oid(k->tip, tip);
-            cJSON *ev = ev_new("task_merge", t->id);
-            cJSON_AddStringToObject(ev, "tip", tip);
-            if (!record(s, ev)) return;
-            char unfit[400];
-            int started = merge_start(s, i, unfit, sizeof unfit);
-            if (!started) {
-                pause_run(s, "%s: the merge could not be started: %.300s", t->id, s->giterr);
-                return;
-            }
-            if (started < 0) {
-                utf8_sanitize(unfit);
-                set_state(s, i, TS_FAILED, unfit);
-                return;
-            }
-            set_state(s, i, TS_QUEUED, "merge conflict: the worker resolves it");
+            merge_fix(s, i, tip, NULL);
             return;
         }
         if (code) {
             pause_run(s, "%s: the merge failed: %.300s", t->id, s->giterr);
             return;
         }
+        if (!merged_passes(s, i, tip, merged)) return;
     }
     if (checked_out(s, ref)) {
         pause_run(s, "the run branch %s is checked out: switch to another branch", s->branch);
@@ -1383,6 +1484,7 @@ static const char *risk_of(Sched *s, int i, const char *base, const char *tree) 
     const PlanTask *t = &s->plan->t[i];
     if (t->risk_high) return "the planner marked it high risk";
     if (t->tries) return "it was retried";
+    if (t->review_fixes) return "it was sent back by a review";
     if (plan_owns_config(t)) return "it owns a file the approved commands may rely on";
     if (diff_lines(s, base, tree) > SCHED_LARGE_DIFF) return "the change is large";
     return NULL;
@@ -1407,7 +1509,8 @@ static void verify(Sched *s, int i) {
     char wt[PATH_MAX], tree[OID_MAX], snap[OID_MAX], msg[600];
     bool fixing = *k->tip;
     char base[OID_MAX];
-    set_oid(base, fixing ? k->tip : k->base);   /* after a conflict fix: the run tip */
+    /* after a merge fix the run tip, also once that commit was sent back */
+    set_oid(base, fixing ? k->tip : *k->onto ? k->onto : k->base);
     status(s, "snapshot");
     if (!task_wt(s, i, wt)) return;
     const char *no = snapshot(s, wt, base, t, tree);
@@ -1734,20 +1837,30 @@ static char *brief(Sched *s, int i, const char *wt, Ids *carried) {
             buf_str(&b, "\n");
         }
     }
-    bool any = false;
-    for (int n = 0; n < s->nsteers; n++) {
-        const Steer *m = &s->steers[n];
-        if (m->done || strcmp(m->task, t->id)) continue;
-        if (!any) buf_str(&b, "\nMessages from the owner:\n");
-        any = true;
-        buf_str(&b, "- ");
-        buf_str(&b, m->text);
-        buf_str(&b, "\n");
-        ids_add(carried, m->id);
+    for (int from = 0; from < 2; from++) {   /* the owner's, then the reviewer's */
+        bool any = false;
+        for (int n = 0; n < s->nsteers; n++) {
+            const Steer *m = &s->steers[n];
+            if (m->done || m->review != from || strcmp(m->task, t->id)) continue;
+            if (!any)
+                buf_str(&b, from ? "\nA second reviewer of your change asks (your change is still in "
+                                   "these files):\n" : "\nMessages from the owner:\n");
+            any = true;
+            buf_str(&b, "- ");
+            buf_str(&b, m->text);
+            buf_str(&b, "\n");
+            ids_add(carried, m->id);
+        }
     }
-    if (*k->tip) {
-        char names[800];
-        unmerged_names(s, wt, names, sizeof names);
+    char names[800] = "";
+    if (*k->tip) unmerged_names(s, wt, names, sizeof names);
+    if (*k->tip && !*names && k->failure) {
+        buf_str(&b, "\nYour change passed alone. With the other tasks' work merged in (it is in "
+                    "these files now) the checks do not pass. Fix it in your own files, and do not "
+                    "run git add or commit:\n");
+        buf_str(&b, k->failure);
+        buf_str(&b, "\n");
+    } else if (*k->tip) {
         buf_str(&b, "\nYour change was committed, and merging the other tasks' work into it left "
                     "conflicts in: ");
         buf_str(&b, *names ? names : "your files");
@@ -1889,6 +2002,7 @@ static void start_worker(Sched *s, Lane *l, int i) {
    what that left there. With the network granted to setup the worktree is at the
    start commit until setup is over. false: the task is blocked or the run paused */
 static bool make_worktree(Sched *s, int i) {
+    if (!programs_still_off(s)) return false;
     PlanTask *t = &s->plan->t[i];
     Task *k = &s->t[i];
     char wt[PATH_MAX], ref[32], run[96], tip[OID_MAX];
@@ -2120,10 +2234,11 @@ static void drop_stale(Sched *s) {
         } else if (!ref_move(s, ref, k->base)
                    /* the index follows; a merge fix's files hold others' work */
                    || (there && GIT(s, wt, NULL, "reset", "-q",
-                                    *k->tip || *k->was_tip ? "--hard" : "--mixed"))) {
+                                    *k->tip || *k->was_tip || *k->onto ? "--hard" : "--mixed"))) {
             pause_run(s, "%s: its old commit could not be dropped: %.300s", t->id, s->giterr);
         } else if (record(s, ev_new("task_reset", t->id))) {
             commit_drop(k);
+            k->onto[0] = 0;
             set_state(s, i, TS_QUEUED, "the plan changed: done again");
         }
     }
@@ -2258,7 +2373,32 @@ void sched_role(Sched *s, Role role, SchedRoleStep step) {
     engine_tell(s);
 }
 
+/* the first task whose commit the second review has not seen; -1 */
+static int unreviewed(const Sched *s) {
+    for (int i = 0; i < s->plan->n; i++) {
+        const Task *k = &s->t[i];
+        if (s->plan->t[i].state == TS_REVIEW && *k->commit && strcmp(k->unreviewed, k->commit)
+            && strcmp(str_of(k->verdict, "commit"), k->commit)) return i;
+    }
+    return -1;
+}
+
+/* commits that wait for nothing but the merge: they need no lane */
+static void merge_waiting(Sched *s) {
+    for (int i = 0; i < s->plan->n && !*s->paused && !g_abort; i++) {
+        Task *k = &s->t[i];
+        char ref[32], at[OID_MAX];
+        task_ref(s, i, ref);
+        if (s->plan->t[i].state != TS_QUEUED || !*k->commit || *k->tip || k->review
+            || !deps_done(s, i)
+            || !LINE(s, s->root, at, sizeof at, "rev-parse", "--verify", "-q", ref)
+            || strcmp(at, k->commit)) continue;
+        if (approved(s) && task_sweep(s, i) && refs_record(s) && task_refs_ok(s, i)) merge_task(s, i);
+    }
+}
+
 static SchedStatus run_step(Sched *s) {
+    if (s->undone) return SCHED_DONE;
     if (g_abort && !*s->paused) pause_run(s, "stopped");
     if (*s->paused) {
         if (lanes_busy(s)) stop_lanes(s);   /* paused by a failed write */
@@ -2266,11 +2406,13 @@ static SchedStatus run_step(Sched *s) {
     }
     for (int n = 0; n < LANES_MAX && !*s->paused; n++)
         if (s->lane[n].task >= 0) poll_lane(s, &s->lane[n]);
+    merge_waiting(s);
     if (!*s->paused && !s->preflighted && next_task(s, 0) >= 0) preflight(s);
     unsigned long long tried = 0;   /* each task once a step */
     while (!*s->paused && !g_abort) {
         int i = next_task(s, tried);
-        if (i < 0 || !engine_ready(s) || lanes_used(s) >= s->lanes) break;
+        int kept = s->opt.reviewer && unreviewed(s) >= 0;
+        if (i < 0 || !engine_ready(s) || lanes_used(s) + kept >= s->lanes) break;
         int n = 0;
         while (n < LANES_MAX && s->lane[n].task >= 0) n++;
         if (n == LANES_MAX) break;
@@ -2420,7 +2562,7 @@ bool sched_answer(Sched *s, const char *id, const char *answer, bool grant, char
     return ok;
 }
 
-bool sched_steer(Sched *s, const char *id, const char *text) {
+static bool steer_from(Sched *s, const char *id, const char *text, bool review) {
     int i = task_index(s, id);
     if (i < 0 || !text || !*text || strlen(text) > 4000 || s->plan->t[i].state == TS_DONE) return false;
     char *clean = str_dup(text);
@@ -2432,7 +2574,8 @@ bool sched_steer(Sched *s, const char *id, const char *text) {
     cJSON *ev = ev_new("task_steer", id);
     cJSON_AddNumberToObject(ev, "id", n);
     cJSON_AddStringToObject(ev, "text", clean);
-    bool ok = record(s, ev) && steer_keep(s, n, id, clean);
+    if (review) cJSON_AddStringToObject(ev, "from", "review");
+    bool ok = record(s, ev) && steer_keep(s, n, id, clean, review);
     for (int l = 0; ok && l < LANES_MAX; l++) {
         Lane *lane = &s->lane[l];
         if (lane->task != i) continue;
@@ -2454,12 +2597,990 @@ bool sched_steer(Sched *s, const char *id, const char *text) {
     return ok;
 }
 
+bool sched_steer(Sched *s, const char *id, const char *text) {
+    return steer_from(s, id, text, false);
+}
+
 bool sched_setup_network(Sched *s, const char *cmd) {
     if (!s->plan->setup || !cmd || strcmp(cmd, s->plan->setup)) return false;
     cJSON *ev = ev_new("setup_net", NULL);
     cJSON_AddStringToObject(ev, "command", cmd);
     if (!record(s, ev)) return false;
     s->setup_net = true;
+    return true;
+}
+
+/* ---------- the owner's answers and the second review ---------- */
+
+/* task id in state a or b, with no worker on it, in a run that goes on; -1
+   with err */
+static int owner_task(Sched *s, const char *id, TaskState a, TaskState b, char *err, size_t cap) {
+    if (cap) err[0] = 0;
+    int i = task_index(s, id);
+    if (*s->paused) snprintf(err, cap, "the run is paused: continue it first");
+    else if (i < 0 || (s->plan->t[i].state != a && s->plan->t[i].state != b))
+        snprintf(err, cap, "%.8s is not waiting for that", id);
+    else {
+        for (int n = 0; n < LANES_MAX; n++)
+            if (s->lane[n].task == i) {
+                snprintf(err, cap, "its worker is still running");
+                return -1;
+            }
+        return i;
+    }
+    return -1;
+}
+
+/* nothing of the task's workers is left, and the refs are as they should be */
+static bool task_still(Sched *s, int i, char *err, size_t cap) {
+    if (!task_sweep(s, i)) snprintf(err, cap, "processes of its worker could not be stopped");
+    else if (!refs_record(s)) snprintf(err, cap, "%.200s", s->paused);
+    else return true;
+    return false;
+}
+
+/* the commit comes off the task branch; its files stay in the worktree, and
+   what they are changes to is kept */
+static bool uncommit(Sched *s, int i, char *err, size_t cap) {
+    Task *k = &s->t[i];
+    char wt[PATH_MAX], ref[32], onto[OID_MAX];
+    if (!task_still(s, i, err, cap)) return false;
+    if (!task_refs_ok(s, i) || !task_wt(s, i, wt)) {
+        snprintf(err, cap, "%.200s", s->paused);
+        return false;
+    }
+    task_ref(s, i, ref);
+    set_oid(onto, *k->was_tip ? k->was_tip : k->onto);
+    cJSON *ev = ev_new("task_reset", s->plan->t[i].id);
+    cJSON_AddStringToObject(ev, "onto", onto);
+    if (!ref_move(s, ref, k->base) || GIT(s, wt, NULL, "reset", "-q", "--mixed")) {
+        cJSON_Delete(ev);
+        pause_run(s, "%s: its commit could not be taken back: %.300s", s->plan->t[i].id, s->giterr);
+        snprintf(err, cap, "%.200s", s->paused);
+        return false;
+    }
+    if (!record(s, ev)) return false;
+    commit_drop(k);
+    set_oid(k->onto, onto);
+    return true;
+}
+
+static char *tree_diff(Sched *s, const char *a, const char *b) {
+    char *out = NULL;
+    if (GIT(s, s->root, &out, "diff-tree", "-r", "-p", "--no-renames", "--no-ext-diff",
+            "--no-textconv", a, b)) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+const char *sched_commit(const Sched *s, const char *id) {
+    int i = task_index(s, id);
+    return i >= 0 && s->plan->t[i].state == TS_REVIEW ? s->t[i].commit : "";
+}
+
+char *sched_diff(Sched *s, const char *id) {
+    int i = task_index(s, id);
+    if (i < 0 || !*s->t[i].commit) return NULL;
+    /* after a merge fix the second parent is the run tip it was made on */
+    char spec[OID_MAX + 4], base[OID_MAX];
+    snprintf(spec, sizeof spec, "%s^2", s->t[i].commit);
+    if (!LINE(s, s->root, base, sizeof base, "rev-parse", "--verify", "-q", spec)) {
+        snprintf(spec, sizeof spec, "%s^1", s->t[i].commit);
+        if (!LINE(s, s->root, base, sizeof base, "rev-parse", "--verify", "-q", spec)) return NULL;
+    }
+    return tree_diff(s, base, s->t[i].commit);
+}
+
+const cJSON *sched_verdict(const Sched *s, const char *id) {
+    int i = task_index(s, id);
+    return i >= 0 && *s->t[i].commit && !strcmp(str_of(s->t[i].verdict, "commit"), s->t[i].commit)
+           ? s->t[i].verdict : NULL;
+}
+
+const cJSON *sched_last_verdict(const Sched *s, const char *id) {
+    int i = task_index(s, id);
+    return i >= 0 ? s->t[i].verdict : NULL;
+}
+
+bool sched_review_ready(const Sched *s, const char *id) {
+    int i = task_index(s, id);
+    return i >= 0 && s->plan->t[i].state == TS_REVIEW
+           && (!s->opt.reviewer || sched_verdict(s, id)
+               || !strcmp(s->t[i].unreviewed, s->t[i].commit));
+}
+
+const char *sched_review_next(const Sched *s) {
+    double now = mono_now();
+    if (*s->paused || lanes_used(s) >= s->lanes || s->busy_until > now
+        || (s->down && s->down_until > now)) return NULL;
+    int i = unreviewed(s);
+    return i < 0 ? NULL : s->plan->t[i].id;
+}
+
+/* a request of ours on a role: it holds a lane until sched_role END */
+typedef struct {
+    Sched *s;
+    const PlannerUi *ui;
+    Role role;
+    bool generating;
+} Asked;
+
+static void asked_status(const char *what, void *ud) {
+    Asked *a = ud;
+    if (a->ui && a->ui->on_status) a->ui->on_status(what, a->ui->ud);
+}
+
+static void asked_piece(const char *piece, void *ud) {
+    (void)piece;
+    Asked *a = ud;
+    if (!a->generating) sched_role(a->s, a->role, SCHED_ROLE_TOKEN);
+    a->generating = true;
+}
+
+static PlannerUi asked_begin(Asked *a, Sched *s, Role role, const PlannerUi *ui) {
+    *a = (Asked){s, ui, role, false};
+    sched_role(s, role, SCHED_ROLE_BEGIN);
+    return (PlannerUi){.on_status = asked_status, .on_text = asked_piece, .on_think = asked_piece,
+                       .ud = a};
+}
+
+/* the task goes back to its worker with the owner's words, or the reviewer's
+   comments */
+static bool send_back(Sched *s, int i, const char *owner, const cJSON *comments, char *err,
+                      size_t cap) {
+    PlanTask *t = &s->plan->t[i];
+    if (!uncommit(s, i, err, cap)) return false;
+    bool ok = !owner || steer_from(s, t->id, owner, false);
+    const cJSON *c;
+    cJSON_ArrayForEach(c, comments) {
+        char text[900];
+        const cJSON *line = cJSON_GetObjectItemCaseSensitive(c, "line");
+        snprintf(text, sizeof text, "%.255s:%d %.500s", str_of(c, "file"),
+                 cJSON_IsNumber(line) ? line->valueint : 0, str_of(c, "text"));
+        ok = steer_from(s, t->id, text, true) && ok;
+    }
+    t->review_fixes++;
+    set_state(s, i, TS_QUEUED, owner ? "your comment: back to its worker"
+                                     : "the second review asks for changes: back to its worker");
+    if (!ok) snprintf(err, cap, "the comment could not be saved");
+    return ok;
+}
+
+void sched_review(Sched *s, const PlannerUi *ui) {
+    int i = *s->paused ? -1 : unreviewed(s);
+    if (i < 0) return;
+    PlanTask *t = &s->plan->t[i];
+    Task *k = &s->t[i];
+    char commit[OID_MAX], why[300] = "";
+    set_oid(commit, k->commit);
+    char *diff = sched_diff(s, t->id);
+    cJSON *got = NULL;
+    if (!diff) snprintf(why, sizeof why, "the diff cannot be read");
+    else if (strlen(diff) > SCHED_DIFF_MAX)   /* a part of it would not be a review */
+        snprintf(why, sizeof why, "the diff is too large for it (%zu bytes)", strlen(diff));
+    else {
+        Asked a;
+        PlannerUi u = asked_begin(&a, s, ROLE_REVIEWER, ui);
+        got = planner_review(s->root, t, diff, &u, why, sizeof why);
+        sched_role(s, ROLE_REVIEWER, SCHED_ROLE_END);
+    }
+    free(diff);
+    if (!got && g_abort) {   /* stopped: not tried again until the run is reopened */
+        set_oid(k->unreviewed, commit);
+        return;
+    }
+    utf8_sanitize(why);
+    cJSON *ev = ev_new("task_review", t->id);
+    cJSON_AddStringToObject(ev, "commit", commit);
+    cJSON_AddStringToObject(ev, "verdict", got ? str_of(got, "verdict") : "none");
+    cJSON *comments = cJSON_DetachItemFromObjectCaseSensitive(got, "comments");
+    cJSON_AddItemToObject(ev, "comments", comments ? comments : cJSON_CreateArray());
+    cJSON_AddStringToObject(ev, "error", got ? "" : why);
+    cJSON_AddStringToObject(ev, "model", s->model[ROLE_REVIEWER] ? s->model[ROLE_REVIEWER] : "");
+    cJSON_Delete(got);
+    cJSON_Delete(k->verdict);
+    k->verdict = cJSON_Duplicate(ev, true);
+    if (record(s, ev) && !strcmp(str_of(k->verdict, "verdict"), "changes")
+        && t->review_fixes < SCHED_REVIEW_FIXES)
+        send_back(s, i, NULL, cJSON_GetObjectItemCaseSensitive(k->verdict, "comments"), why,
+                  sizeof why);
+    engine_tell(s);
+}
+
+bool sched_approve(Sched *s, const char *id, const char *commit, char *err, size_t cap) {
+    int i = owner_task(s, id, TS_REVIEW, TS_REVIEW, err, cap);
+    if (i < 0) return false;
+    Task *k = &s->t[i];
+    if (!commit || !*k->commit || strcmp(commit, k->commit)) {
+        snprintf(err, cap, "the commit is not the one you were shown: look again");
+        return false;
+    }
+    if (s->opt.reviewer && !sched_verdict(s, id) && strcmp(k->unreviewed, k->commit)) {
+        snprintf(err, cap, "the second review has not run yet");
+        return false;
+    }
+    if (!task_still(s, i, err, cap)) return false;
+    if (!task_refs_ok(s, i)) {
+        snprintf(err, cap, "%.200s", s->paused);
+        return false;
+    }
+    cJSON *ev = ev_new("task_approved", id);
+    cJSON_AddStringToObject(ev, "commit", commit);
+    if (!record(s, ev)) {
+        snprintf(err, cap, "the approval could not be saved");
+        return false;
+    }
+    set_str(&k->review, NULL);
+    set_state(s, i, TS_QUEUED, "you approved it: merging next");
+    return true;
+}
+
+static bool short_text(const char *text, char *err, size_t cap) {
+    if (text && *text && strlen(text) <= 4000) return true;
+    snprintf(err, cap, "a text of at most 4000 bytes is needed");
+    return false;
+}
+
+bool sched_comment(Sched *s, const char *id, const char *text, char *err, size_t cap) {
+    int i = owner_task(s, id, TS_REVIEW, TS_REVIEW, err, cap);
+    return i >= 0 && short_text(text, err, cap) && send_back(s, i, text, NULL, err, cap);
+}
+
+bool sched_reject(Sched *s, const char *id, const char *note, char *err, size_t cap) {
+    int i = owner_task(s, id, TS_REVIEW, TS_REVIEW, err, cap);
+    if (i < 0 || !uncommit(s, i, err, cap)) return false;
+    char why[600];
+    snprintf(why, sizeof why, "rejected by you%s%.500s", note && *note ? ": " : "",
+             note ? note : "");
+    utf8_sanitize(why);
+    set_str(&s->t[i].failure, why);
+    set_state(s, i, TS_FAILED, why);
+    return true;
+}
+
+/* ---------- a stuck task ---------- */
+
+static bool skip_set(Sched *s, int i, bool skipped) {
+    if (s->plan->t[i].skipped == skipped) return true;
+    cJSON *ev = ev_new("task_skip", s->plan->t[i].id);
+    cJSON_AddBoolToObject(ev, "skipped", skipped);
+    if (!record(s, ev)) return false;
+    s->plan->t[i].skipped = skipped;
+    return true;
+}
+
+/* a commit that did not fit the run branch: its next worker merges the tip in */
+static bool tip_again(Sched *s, int i) {
+    Task *k = &s->t[i];
+    char ref[96], tip[OID_MAX];
+    snprintf(ref, sizeof ref, "refs/heads/%s", s->branch);
+    if (!*k->commit || *k->tip || s->plan->t[i].state != TS_FAILED) return true;
+    if (!LINE(s, s->root, tip, sizeof tip, "rev-parse", "--verify", "-q", ref)) return false;
+    if (is_ancestor(s, tip, k->commit)) return true;
+    cJSON *ev = ev_new("task_merge", s->plan->t[i].id);
+    cJSON_AddStringToObject(ev, "tip", tip);
+    if (!record(s, ev)) return false;
+    set_oid(k->tip, tip);
+    return true;
+}
+
+bool sched_retry(Sched *s, const char *id, const char *hint, char *err, size_t cap) {
+    int i = owner_task(s, id, TS_FAILED, TS_BLOCKED, err, cap);
+    if (i < 0) return false;
+    PlanTask *t = &s->plan->t[i];
+    Task *k = &s->t[i];
+    bool failed = t->state == TS_FAILED, hinted = hint && *hint;
+    if ((failed || hinted) && !short_text(hint, err, cap)) return false;
+    if (!task_still(s, i, err, cap)) return false;
+    if (!k->failure && k->why) set_str(&k->failure, k->why);
+    if (!tip_again(s, i) || (hinted && !steer_from(s, id, hint, false)) || !skip_set(s, i, false)) {
+        snprintf(err, cap, "the retry could not be set up");
+        return false;
+    }
+    if (failed && !*k->commit && !t->tries) t->tries = 1;   /* a retried task is risky */
+    set_state(s, i, TS_QUEUED, hinted ? "retrying with your hint" : "trying again");
+    return true;
+}
+
+bool sched_skip(Sched *s, const char *id, char *err, size_t cap) {
+    int i = owner_task(s, id, TS_FAILED, TS_BLOCKED, err, cap);
+    if (i < 0) return false;
+    if (skip_set(s, i, true)) return true;
+    snprintf(err, cap, "it could not be saved");
+    return false;
+}
+
+/* a stuck task with a worktree, nothing running in it, HEAD where it was left */
+static int fixable(Sched *s, const char *id, char *err, size_t cap) {
+    int i = owner_task(s, id, TS_FAILED, TS_BLOCKED, err, cap);
+    if (i < 0) return -1;
+    char wt[PATH_MAX];
+    struct stat st;
+    if (!s->t[i].tree || !*s->t[i].ptree || !task_wt(s, i, wt) || lstat(wt, &st)) {
+        snprintf(err, cap, "it has no worktree to fix it in");
+        return -1;
+    }
+    if (!task_still(s, i, err, cap) || !approved(s) || !task_refs_ok(s, i)) {
+        if (!*err) snprintf(err, cap, "%.200s", s->paused);
+        return -1;
+    }
+    return i;
+}
+
+const char *sched_hand_over(Sched *s, const char *id, char *err, size_t cap) {
+    int i = fixable(s, id, err, cap);
+    if (i < 0) return NULL;
+    char unfit[400];
+    if (!tip_again(s, i) || (*s->t[i].tip && !merge_start(s, i, unfit, sizeof unfit))) {
+        snprintf(err, cap, "the merge could not be started: %.200s", s->giterr);
+        return NULL;
+    }
+    return task_wt(s, i, s->handed) ? s->handed : NULL;
+}
+
+bool sched_own_fix(Sched *s, const char *id, char *err, size_t cap) {
+    int i = fixable(s, id, err, cap);
+    if (i < 0 || !skip_set(s, i, false)) return false;
+    s->own_fix = true;
+    verify(s, i);
+    s->own_fix = false;
+    engine_tell(s);
+    if (!g_abort && !*s->paused) return true;
+    snprintf(err, cap, "stopped before it was checked%s%.200s", *s->paused ? ": " : "", s->paused);
+    return false;
+}
+
+cJSON *sched_failures(Sched *s, const char *id) {
+    cJSON *out = cJSON_CreateArray();
+    char err[200];
+    cJSON *all = run_events(s->run, err, sizeof err);
+    const cJSON *ev;
+    cJSON_ArrayForEach(ev, all) {
+        if (strcmp(str_of(ev, "e"), "task_gate") || strcmp(str_of(ev, "task"), id)
+            || !strcmp(str_of(ev, "result"), "pass")) continue;
+        cJSON *one = cJSON_CreateObject();
+        cJSON_AddStringToObject(one, "gate", str_of(ev, "gate"));
+        cJSON_AddStringToObject(one, "result", str_of(ev, "result"));
+        cJSON_AddStringToObject(one, "output", str_of(ev, "output"));
+        cJSON_AddItemToArray(out, one);
+    }
+    cJSON_Delete(all);
+    return out;
+}
+
+static int id_number(const char *id) { return *id == 'T' ? atoi(id + 1) : 0; }
+
+int sched_next_id(Sched *s) {
+    int top = 0;
+    for (int i = 0; i < s->plan->n; i++)
+        if (id_number(s->plan->t[i].id) > top) top = id_number(s->plan->t[i].id);
+    char err[200];
+    cJSON *all = run_events(s->run, err, sizeof err);
+    const cJSON *ev;
+    cJSON_ArrayForEach(ev, all)
+        if (id_number(str_of(ev, "task")) > top) top = id_number(str_of(ev, "task"));
+    cJSON_Delete(all);
+    return top + 1;
+}
+
+bool sched_discard(Sched *s, const char *id, char *err, size_t cap) {
+    int i = owner_task(s, id, TS_FAILED, TS_BLOCKED, err, cap);
+    if (i < 0 || !task_still(s, i, err, cap)) return false;
+    Task *k = &s->t[i];
+    if (k->tree) {
+        char wt[PATH_MAX], ref[32];
+        struct stat st;
+        task_ref(s, i, ref);
+        if (task_wt(s, i, wt)) remove_checkout(s, wt);
+        if (!task_wt(s, i, wt) || !lstat(wt, &st)
+            || (*ref_val(s->refs, ref) && !ref_move(s, ref, ""))) {
+            snprintf(err, cap, "its worktree or branch could not be removed: %.200s", s->giterr);
+            return false;
+        }
+    }
+    if (!record(s, ev_new("task_discard", id))) {
+        snprintf(err, cap, "it could not be saved");
+        return false;
+    }
+    tree_keep(k);
+    k->tree = false;
+    return true;
+}
+
+/* ---------- the final check ---------- */
+
+static bool run_tip(Sched *s, char tip[OID_MAX]) {
+    char ref[96];
+    snprintf(ref, sizeof ref, "refs/heads/%s", s->branch);
+    return LINE(s, s->root, tip, OID_MAX, "rev-parse", "--verify", "-q", ref);
+}
+
+static bool all_done(const Sched *s) {
+    for (int i = 0; i < s->plan->n; i++)
+        if (s->plan->t[i].state != TS_DONE) return false;
+    return true;
+}
+
+bool sched_final_due(const Sched *s) {
+    if (*s->paused || s->undone || *s->merged || !all_done(s)) return false;
+    char ref[96], tip[OID_MAX];
+    snprintf(ref, sizeof ref, "refs/heads/%s", s->branch);
+    const char *val = ref_val(s->refs, ref);
+    snprintf(tip, sizeof tip, "%.*s", (int)strcspn(val, " "), val);
+    return *tip && strcmp(str_of(s->final, "tip"), tip) && strcmp(s->final_skipped, tip);
+}
+
+const cJSON *sched_final_result(const Sched *s) { return s->final; }
+
+#define CHECK_SHOWN 2000   /* bytes of a check's output, from its end */
+
+static const char *tail_of(const char *s, size_t n) {
+    size_t len = strlen(s);
+    if (len <= n) return s;
+    s += len - n;
+    while ((*s & 0xC0) == 0x80) s++;   /* not inside a character */
+    return s;
+}
+
+/* the quote is in what the check printed; a check that printed nothing has only
+   its exit status to show */
+static bool quoted(const char *output, const char *quote) {
+    if (!strcmp(output, "(no output)") || !output[strspn(output, " \t\r\n")]) return true;
+    while (*quote == ' ' || *quote == '\n') quote++;
+    size_t n = strlen(quote);
+    while (n && (quote[n - 1] == ' ' || quote[n - 1] == '\n')) n--;
+    char *q = str_ndup(quote, n);
+    bool ok = q && n && (n >= 4 || !strcmp(q, output)) && strstr(output, q);
+    free(q);
+    return ok;
+}
+
+/* each Done criterion, ticked only when a check that passed is named for it and
+   the quoted words are really in that check's output */
+static cJSON *judged(const cJSON *done, const cJSON *checks, const cJSON *reply) {
+    cJSON *out = cJSON_CreateArray();
+    const cJSON *d, *c;
+    int j = 0;
+    cJSON_ArrayForEach(d, done) {
+        j++;
+        if (!cJSON_IsString(d)) continue;
+        char evidence[500] = "";
+        cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(reply, "criteria")) {
+            const cJSON *n = cJSON_GetObjectItemCaseSensitive(c, "n"),
+                        *at = cJSON_GetObjectItemCaseSensitive(c, "check");
+            if (!cJSON_IsNumber(n) || n->valuedouble != j || !cJSON_IsNumber(at)
+                || !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(c, "met"))) continue;
+            const cJSON *check = at->valueint >= 1 ? cJSON_GetArrayItem(checks, at->valueint - 1) : NULL;
+            const char *output = str_of(check, "output"), *quote = str_of(c, "quote");
+            if (strcmp(str_of(check, "result"), "pass") || !quoted(output, quote)) continue;
+            bool silent = !strcmp(output, "(no output)") || !*output;
+            snprintf(evidence, sizeof evidence, "%.200s: %.250s", str_of(check, "cmd"),
+                     silent ? "passed, no output" : quote);
+            utf8_sanitize(evidence);
+            break;
+        }
+        cJSON *one = cJSON_CreateObject();
+        cJSON_AddStringToObject(one, "text", d->valuestring);
+        cJSON_AddBoolToObject(one, "met", *evidence != 0);
+        cJSON_AddStringToObject(one, "evidence", evidence);
+        cJSON_AddItemToArray(out, one);
+    }
+    return out;
+}
+
+bool sched_final(Sched *s, const PlannerUi *ui) {
+    char tip[OID_MAX], why[400] = "";
+    if (*s->paused || !all_done(s) || !approved(s) || !refs_record(s) || !run_tip(s, tip))
+        return false;
+    cJSON *checks = cJSON_CreateArray();
+    Buf facts = {0};
+    bool stopped = false;
+    int n = 0;
+    for (int i = -1; i < s->plan->n && !stopped; i++) {
+        const char *cmd = i < 0 ? s->plan->gate : s->plan->t[i].acceptance;
+        bool seen = i >= 0 && !strcmp(cmd, s->plan->gate);
+        for (int j = 0; j < i; j++) seen = seen || !strcmp(cmd, s->plan->t[j].acceptance);
+        if (seen) continue;
+        status(s, cmd);
+        char *out = NULL;
+        GateResult r = gate_in_checkout(s, "final", tip, cmd, &out);
+        stopped = *s->paused || g_abort;
+        if (!stopped && !refs_same(s, why, sizeof why)) {
+            pause_refs(s, why);
+            stopped = true;
+        }
+        if (!stopped) {
+            char *shown = str_dup(tail_of(out, CHECK_SHOWN));
+            if (shown) utf8_sanitize(shown);
+            const char *result = r == GATE_PASS ? "pass" : r == GATE_FAIL ? "fail" : "could not run";
+            cJSON *one = cJSON_CreateObject();
+            cJSON_AddStringToObject(one, "cmd", cmd);
+            cJSON_AddStringToObject(one, "result", result);
+            cJSON_AddStringToObject(one, "output", shown ? shown : "");
+            cJSON_AddItemToArray(checks, one);
+            char head[64];
+            snprintf(head, sizeof head, "\nCheck %d (%s): $ ", ++n, result);
+            buf_str(&facts, head);
+            buf_str(&facts, cmd);
+            buf_str(&facts, "\n");
+            buf_str(&facts, shown ? shown : "");
+            buf_str(&facts, "\n");
+            free(shown);
+        }
+        free(out);
+    }
+    cJSON *goal = run_read_json(s->run, "goal.json"), *reply = NULL;
+    const cJSON *done = cJSON_GetObjectItemCaseSensitive(goal, "done"), *d;
+    why[0] = 0;
+    if (!stopped && cJSON_GetArraySize(done)) {
+        Buf all = {0};
+        buf_str(&all, "Done criteria:\n");
+        int j = 0;
+        cJSON_ArrayForEach(d, done) {
+            char at[16];
+            snprintf(at, sizeof at, "%d. ", ++j);
+            buf_str(&all, at);
+            buf_str(&all, cJSON_IsString(d) ? d->valuestring : "");
+            buf_str(&all, "\n");
+        }
+        buf_str(&all, facts.s ? facts.s : "");
+        Asked a;
+        PlannerUi u = asked_begin(&a, s, ROLE_REVIEWER, ui);
+        reply = all.bad ? NULL : planner_evidence(s->root, all.s, &u, why, sizeof why);
+        sched_role(s, ROLE_REVIEWER, SCHED_ROLE_END);
+        free(all.s);
+        stopped = !reply && g_abort;
+    }
+    if (!stopped) {
+        utf8_sanitize(why);
+        cJSON *ev = ev_new("final", NULL);
+        cJSON_AddStringToObject(ev, "tip", tip);
+        cJSON_AddItemToObject(ev, "criteria", judged(done, checks, reply));
+        cJSON_AddItemToObject(ev, "checks", checks);
+        checks = NULL;
+        cJSON_AddStringToObject(ev, "error", reply ? "" : why);
+        cJSON_Delete(s->final);
+        s->final = cJSON_Duplicate(ev, true);
+        record(s, ev);
+    } else set_oid(s->final_skipped, tip);
+    cJSON_Delete(reply);
+    cJSON_Delete(goal);
+    cJSON_Delete(checks);
+    free(facts.s);
+    engine_tell(s);
+    return !stopped;
+}
+
+/* ---------- after done: only on the owner's key press ---------- */
+
+static const char *short_ref(const char *ref) {
+    return strncmp(ref, "refs/heads/", 11) ? ref : ref + 11;
+}
+
+cJSON *sched_summary(Sched *s) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "from", short_ref(s->from));
+    char tip[OID_MAX], *out = NULL;
+    size_t len = 0;
+    long files = 0, added = 0, removed = 0;
+    if (!s->undone && run_tip(s, tip)
+        && !GITX(s, s->root, NULL, NULL, &out, &len, "diff-tree", "-r", "-z", "--numstat",
+                 "--no-renames", "--no-ext-diff", "--no-textconv", s->start_at, tip) && out)
+        for (size_t at = 0; at < len; at += strlen(out + at) + 1, files++) {
+            char *end;
+            added += strtol(out + at, &end, 10);   /* "-" for a binary file */
+            if (*end == '\t') removed += strtol(end + 1, NULL, 10);
+        }
+    free(out);
+    int answers = 0;
+    char err[200];
+    cJSON *all = run_events(s->run, err, sizeof err);
+    const cJSON *ev;
+    cJSON_ArrayForEach(ev, all) answers += !strcmp(str_of(ev, "e"), "task_answer");
+    cJSON_Delete(all);
+    cJSON_AddNumberToObject(o, "files", (double)files);
+    cJSON_AddNumberToObject(o, "added", (double)added);
+    cJSON_AddNumberToObject(o, "removed", (double)removed);
+    cJSON_AddNumberToObject(o, "answers", answers);
+    cJSON_AddBoolToObject(o, "merged", *s->merged != 0);
+    cJSON_AddBoolToObject(o, "reverted", s->reverted);
+    cJSON_AddBoolToObject(o, "undone", s->undone);
+    return o;
+}
+
+char *sched_full_diff(Sched *s) {
+    char tip[OID_MAX];
+    return !s->undone && run_tip(s, tip) ? tree_diff(s, s->start_at, tip) : NULL;
+}
+
+/* the plan is done and its run branch is there */
+static bool finished(Sched *s, char *err, size_t cap) {
+    if (cap) err[0] = 0;
+    if (s->undone) snprintf(err, cap, "this run was undone");
+    else if (*s->paused) snprintf(err, cap, "the run is paused: continue it first");
+    else if (!all_done(s) || lanes_busy(s)) snprintf(err, cap, "not every task is done");
+    else if (!refs_record(s)) snprintf(err, cap, "%.200s", s->paused);
+    else return true;
+    return false;
+}
+
+static bool tree_clean(Sched *s, char *err, size_t cap) {
+    char *out = NULL;
+    bool ok = programs_still_off(s)
+              && !GIT(s, s->root, &out, "status", "--porcelain", "-z", "--untracked-files=normal")
+              && out;
+    if (!ok) snprintf(err, cap, "the working tree's state cannot be read: %.200s", s->giterr);
+    else if (*out) {
+        snprintf(err, cap, "the working tree is not clean (%.120s): commit or stash first", out);
+        ok = false;
+    }
+    free(out);
+    return ok;
+}
+
+/* moves the starting branch from where it is to oid, a descendant; the
+   checkout follows when it is the project's own */
+static bool owner_advance(Sched *s, const char *oid, char *err, size_t cap) {
+    char head[300];
+    bool here = LINE(s, s->root, head, sizeof head, "symbolic-ref", "-q", "HEAD")
+                && !strcmp(head, s->from);
+    if (!here) {
+        if (checked_out(s, s->from))
+            snprintf(err, cap, "%.80s is checked out in another worktree", short_ref(s->from));
+        else if (!ref_move(s, s->from, oid))
+            snprintf(err, cap, "%.80s could not be moved: %.200s", short_ref(s->from), s->giterr);
+        else return true;
+        return false;
+    }
+    if (GIT(s, s->root, NULL, "merge", "-q", "--ff-only", "--no-overwrite-ignore", "--no-verify",
+            "--no-verify-signatures", oid)) {
+        snprintf(err, cap, "git refused: %.300s", s->giterr);
+        return false;
+    }
+    char val[OID_MAX + 1];
+    snprintf(val, sizeof val, "%s ", oid);
+    ref_set(s->refs, s->from, val);
+    refs_save(s, NULL, NULL, NULL);
+    return true;
+}
+
+/* a merge of two commits as a new commit nothing points at yet. 0: made; 1:
+   they conflict; -1: git failed */
+static int merge_commit(Sched *s, const char *ours, const char *theirs, const char *second,
+                        const char *msg, char out[OID_MAX]) {
+    char *tree = NULL;
+    int code = GIT(s, s->root, &tree, "merge-tree", "--write-tree", ours, theirs);
+    if (!code && tree) {
+        tree[strcspn(tree, "\n")] = 0;
+        if (!commit_tree(s, tree, ours, second, msg, out)) code = -1;
+    } else if (code != 1) code = -1;
+    free(tree);
+    return code;
+}
+
+static bool branch_tip(Sched *s, char tip[OID_MAX], char *err, size_t cap) {
+    if (!*s->from)
+        snprintf(err, cap, "the plan started on a detached HEAD: there is no branch to merge into");
+    else if (!LINE(s, s->root, tip, OID_MAX, "rev-parse", "--verify", "-q", s->from))
+        snprintf(err, cap, "the branch %.80s is gone", short_ref(s->from));
+    else return true;
+    return false;
+}
+
+bool sched_merge(Sched *s, char *err, size_t cap) {
+    if (!finished(s, err, cap)) return false;
+    char ours[OID_MAX], run[OID_MAX], merged[OID_MAX], msg[200];
+    if (*s->merged) {
+        snprintf(err, cap, s->reverted ? "this run was undone" : "it is merged already");
+        return false;
+    }
+    if (!branch_tip(s, ours, err, cap)) return false;
+    if (!run_tip(s, run) || is_ancestor(s, run, ours)) {
+        snprintf(err, cap, "%.80s holds the run branch already, or it is gone", short_ref(s->from));
+        return false;
+    }
+    if (!tree_clean(s, err, cap)) return false;
+    snprintf(msg, sizeof msg, "merge branch '%s'", s->branch);
+    int code = merge_commit(s, ours, run, run, msg, merged);
+    if (code) {
+        if (code == 1)
+            snprintf(err, cap, "merging %s into %.80s conflicts: aborted, nothing changed",
+                     s->branch, short_ref(s->from));
+        else snprintf(err, cap, "the merge failed: %.300s", s->giterr);
+        return false;
+    }
+    if (!owner_advance(s, merged, err, cap)) return false;
+    cJSON *ev = ev_new("run_merged", NULL);
+    cJSON_AddStringToObject(ev, "commit", merged);
+    cJSON_AddStringToObject(ev, "before", ours);
+    set_oid(s->merged, merged);
+    record(s, ev);
+    return true;
+}
+
+/* ---------- push and pull request ---------- */
+
+#define HOST_TIMEOUT 300    /* seconds, a push or gh */
+#define HOST_SHOWN   2000   /* bytes of their output kept */
+
+/* git push or gh, as the owner's, but in a session of their own with no input:
+   neither can stop to ask. *out: the end of what they printed. -1: not run */
+static int host_run(const char *dir, const char *const *argv, char *out, size_t cap) {
+    static const char *const unset[] = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                                        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", NULL};
+    *out = 0;
+    FILE *f = tmpfile();
+    pid_t pid = f ? fork() : -1;
+    if (pid == 0) {
+        setsid();
+        int null = open("/dev/null", O_RDONLY);
+        if (null < 0 || dup2(null, 0) < 0 || dup2(fileno(f), 1) < 0 || dup2(fileno(f), 2) < 0
+            || chdir(dir)) _exit(127);
+        for (int i = 0; unset[i]; i++) unsetenv(unset[i]);
+        setenv("GIT_TERMINAL_PROMPT", "0", 1);
+        setenv("GH_PROMPT_DISABLED", "1", 1);
+        setenv("GH_NO_UPDATE_NOTIFIER", "1", 1);
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    int st = 0, code = -1;
+    if (pid > 0) {
+        double until = mono_now() + HOST_TIMEOUT;
+        pid_t w;
+        while (!(w = waitpid(pid, &st, WNOHANG)) || (w < 0 && errno == EINTR)) {
+            if (g_abort || mono_now() > until) kill(-pid, SIGKILL);
+            if (fw_tick_hook) fw_tick_hook();
+            usleep(50000);
+        }
+        if (w == pid && WIFEXITED(st)) code = WEXITSTATUS(st);
+        long end = !fseek(f, 0, SEEK_END) ? ftell(f) : 0;
+        if (end > 0 && !fseek(f, end >= (long)cap ? end - (long)cap + 1 : 0, SEEK_SET)) {
+            size_t n = fread(out, 1, cap - 1, f);
+            while (n && out[n - 1] == '\n') n--;
+            out[n] = 0;
+        }
+        utf8_sanitize(out);
+    }
+    if (f) fclose(f);
+    return code;
+}
+
+/* name is one of the repository's remotes; with name NULL the one the starting
+   branch tracks, else origin, else the only one */
+static bool remote_pick(Sched *s, const char *name, char *remote, size_t cap) {
+    char *list = NULL, set[200] = "", key[200], only[200] = "";
+    bool origin = false, tracked = false, found = false;
+    int n = 0;
+    if (!name && *s->from) {
+        snprintf(key, sizeof key, "branch.%.150s.remote", short_ref(s->from));
+        if (!LINE(s, s->root, set, sizeof set, "config", "--get", key)) *set = 0;
+    }
+    if (!GIT(s, s->root, &list, "remote") && list) {
+        char *save = NULL;
+        for (char *l = strtok_r(list, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+            if (*l == '-' || strlen(l) >= sizeof only) continue;
+            n++;
+            snprintf(only, sizeof only, "%s", l);
+            origin = origin || !strcmp(l, "origin");
+            tracked = tracked || !strcmp(l, set);
+            found = found || (name && !strcmp(l, name));
+        }
+    }
+    free(list);
+    const char *pick = name ? (found ? name : NULL)
+                       : tracked ? set : origin ? "origin" : n == 1 ? only : NULL;
+    if (pick) snprintf(remote, cap, "%s", pick);
+    return pick != NULL;
+}
+
+/* without a user or password in it */
+static void url_shown(const char *url, char *out, size_t cap) {
+    const char *at = strstr(url, "://"), *host = at ? at + 3 : url, *skip = host;
+    for (const char *p = host; at && *p && *p != '/'; p++)
+        if (*p == '@') skip = p + 1;
+    snprintf(out, cap, "%.*s%s", (int)(host - url), url, skip);
+}
+
+bool sched_pr_target(Sched *s, char *remote, size_t rcap, char *url, size_t ucap, char *err,
+                     size_t cap) {
+    char full[PATH_MAX];
+    if (!finished(s, err, cap)) return false;
+    if (!remote_pick(s, NULL, remote, rcap))
+        snprintf(err, cap, "there is no remote to push to (several, none named origin, or none)");
+    else if (!LINE(s, s->root, full, sizeof full, "remote", "get-url", "--push", remote))
+        snprintf(err, cap, "the remote %.80s has no address", remote);
+    else {
+        url_shown(full, url, ucap);
+        return true;
+    }
+    return false;
+}
+
+static void pr_open(Sched *s, const char *remote, char *msg, size_t cap) {
+    char gh[PATH_MAX], url[PATH_MAX] = "", out[HOST_SHOWN], link[300] = "";
+    struct stat rs;
+    if (stat(s->root, &rs) || !fw_find_program("gh", &rs, false, gh)) {
+        snprintf(msg, cap, "pushed %s to %s. gh is not installed: open the pull request yourself",
+                 s->branch, remote);
+    } else {
+        cJSON *goal = run_read_json(s->run, "goal.json");
+        char title[201];
+        snprintf(title, sizeof title, "%s", *str_of(goal, "text") ? str_of(goal, "text") : s->branch);
+        title[strcspn(title, "\n")] = 0;
+        utf8_sanitize(title);
+        cJSON_Delete(goal);
+        Buf body = {0};
+        buf_str(&body, "Done criteria:\n");
+        const cJSON *c;
+        cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(s->final, "criteria")) {
+            buf_str(&body, cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(c, "met"))
+                           ? "- [x] " : "- [ ] ");
+            buf_str(&body, str_of(c, "text"));
+            buf_str(&body, "\n");
+        }
+        const char *argv[16] = {gh, "pr", "create", "--head", s->branch, "--title", title,
+                                "--body", body.s ? body.s : ""};
+        int n = 9;
+        if (*s->from) {
+            argv[n++] = "--base";
+            argv[n++] = short_ref(s->from);
+        }
+        /* the repository that was pushed to, when gh can read its address */
+        if (LINE(s, s->root, url, sizeof url, "remote", "get-url", "--push", remote)
+            && (!strncmp(url, "https://", 8) || !strncmp(url, "ssh://", 6)
+                || !strncmp(url, "git@", 4))) {
+            argv[n++] = "--repo";
+            argv[n++] = url;
+        }
+        int code = host_run(s->root, argv, out, sizeof out);
+        free(body.s);
+        for (const char *p = out; (p = strstr(p, "https://")); p++)
+            snprintf(link, sizeof link, "%.*s", (int)strcspn(p, " \r\n"), p);
+        if (code)
+            snprintf(msg, cap, "pushed %s to %s, but gh failed: %.300s", s->branch, remote,
+                     tail_of(out, 300));
+        else snprintf(msg, cap, "pull request opened: %s", *link ? link : "(gh gave no address)");
+        if (code) *link = 0;
+    }
+    cJSON *ev = ev_new("run_pr", NULL);
+    cJSON_AddStringToObject(ev, "remote", remote);
+    cJSON_AddStringToObject(ev, "url", link);
+    record(s, ev);
+}
+
+bool sched_pr(Sched *s, const char *remote, char *msg, size_t cap) {
+    char name[200], spec[200], out[HOST_SHOWN];
+    if (!finished(s, msg, cap)) return false;
+    if (!remote_pick(s, remote, name, sizeof name)) {
+        snprintf(msg, cap, "there is no remote of that name");
+        return false;
+    }
+    if (!programs_still_off(s)) {
+        snprintf(msg, cap, "%.200s", s->paused);
+        return false;
+    }
+    snprintf(spec, sizeof spec, "refs/heads/%s:refs/heads/%s", s->branch, s->branch);
+    const char **argv = calloc(2 * (size_t)s->nover + 32, sizeof *argv);
+    if (!argv) {
+        snprintf(msg, cap, "out of memory");
+        return false;
+    }
+    int n = 0;
+    argv[n++] = s->git;
+    argv[n++] = "-C";
+    argv[n++] = s->root;
+    for (int i = 0; GIT_FIXED[i]; i++) argv[n++] = GIT_FIXED[i];
+    for (int i = 0; i < s->nover; i++) {
+        argv[n++] = "-c";
+        argv[n++] = s->over[i];
+    }
+    const char *const push[] = {"push", "--no-verify", "--no-follow-tags",
+                                "--recurse-submodules=no", name, spec, NULL};
+    for (int i = 0; push[i]; i++) argv[n++] = push[i];
+    int code = host_run(s->root, argv, out, sizeof out);
+    free(argv);
+    if (code) {
+        snprintf(msg, cap, "the push failed, nothing was forced: %.400s", tail_of(out, 400));
+        return false;
+    }
+    pr_open(s, name, msg, cap);
+    return true;
+}
+
+/* ---------- undo ---------- */
+
+static bool revert_merge(Sched *s, char *err, size_t cap) {
+    char ours[OID_MAX], spec[OID_MAX + 16], before[OID_MAX], back[OID_MAX], done[OID_MAX], msg[200];
+    if (s->reverted) {
+        snprintf(err, cap, "this run was undone");
+        return false;
+    }
+    if (!branch_tip(s, ours, err, cap)) return false;
+    if (!is_ancestor(s, s->merged, ours)) {
+        snprintf(err, cap, "the merge is no longer on %.80s: nothing to revert", short_ref(s->from));
+        return false;
+    }
+    if (!tree_clean(s, err, cap)) return false;
+    /* what the merge changed, taken back: a three-way merge of the branch with
+       the merge's first parent, from the merge */
+    snprintf(spec, sizeof spec, "%s^1^{tree}", s->merged);
+    snprintf(msg, sizeof msg, "Revert \"merge branch '%s'\"", s->branch);
+    int code = -1;
+    if (LINE(s, s->root, before, sizeof before, "rev-parse", "--verify", "-q", spec)
+        && commit_tree(s, before, s->merged, NULL, "before the merge", back))
+        code = merge_commit(s, ours, back, NULL, msg, done);
+    if (code) {
+        if (code == 1)
+            snprintf(err, cap, "reverting conflicts with later work on %.80s: nothing changed",
+                     short_ref(s->from));
+        else snprintf(err, cap, "the revert failed: %.300s", s->giterr);
+        return false;
+    }
+    if (!owner_advance(s, done, err, cap)) return false;
+    cJSON *ev = ev_new("run_reverted", NULL);
+    cJSON_AddStringToObject(ev, "commit", done);
+    s->reverted = true;
+    record(s, ev);
+    return true;
+}
+
+bool sched_undo(Sched *s, char *err, size_t cap) {
+    if (!finished(s, err, cap)) return false;
+    if (*s->merged) return revert_merge(s, err, cap);
+    char run[96];
+    snprintf(run, sizeof run, "refs/heads/%s", s->branch);
+    if (checked_out(s, run)) {
+        snprintf(err, cap, "the run branch %s is checked out: switch to another one", s->branch);
+        return false;
+    }
+    for (int i = 0; i < s->plan->n; i++) {
+        const Task *k = &s->t[i];
+        if (!k->tree) continue;
+        char wt[PATH_MAX], ref[32];
+        struct stat st;
+        task_ref(s, i, ref);
+        if (!task_wt(s, i, wt)) continue;
+        remove_checkout(s, wt);
+        if (!lstat(wt, &st)) {
+            snprintf(err, cap, "%s: its worktree could not be removed", s->plan->t[i].id);
+            return false;
+        }
+        /* a task branch with commits of someone else stays */
+        if (*ref_val(s->refs, ref) && (branch_at(s, ref, k->commit) || branch_at(s, ref, k->base))
+            && !ref_move(s, ref, "")) {
+            snprintf(err, cap, "%s: its branch could not be removed: %.200s", s->plan->t[i].id,
+                     s->giterr);
+            return false;
+        }
+    }
+    if (!ref_move(s, run, "")) {
+        snprintf(err, cap, "the run branch could not be removed: %.200s", s->giterr);
+        return false;
+    }
+    s->undone = true;
+    record(s, ev_new("run_undone", NULL));
     return true;
 }
 
@@ -2471,6 +3592,7 @@ void sched_close(Sched *s) {
         free(k->why);
         free(k->failure);
         free(k->review);
+        cJSON_Delete(k->verdict);
         cJSON_Delete(k->question);
         cJSON_Delete(k->answers);
     }
@@ -2488,6 +3610,7 @@ void sched_close(Sched *s) {
     free(s->steers);
     free(s->workers);
     cJSON_Delete(s->refs);
+    cJSON_Delete(s->final);
     plan_free(s->plan);
     free(s);
 }
@@ -2675,6 +3798,10 @@ static bool open_run(Sched *s, char *err, size_t cap) {
     const cJSON *ev;
     cJSON_ArrayForEach(ev, all) replay_one(s, ev);
     cJSON_Delete(all);
+    if (s->undone) {
+        snprintf(err, cap, "this run was undone");
+        return false;
+    }
     if (!run_resume(s->run, s->plan, worker_stop, NULL, err, cap)) return false;
     if (!task_sweep(s, -1)) {
         snprintf(err, cap, "processes of an earlier worker could not be stopped");

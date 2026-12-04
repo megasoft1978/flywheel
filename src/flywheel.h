@@ -284,6 +284,7 @@ typedef struct {
     char *acceptance;             /* shell command */
     bool risk_high;
     /* runtime: never read from the model, rebuilt from events.jsonl */
+    bool skipped;                 /* failed or blocked, and the owner left it */
     TaskState state;
     int tries, review_fixes, merge_fixes, slot;
 } PlanTask;
@@ -452,6 +453,8 @@ bool  worker_sweep(pid_t pid, unsigned long long start);
    T<n>/diff and T<n>/summary of the run. */
 #define SCHED_RETRIES     2     /* after a failed gate */
 #define SCHED_MERGE_FIXES 1
+#define SCHED_REVIEW_FIXES 1    /* the second review sends a task back once */
+#define SCHED_DIFF_MAX    60000 /* bytes of a diff the second review reads */
 #define SCHED_LARGE_DIFF  150   /* changed lines: more is risky */
 #define SCHED_GATE_TIMEOUT 600  /* seconds, a gate or the setup command */
 /* an engine that fails a worker: no task retry is used, the next start waits,
@@ -461,11 +464,13 @@ bool  worker_sweep(pid_t pid, unsigned long long start);
 #define SCHED_ENGINE_TRIES     8
 
 typedef struct Sched Sched;
+typedef struct PlannerUi PlannerUi;   /* below, with planner.c */
 typedef struct {
     const char *worker_bin;     /* NULL: this executable */
     int max_turns, wall_s, cmd_timeout_s;   /* of a worker; 0: its defaults */
     int gate_timeout_s;         /* 0: SCHED_GATE_TIMEOUT */
     int engine_retry_s;         /* 0: SCHED_ENGINE_RETRY */
+    bool reviewer;              /* the host calls sched_review: it gets a lane first */
 } SchedOpts;
 
 /* what the meter says of the engine (design/orchestration.md 7) */
@@ -539,6 +544,62 @@ int   sched_worker_pids(const Sched *, pid_t *out, int max);
 void  sched_stop(Sched *);     /* stops the workers, tasks back to queued, pauses */
 void  sched_close(Sched *);    /* stops the workers; the run can be opened again */
 
+/* Second review (6.7, 6.8). A TS_REVIEW task waits for the owner; first the
+   reviewer role reads its diff. The task it would read now, or NULL */
+const char *sched_review_next(const Sched *);
+/* that review, one request. "changes" goes back to the worker once; every other
+   outcome leaves the task to the owner. Blocks while the model replies */
+void  sched_review(Sched *, const PlannerUi *);
+/* what it said of the commit now waiting, or NULL: {"verdict":"pass"|"changes"|
+   "none","comments":[{"file","line","text"}],"error","model"} */
+const cJSON *sched_verdict(const Sched *, const char *id);
+const cJSON *sched_last_verdict(const Sched *, const char *id);  /* also of a commit sent back */
+bool  sched_review_ready(const Sched *, const char *id);  /* the owner may look */
+const char *sched_commit(const Sched *, const char *id);   /* waiting for review; else "" */
+char *sched_diff(Sched *, const char *id);   /* of that commit; malloc'd, as git gave it */
+/* The owner's answers; false with err. commit: the one the owner was shown */
+bool  sched_approve(Sched *, const char *id, const char *commit, char *err, size_t cap);
+bool  sched_comment(Sched *, const char *id, const char *text, char *err, size_t cap);
+bool  sched_reject(Sched *, const char *id, const char *note, char *err, size_t cap);
+
+/* A failed or blocked task (section 7, "Stuck"): the owner's explicit choice */
+bool  sched_retry(Sched *, const char *id, const char *hint, char *err, size_t cap);
+bool  sched_skip(Sched *, const char *id, char *err, size_t cap);
+/* the worktree for the owner to fix, with a conflicting merge started in it;
+   NULL with err. sched_own_fix then snapshots and gates it like a worker's */
+const char *sched_hand_over(Sched *, const char *id, char *err, size_t cap);
+bool  sched_own_fix(Sched *, const char *id, char *err, size_t cap);
+/* its checks that did not pass, in order: [{"gate","result","output"}] */
+cJSON *sched_failures(Sched *, const char *id);
+int   sched_next_id(Sched *);   /* the number no task of this run has had */
+/* before a task is split: its worktree and branch go */
+bool  sched_discard(Sched *, const char *id, char *err, size_t cap);
+
+/* Finish (6.10) and "After done". Due: every task done and the run branch not
+   yet checked as it is */
+bool  sched_final_due(const Sched *);
+/* the gate and every acceptance on a clean checkout of the run branch, then the
+   Done criteria; false: stopped before it was complete */
+bool  sched_final(Sched *, const PlannerUi *);
+/* NULL, or {"tip","checks":[{"cmd","result","output"}],"criteria":[{"text",
+   "met","evidence"}],"error"} */
+const cJSON *sched_final_result(const Sched *);
+/* {"from" (branch the plan started on, "" if detached),"files","added",
+   "removed","answers","merged","reverted","undone"}; the caller's */
+cJSON *sched_summary(Sched *);
+/* each of these only on the owner's key press. merge: into the starting branch,
+   refused on a dirty tree; a conflict changes nothing */
+bool  sched_merge(Sched *, char *err, size_t cap);
+/* where sched_pr would push; url without any user or password */
+bool  sched_pr_target(Sched *, char *remote, size_t rcap, char *url, size_t ucap, char *err,
+                      size_t cap);
+/* pushes the run branch to remote, never by force, and opens a pull request
+   with gh. true: pushed; msg says what came of it */
+bool  sched_pr(Sched *, const char *remote, char *msg, size_t cap);
+char *sched_full_diff(Sched *);   /* start of the plan to the run branch; malloc'd */
+/* before merge: the run branch and worktrees go. after: a revert commit */
+bool  sched_undo(Sched *, char *err, size_t cap);
+
 /* planner.c — read the project, agree the goal, ask what is unclear, emit a
    plan (design/orchestration.md 3). It changes nothing in the project. */
 #define GOAL_MAX_ITEMS 12
@@ -570,7 +631,7 @@ typedef enum { GOAL_ACCEPT, GOAL_REDRAFT, GOAL_CANCEL } GoalChoice;
 
 /* Every member may be NULL. Strings passed in come from the model: clean_text
    them before a terminal sees them (on_tool's detail is already cleaned). */
-typedef struct {
+struct PlannerUi {
     void (*on_status)(const char *what, void *ud);   /* the step now running */
     void (*on_tool)(const char *name, const char *detail, void *ud);
     void (*on_text)(const char *piece, void *ud);
@@ -584,7 +645,7 @@ typedef struct {
        "questions" or "plan". true: one more try. NULL: give up */
     bool (*bad_reply)(const char *what, const char *error, void *ud);
     void *ud;
-} PlannerUi;
+};
 
 typedef enum { PLANNER_OK, PLANNER_CANCELLED, PLANNER_BAD, PLANNER_FAILED } PlannerResult;
 
@@ -600,6 +661,20 @@ cJSON *plan_goal_json(const PlanGoal *);          /* {"text","in","out","done"};
 /* replaces *g with the goal in json; false (g untouched) with err */
 bool  plan_goal_parse(const char *json, PlanGoal *g, char *err, size_t cap);
 void  plan_goal_free(PlanGoal *);                 /* the strings; g is zeroed */
+
+/* planner.c — single requests without tools. NULL with err */
+#define REVIEW_MAX_COMMENTS 8
+/* the reviewer role on a task's diff: {"verdict":"pass"|"changes",
+   "comments":[{"file","line","text"}]} */
+cJSON *planner_review(const char *root, const PlanTask *, const char *diff, const PlannerUi *,
+                      char *err, size_t cap);
+/* the reviewer role on the Done criteria and check output in facts:
+   {"criteria":[{"n","met","check","quote"}]}, not yet checked */
+cJSON *planner_evidence(const char *root, const char *facts, const PlannerUi *, char *err,
+                        size_t cap);
+/* the planner role: 2 or more smaller tasks doing what the failed one did */
+Plan *planner_split(const char *root, const PlanTask *, const char *failure, const PlannerUi *,
+                    char *err, size_t cap);
 
 /* tui.c */
 void tui_repl(void);
@@ -721,4 +796,19 @@ char *board_command(const char *);
 /* a copy of p without task id: what waited for it waits for what it waited
    for. NULL: why in err */
 Plan *board_drop(const Plan *, const char *id, const char *root, char *err, size_t cap);
+/* a copy of p with task id replaced by the tasks of parts, numbered from next:
+   they wait for what it waited for, its dependents for all of them */
+Plan *board_split(const Plan *, const char *id, const Plan *parts, int next, const char *root,
+                  char *err, size_t cap);
+void  board_diffstat(const char *diff, long *added, long *removed);
+/* task i waiting for the owner; why: risky for what; verdict: sched_verdict */
+char *board_review(const Plan *, int i, const char *why, const cJSON *verdict, const char *diff);
+/* failures: sched_failures */
+char *board_stuck(const Plan *, int i, const char *why, const cJSON *failures);
+char *board_logs(const cJSON *failures, const char *why);
+/* final: sched_final_result; summary: sched_summary */
+char *board_final(const Plan *, const cJSON *final);
+bool  board_suite_ok(const cJSON *final);
+char *board_done(const Plan *, const char *goal, const char *branch, const cJSON *final,
+                 const cJSON *summary);
 #endif

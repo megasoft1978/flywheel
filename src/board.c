@@ -220,7 +220,7 @@ char *board_needs(const Plan *p, const char *paused, int cols) {
     int first = -1, count = paused && *paused ? 1 : 0;
     for (size_t k = 0; k < sizeof order / sizeof *order; k++)
         for (int i = 0; i < p->n; i++)
-            if (p->t[i].state == order[k]) {
+            if (p->t[i].state == order[k] && !p->t[i].skipped) {
                 if (first < 0) first = i;
                 count++;
             }
@@ -241,10 +241,13 @@ char *board_needs(const Plan *p, const char *paused, int cols) {
         if (t->state == TS_QUESTION) {
             out_str(&what, narrow ? "asks" : "asks a question");
             act = "  a answer";
-        } else
-            out_str(&what, t->state == TS_REVIEW ? (narrow ? "review" : "waits for your review")
-                           : t->state == TS_FAILED ? "failed"
-                           : t->state == TS_BLOCKED ? "is blocked" : "is paused");
+        } else if (t->state == TS_REVIEW) {
+            out_str(&what, narrow ? "ready" : "ready for review");
+            act = "  r review";
+        } else if (t->state == TS_FAILED || t->state == TS_BLOCKED) {
+            out_str(&what, t->state == TS_FAILED ? "stuck" : "is blocked");
+            act = "  a decide";
+        } else out_str(&what, "is paused");
     }
     /* what to press is never cut off: the reason is */
     char *head = board_clip(what.s ? what.s : "", cols - board_width(act) - board_width(more));
@@ -644,5 +647,299 @@ Plan *board_drop(const Plan *p, const char *id, const char *root, char *err, siz
     cJSON_Delete(doc);
     Plan *out = cut ? plan_parse(cut, root, err, cap) : NULL;
     free(cut);
+    return out;
+}
+
+/* ---------- review, stuck, finish ---------- */
+
+static const char *json_str(const cJSON *o, const char *key) {
+    const char *v = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(o, key));
+    return v ? v : "";
+}
+
+/* model or project text as one safe line, after head */
+static void out_line(Out *o, const char *head, const char *text) {
+    char *l = line_of(text);
+    out_str(o, head);
+    out_str(o, l);
+    out_str(o, "\n");
+    free(l);
+}
+
+void board_diffstat(const char *diff, long *added, long *removed) {
+    *added = *removed = 0;
+    bool hunk = false;
+    for (const char *l = diff; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+        if (!strncmp(l, "@@", 2)) hunk = true;
+        else if (!strncmp(l, "diff --git ", 11)) hunk = false;
+        else if (hunk && *l == '+') (*added)++;
+        else if (hunk && *l == '-') (*removed)++;
+    }
+}
+
+char *board_review(const Plan *p, int i, const char *why, const cJSON *verdict, const char *diff) {
+    const PlanTask *t = &p->t[i];
+    Out o = {0};
+    out_fmt(&o, "👀 %s ", t->id);
+    out_line(&o, "", t->title);
+    out_line(&o, "risky: ", why && *why ? why : "yes");
+    long added, removed;
+    board_diffstat(diff, &added, &removed);
+    out_fmt(&o, "gate ✓ · +%ld -%ld\n", added, removed);
+    const char *v = json_str(verdict, "verdict"), *model = json_str(verdict, "model");
+    out_str(&o, "second review");
+    if (*model) {
+        char *m = line_of(model);
+        out_str(&o, " (");
+        out_str(&o, m);
+        out_str(&o, ")");
+        free(m);
+    }
+    if (!strcmp(v, "pass")) out_str(&o, ": passed ✓");
+    else if (!strcmp(v, "changes")) out_str(&o, ": still asks for changes");
+    else if (*v) out_line(&o, ": NOT DONE, ", json_str(verdict, "error"));
+    else out_str(&o, ": NOT DONE, it was stopped");
+    if (o.s && o.s[o.n - 1] != '\n') out_str(&o, "\n");
+    if (t->review_fixes) out_fmt(&o, "review fixes: %d\n", t->review_fixes);
+    const cJSON *c;
+    cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(verdict, "comments")) {
+        const cJSON *line = cJSON_GetObjectItemCaseSensitive(c, "line");
+        char *file = line_of(json_str(c, "file"));
+        out_str(&o, "● ");
+        out_str(&o, file);
+        free(file);
+        if (cJSON_IsNumber(line) && line->valueint > 0) out_fmt(&o, ":%d", line->valueint);
+        out_line(&o, " ", json_str(c, "text"));
+    }
+    return out_done(&o);
+}
+
+/* the tasks that wait for i, directly or through others */
+static uint64_t held_by(const Plan *p, int i) {
+    uint64_t held = 0;
+    for (bool more = true; more;) {
+        more = false;
+        for (int j = 0; j < p->n; j++)
+            if (!(held & BIT(j)) && p->t[j].state != TS_DONE && (p->t[j].deps & (held | BIT(i)))) {
+                held |= BIT(j);
+                more = true;
+            }
+    }
+    return held;
+}
+
+/* the last line that says something */
+static char *last_line(const char *text) {
+    const char *end = text + strlen(text);
+    while (end > text && strchr(" \t\r\n", end[-1])) end--;
+    const char *at = end;
+    while (at > text && at[-1] != '\n') at--;
+    char *one = str_ndup(at, (size_t)(end - at)), *safe = line_of(one ? one : "");
+    free(one);
+    return safe;
+}
+
+char *board_stuck(const Plan *p, int i, const char *why, const cJSON *failures) {
+    const PlanTask *t = &p->t[i];
+    Out o = {0};
+    out_fmt(&o, "%s %s ", t->state == TS_BLOCKED ? "🔒" : "❌", t->id);
+    char *title = line_of(t->title);
+    out_str(&o, title);
+    free(title);
+    if (t->state == TS_BLOCKED) out_str(&o, " is blocked, no retry used\n");
+    else out_fmt(&o, " stuck: %d %s used\n", t->tries + 1, t->tries ? "tries" : "try");
+    int n = cJSON_GetArraySize(failures), from = n > 3 ? n - 3 : 0;
+    for (int f = from; f < n; f++) {
+        const cJSON *one = cJSON_GetArrayItem(failures, f);
+        char *said = last_line(json_str(one, "output"));
+        out_fmt(&o, "check %d: ", f + 1);
+        out_str(&o, said);
+        out_str(&o, "\n");
+        free(said);
+    }
+    if (why && *why) {
+        char *head = str_ndup(why, strcspn(why, "\n"));
+        out_line(&o, "last: ", head ? head : "");
+        free(head);
+    }
+    uint64_t held = held_by(p, i);
+    if (held) {
+        ids(&o, p, held, " ");
+        out_str(&o, held & (held - 1) ? " are on hold\n" : " is on hold\n");
+    }
+    return out_done(&o);
+}
+
+char *board_logs(const cJSON *failures, const char *why) {
+    Out o = {0};
+    const cJSON *f;
+    int n = 0;
+    cJSON_ArrayForEach(f, failures) {
+        out_fmt(&o, "-- check %d, %s: ", ++n, json_str(f, "result"));
+        out_line(&o, "", json_str(f, "gate"));
+        char *text = clean_text(json_str(f, "output"), true, true);
+        if (text) out_str(&o, text);
+        free(text);
+        out_str(&o, "\n");
+    }
+    if (why && *why) {
+        char *text = clean_text(why, true, true);
+        out_str(&o, "-- now\n");
+        if (text) out_str(&o, text);
+        free(text);
+        out_str(&o, "\n");
+    }
+    return out_done(&o);
+}
+
+static int met_count(const cJSON *final, int *of) {
+    const cJSON *c, *list = cJSON_GetObjectItemCaseSensitive(final, "criteria");
+    int met = 0;
+    cJSON_ArrayForEach(c, list) met += cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(c, "met"));
+    *of = cJSON_GetArraySize(list);
+    return met;
+}
+
+/* every check of the final run passed, and there was one */
+bool board_suite_ok(const cJSON *final) {
+    const cJSON *c, *list = cJSON_GetObjectItemCaseSensitive(final, "checks");
+    bool ok = cJSON_GetArraySize(list) > 0;
+    cJSON_ArrayForEach(c, list) ok = ok && !strcmp(json_str(c, "result"), "pass");
+    return ok;
+}
+
+char *board_final(const Plan *p, const cJSON *final) {
+    Out o = {0};
+    out_str(&o, "◆ Final check on the merged branch\nFull suite\n");
+    const cJSON *c;
+    cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(final, "checks")) {
+        bool pass = !strcmp(json_str(c, "result"), "pass");
+        out_str(&o, pass ? "  ✓ " : "  ✗ ");
+        char *cmd = board_command(json_str(c, "cmd"));
+        out_str(&o, cmd);
+        free(cmd);
+        if (!pass) {
+            char *said = last_line(json_str(c, "output"));
+            out_fmt(&o, "  (%s)\n      ", json_str(c, "result"));
+            out_str(&o, said);
+            free(said);
+        }
+        out_str(&o, "\n");
+    }
+    out_str(&o, "Acceptance\n");
+    int n = 0;
+    cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(final, "criteria")) {
+        bool met = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(c, "met"))
+                   && *json_str(c, "evidence");
+        out_fmt(&o, "  %s %d ", met ? "✓" : "·", ++n);
+        out_line(&o, "", json_str(c, "text"));
+        out_line(&o, "      ", met ? json_str(c, "evidence") : "no evidence: not ticked");
+    }
+    if (!n) out_str(&o, "  (the goal lists no criterion)\n");
+    if (*json_str(final, "error")) out_line(&o, "not judged: ", json_str(final, "error"));
+    int of, met = met_count(final, &of);
+    out_fmt(&o, "%d/%d met · %d/%d tasks merged\n", met, of, done_count(p), p->n);
+    return out_done(&o);
+}
+
+static double json_num(const cJSON *o, const char *key) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    return cJSON_IsNumber(v) ? v->valuedouble : 0;
+}
+
+char *board_done(const Plan *p, const char *goal, const char *branch, const cJSON *final,
+                 const cJSON *summary) {
+    Out o = {0};
+    out_line(&o, "✅ Plan done · ", goal);
+    out_fmt(&o, "%d/%d tasks\n", done_count(p), p->n);
+    int of, met = met_count(final, &of);
+    if (!final) out_str(&o, "final check NOT run\n");
+    else out_fmt(&o, "full suite %s · acceptance %d/%d\n", board_suite_ok(final) ? "✓" : "✗ FAILED",
+                 met, of);
+    int retries = 0, fixes = 0;
+    uint64_t retried = 0;
+    for (int i = 0; i < p->n; i++) {
+        retries += p->t[i].tries;
+        fixes += p->t[i].review_fixes;
+        if (p->t[i].tries) retried |= BIT(i);
+    }
+    out_fmt(&o, "retries %d", retries);
+    if (retried) {
+        out_str(&o, " (");
+        ids(&o, p, retried, ", ");
+        out_str(&o, ")");
+    }
+    out_fmt(&o, " · review fixes %d · answers %.0f\n", fixes, json_num(summary, "answers"));
+    out_fmt(&o, "%.0f file%s · +%.0f -%.0f · branch ", json_num(summary, "files"),
+            json_num(summary, "files") == 1 ? "" : "s", json_num(summary, "added"),
+            json_num(summary, "removed"));
+    out_line(&o, "", branch);
+    const char *from = json_str(summary, "from");
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(summary, "undone")))
+        out_str(&o, "undone: the run branch and worktrees are gone\n");
+    else if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(summary, "reverted")))
+        out_line(&o, "merge reverted on ", from);
+    else if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(summary, "merged")))
+        out_line(&o, "merged into ", from);
+    else out_line(&o, "not merged: nothing touched ", *from ? from : "your checkout");
+    return out_done(&o);
+}
+
+Plan *board_split(const Plan *p, const char *id, const Plan *parts, int next, const char *root,
+                  char *err, size_t cap) {
+    if (cap) err[0] = 0;
+    int at = -1;
+    for (int i = 0; i < p->n; i++)
+        if (!strcmp(p->t[i].id, id)) at = i;
+    if (at < 0 || parts->n < 2 || p->n - 1 + parts->n > PLAN_MAX_TASKS || next < 1
+        || next + parts->n - 1 > 999) {
+        snprintf(err, cap, at < 0 ? "there is no such task" : "it cannot be split into that");
+        return NULL;
+    }
+    char *json = plan_json(p), *sub = plan_json(parts);
+    cJSON *doc = json ? cJSON_Parse(json) : NULL, *add = sub ? cJSON_Parse(sub) : NULL;
+    free(json);
+    free(sub);
+    cJSON *tasks = cJSON_GetObjectItemCaseSensitive(doc, "tasks"), *t, *d;
+    cJSON *new_tasks = cJSON_GetObjectItemCaseSensitive(add, "tasks");
+    /* whatever waited for the task waits for every part */
+    cJSON_ArrayForEach(t, tasks) {
+        cJSON *deps = cJSON_GetObjectItemCaseSensitive(t, "deps");
+        int found = -1, k = 0;
+        cJSON_ArrayForEach(d, deps) {
+            if (cJSON_IsString(d) && !strcmp(d->valuestring, id)) found = k;
+            k++;
+        }
+        if (found < 0) continue;
+        cJSON_DeleteItemFromArray(deps, found);
+        for (int n = 0; n < parts->n; n++) {
+            char name[16];
+            snprintf(name, sizeof name, "T%d", next + n);
+            cJSON_AddItemToArray(deps, cJSON_CreateString(name));
+        }
+    }
+    /* the parts get numbers no task has had, and what the task waited for */
+    const cJSON *old = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(tasks, at), "deps");
+    for (int n = 0; n < parts->n; n++) {
+        t = cJSON_Duplicate(cJSON_GetArrayItem(new_tasks, n), true);
+        char name[16];
+        snprintf(name, sizeof name, "T%d", next + n);
+        cJSON_ReplaceItemInObjectCaseSensitive(t, "id", cJSON_CreateString(name));
+        cJSON *deps = cJSON_CreateArray();
+        cJSON_ArrayForEach(d, old) cJSON_AddItemToArray(deps, cJSON_Duplicate(d, true));
+        for (int m = 0; m < parts->n; m++)
+            if (parts->t[n].deps & BIT(m)) {
+                snprintf(name, sizeof name, "T%d", next + m);
+                cJSON_AddItemToArray(deps, cJSON_CreateString(name));
+            }
+        cJSON_ReplaceItemInObjectCaseSensitive(t, "deps", deps);
+        cJSON_InsertItemInArray(tasks, at + 1 + n, t);
+    }
+    cJSON_DeleteItemFromArray(tasks, at);
+    char *made = doc ? cJSON_PrintUnformatted(doc) : NULL;
+    cJSON_Delete(doc);
+    cJSON_Delete(add);
+    Plan *out = made ? plan_parse(made, root, err, cap) : NULL;
+    free(made);
     return out;
 }

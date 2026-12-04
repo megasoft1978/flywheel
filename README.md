@@ -65,13 +65,25 @@ In an interactive session, `/plan <what you want done>` splits a task into sever
 goal, answer the planner's questions and read the plan (`g` list or graph, `e` edit, `x` drop a
 task, `esc` keep the draft). `enter` shows every command the plan will run; nothing starts before you
 approve them. Approval covers that command text, not the scripts or tests it invokes. A plan needs
-the sandbox (macOS) and never runs under `--unsafe`. Tasks run on their own branch, which you merge
-yourself.
+the sandbox (macOS) and never runs under `--unsafe`. Tasks run on their own branch; your checkout is
+not touched until you say so.
 
 While it runs, a strip at the bottom shows one icon per task and you can keep chatting. `space` (empty
 input) lists the tasks, `a` answers a worker's question, `@T2 text` sends a message to task T2, `esc`
-stops, `/lanes 1-4` sets how many tasks run at once. There is no review screen yet: a task marked
-risky waits for review, so its plan does not finish.
+stops, `/lanes 1-4` sets how many tasks run at once.
+
+A risky task (the planner says so, it needed a retry or a review fix, its diff is large, or it owns a
+script, config or test file) gets a second review by the `reviewer` role and then waits for you: `r`
+opens it (approve, comment a line, reject, full diff). Review comments go back to the task's worker
+once. A task that used its retries waits for `a`: retry with a hint, have the planner split it (new
+approval), fix it yourself in its worktree, or skip it.
+
+When every task has merged into the run branch, the full suite runs on a clean checkout of it and
+each Done criterion is ticked only with evidence from that output. Then, only on your key press, with
+a confirmation: `m` merges into the branch you started on (refused on a tree that is not clean), `p`
+pushes the run branch and opens a pull request with `gh`, `d` shows the whole diff, `u` undoes
+(before a merge: run branch and worktrees removed; after: a revert commit; never a reset or a force
+push). `esc` puts the keys away, `/plan` brings them back. Nothing is ever pushed on its own.
 
 ## Safety
 
