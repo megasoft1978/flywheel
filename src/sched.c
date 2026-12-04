@@ -2204,6 +2204,13 @@ static void start_worker(Sched *s, Lane *l, int i) {
         }
     argv[n++] = "--role";
     argv[n++] = "worker";
+    char maxtok[16];
+    if (g_cfg.max_tokens > 0) {
+        snprintf(maxtok, sizeof maxtok, "%d", g_cfg.max_tokens);
+        argv[n++] = "--max-tokens";
+        argv[n++] = maxtok;
+    }
+    if (g_cfg.localhost_net) argv[n++] = "--allow-localhost";
     if (g_cfg.endpoint_flag) {
         argv[n++] = "-e";
         argv[n++] = g_cfg.endpoint;

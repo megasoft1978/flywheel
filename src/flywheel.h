@@ -40,6 +40,8 @@ typedef struct {
     bool  worker;        /* --worker: one task of a plan (worker.c) */
     bool  resumed;       /* --resumed: the worker's earlier edits are there */
     char *start_at;      /* --start-at: the commit a worker reads project instructions from */
+    int   max_tokens;    /* --max-tokens, FW_MAX_TOKENS: output tokens per reply, 0 = 12000 */
+    bool  localhost_net; /* --allow-localhost only: sandboxed commands may use the loopback */
     bool  strict_box;    /* workers and gates: git data read-only, sandbox required,
                             nothing outlives a command (a worker: its run) */
 } Cfg;

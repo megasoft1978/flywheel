@@ -22,6 +22,18 @@ static void on_sigpipe(int s) { (void)s; }
 
 #define DEFAULT_MODEL "local/qwen-pi4"
 
+/* output tokens per reply: a whole number from 1 to 1000000 */
+static bool set_max_tokens(const char *v, const char *from) {
+    char *end;
+    long n = v ? strtol(v, &end, 10) : 0;
+    if (!v || end == v || *end || n < 1 || n > 1000000) {
+        fprintf(stderr, "flywheel: %s takes a whole number from 1 to 1000000\n", from);
+        return false;
+    }
+    g_cfg.max_tokens = (int)n;
+    return true;
+}
+
 static void usage(FILE *f, bool all) {
     fputs(
 "flywheel: coding agent for a model running on your machine\n"
@@ -53,6 +65,11 @@ static void usage(FILE *f, bool all) {
 "  --steer FILE             with --worker: messages to add between turns\n"
 "  --grants FILE            with --worker: network commands the owner allowed\n"
 "  --resumed                with --worker: its earlier edits are there\n"
+"  --max-tokens N           most tokens the model may write in one reply (default 12000;\n"
+"                           env FW_MAX_TOKENS, the flag wins)\n"
+"  --allow-localhost        sandboxed commands may reach this machine's own network\n"
+"                           addresses (127.0.0.1, ::1), nothing else; off by default.\n"
+"                           Any service listening there is then open to them\n"
 "  --start-at COMMIT        with --worker: the commit the run started at; the project\n"
 "                           instructions (AGENTS.md ...) are read from it, not from\n"
 "                           the worktree. Without it the worker reads none\n"
@@ -660,6 +677,8 @@ int main(int argc, char **argv) {
         g_cfg.pick_model = false;
     }
 
+    if (getenv("FW_MAX_TOKENS") && !set_max_tokens(getenv("FW_MAX_TOKENS"), "FW_MAX_TOKENS")) return 2;
+
     const char *subcmd = NULL, *effort = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -672,7 +691,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
         static const char *const valued[] = {"-e", "-m", "-f", "-T", "-W", "-t", "--transcript",
-            "--role", "--effort", "--steer", "--grants", "--start-at", NULL};
+            "--role", "--effort", "--steer", "--grants", "--start-at", "--max-tokens", NULL};
         for (int k = 0; valued[k]; k++)
             if (!strcmp(a, valued[k]) && i + 1 >= argc) {
                 fprintf(stderr, "flywheel: %s needs a value\n", a);
@@ -706,6 +725,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--steer")) steer = REQ;
         else if (!strcmp(a, "--grants")) grants = REQ;
         else if (!strcmp(a, "--resumed")) g_cfg.resumed = true;
+        else if (!strcmp(a, "--max-tokens")) {
+            if (!set_max_tokens(REQ, "--max-tokens")) return 2;
+        }
+        /* command line only, like --unsafe: no env var, config key or project file */
+        else if (!strcmp(a, "--allow-localhost")) g_cfg.localhost_net = true;
         else if (!strcmp(a, "--start-at")) {
             const char *oid = REQ;
             size_t n = strlen(oid);

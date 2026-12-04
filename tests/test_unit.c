@@ -7275,6 +7275,69 @@ static void test_worker_start_at(void) {
     wk_done(&w);
 }
 
+/* --allow-localhost: the sandbox lets a command reach this machine's loopback, and only then */
+static void test_localhost_net(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    if (g_cfg.unsafe || !sandbox_available()) { T("localhost: no sandbox, skipped", true); wk_done(&w); return; }
+    in_dir(w.proj);
+    pid_t srv = serve(reply_wk);
+    const char *colon = strrchr(g_cfg.endpoint, ':');
+    char cmd[200];
+    snprintf(cmd, sizeof cmd, "/usr/bin/nc -z -w 2 127.0.0.1 %d", colon ? atoi(colon + 1) : 0);
+    int code = -1;
+    free(run_bash_status(cmd, w.proj, 30, &code));
+    T("localhost: off by default", code != 0);
+    g_cfg.localhost_net = true;
+    free(run_bash_status(cmd, w.proj, 30, &code));
+    T("localhost: reachable with the flag", code == 0);
+    free(run_bash_status("/usr/bin/nc -z -w 2 192.0.2.1 80", w.proj, 30, &code));
+    T("localhost: another host is not", code != 0);
+    g_cfg.localhost_net = false;
+    free(run_bash_status(cmd, w.proj, 30, &code));
+    T("localhost: and off again", code != 0);
+    stop(srv);
+    wk_done(&w);
+}
+
+/* --max-tokens and FW_MAX_TOKENS: what the request carries */
+static void test_max_tokens(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    char *const one[] = {"-T", "1", NULL};
+    cJSON_Delete(wk_run(&w, one));
+    char *sent = slurp(w.dump);
+    T("max tokens: 12000 by default", sent && strstr(sent, "\"max_tokens\":12000"));
+    free(sent);
+    char *const flag[] = {"-T", "1", "--max-tokens", "345", NULL};
+    cJSON_Delete(wk_run(&w, flag));
+    sent = slurp(w.dump);
+    T("max tokens: the flag", sent && strstr(sent, "\"max_tokens\":345"));
+    free(sent);
+    setenv("FW_MAX_TOKENS", "777", 1);
+    cJSON_Delete(wk_run(&w, one));
+    sent = slurp(w.dump);
+    T("max tokens: the environment", sent && strstr(sent, "\"max_tokens\":777"));
+    free(sent);
+    cJSON_Delete(wk_run(&w, flag));
+    sent = slurp(w.dump);
+    T("max tokens: the flag wins", sent && strstr(sent, "\"max_tokens\":345"));
+    free(sent);
+    static const char *const bad[] = {"0", "-5", "abc", "12x", "1000001", ""};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        char *av[] = {"flywheel", "--max-tokens", (char *)bad[i], "hi", NULL};
+        unsetenv("FW_MAX_TOKENS");
+        run_flywheel(false, av);
+        T("max tokens: a bad value is refused", run_status == 2);
+    }
+    setenv("FW_MAX_TOKENS", "zero", 1);
+    char *av[] = {"flywheel", "hi", NULL};
+    run_flywheel(false, av);
+    T("max tokens: a bad environment value", run_status == 2);
+    unsetenv("FW_MAX_TOKENS");
+    wk_done(&w);
+}
+
 static void test_worker_questions(void) {
     Wk w;
     if (!wk_setup(&w)) return;
@@ -10342,6 +10405,8 @@ int main(int argc, char **argv) {
         test_worker_run();
         test_worker_prefix();
         test_worker_start_at();
+        test_localhost_net();
+        test_max_tokens();
         test_worker_questions();
         test_worker_steer();
         test_worker_stop();
