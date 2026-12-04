@@ -522,8 +522,9 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
             free(out);
         }
         chat_resp_free(r);
-        if (g_abort) { finish = "aborted"; break; }
+        /* the question is recorded already: a stop after it still ends waiting */
         if (asked) { finish = "question"; break; }   /* no gate, no nudge */
+        if (g_abort) { finish = "aborted"; break; }
         if (wall_over(wall0)) { finish = "wall"; break; }
 
         /* periodic gate */

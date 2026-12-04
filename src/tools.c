@@ -2724,6 +2724,101 @@ static const char *sbx_tmpdir(void) {
     return sbx_tmp;
 }
 
+/* name below dir and all it holds. No link is followed and no other device is
+   entered. What a tool made read-only or immutable (a module cache, chmod a-w,
+   chflags uchg) is made writable first: a plain removal leaves it behind. */
+static bool rm_entry(int dir, const char *name, dev_t dev, int depth) {
+    struct stat st;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
+    if (st.st_dev != dev) return false;
+    if (!S_ISDIR(st.st_mode)) {
+#ifdef __APPLE__
+        /* only a plain file with this one name: another name means an inode that
+           may be the owner's, hard-linked in, and it keeps its flags. The flags
+           are cleared on the file opened, which is the one that was looked at */
+        if (S_ISREG(st.st_mode) && st.st_nlink == 1 && (st.st_flags & (UF_IMMUTABLE | UF_APPEND))) {
+            int f = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            struct stat now;
+            if (f >= 0 && !fstat(f, &now) && now.st_dev == st.st_dev && now.st_ino == st.st_ino
+                && now.st_nlink == 1)
+                fchflags(f, now.st_flags & ~(UF_IMMUTABLE | UF_APPEND));
+            if (f >= 0) close(f);
+        }
+#endif
+        return !unlinkat(dir, name, 0) || errno == ENOENT;
+    }
+    int fd = depth > 200 ? -1 : openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == EACCES && depth <= 200) {   /* chmod 000: the same directory, then */
+        struct stat again;
+        if (!fstatat(dir, name, &again, AT_SYMLINK_NOFOLLOW) && S_ISDIR(again.st_mode)
+            && again.st_dev == st.st_dev && again.st_ino == st.st_ino
+            && !fchmodat(dir, name, 0700, AT_SYMLINK_NOFOLLOW))
+            fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    struct stat in;
+    if (fd < 0 || fstat(fd, &in) || in.st_dev != st.st_dev || in.st_ino != st.st_ino) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
+#ifdef __APPLE__
+    if (in.st_flags & (UF_IMMUTABLE | UF_APPEND)) fchflags(fd, in.st_flags & ~(UF_IMMUTABLE | UF_APPEND));
+#endif
+    if ((in.st_mode & 0700) != 0700) fchmod(fd, (in.st_mode & 07777) | 0700);
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return false;
+    }
+    bool ok = true;
+    for (struct dirent *e; (e = readdir(d));)
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            ok = rm_entry(dirfd(d), e->d_name, dev, depth + 1) && ok;
+    closedir(d);
+    return !unlinkat(dir, name, AT_REMOVEDIR) && ok;
+}
+
+bool fw_remove_tree_at(int dir, const char *name) {
+    struct stat st;
+    if (!name || !*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+        return false;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
+    return rm_entry(dir, name, st.st_dev, 0);
+}
+
+/* a TMPDIR for one gate or setup command, and nothing else's: no cache in it
+   outlives the command, and none of an earlier one is there */
+static bool sbx_tmp_new(char *path, size_t cap) {
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base) base = "/tmp";
+    if (snprintf(path, cap, "%s%sfwsbx-XXXXXX", base, base[strlen(base) - 1] == '/' ? "" : "/")
+        >= (int)cap || !mkdtemp(path)) {
+        *path = 0;
+        return false;
+    }
+    sbx_tmp_fill(path);
+    return true;
+}
+
+static void sbx_tmp_drop(const char *path) {
+    char dir[PATH_MAX];
+    const char *leaf = strrchr(path, '/');
+    if (!leaf || leaf == path || (size_t)(leaf - path) >= sizeof dir) return;
+    snprintf(dir, sizeof dir, "%.*s", (int)(leaf - path), path);
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    fw_remove_tree_at(fd, leaf + 1);
+    close(fd);
+}
+
+static bool (*mark_hook)(const char *mark, const char *tmp, bool done, void *ud);
+static void *mark_ud;
+
+void sandbox_mark_watch(bool (*fn)(const char *mark, const char *tmp, bool done, void *ud),
+                        void *ud) {
+    mark_hook = fn;
+    mark_ud = ud;
+}
+
 #define SBX_NENV 12
 
 static bool through_link(const char *path) {
@@ -2854,7 +2949,8 @@ static bool sbx_ours(pid_t pid, const char *a, const char *b) {
 #endif
 
 /* Kill every process of the command named by mark, detached ones included.
-   Returns how many were found; *left says some are still there. */
+   Returns how many were found; *left says some are still there. -1 (and *left):
+   the processes could not be listed. */
 static int sbx_sweep(const char *mark, bool grace, bool *left) {
     int total = 0;
     *left = false;
@@ -2864,8 +2960,10 @@ static int sbx_sweep(const char *mark, bool grace, bool *left) {
     snprintf(b, sizeof b, "%s-b", mark);
     for (int round = 0; round < 50; round++) {
         int cap = proc_listallpids(NULL, 0) + 256;
-        pid_t *pids = malloc((size_t)cap * sizeof *pids);
+        pid_t *pids = cap > 256 ? malloc((size_t)cap * sizeof *pids) : NULL;
+        if (!pids) { *left = true; return -1; }   /* cannot look: not known to be clean */
         int n = proc_listallpids(pids, cap * (int)sizeof *pids), found = 0;
+        if (n < 0) { free(pids); *left = true; return -1; }
         for (int i = 0; i < n; i++)
             if (pids[i] > 1 && pids[i] != getpid() && sbx_ours(pids[i], a, b)) pids[found++] = pids[i];
         if (found && grace) {   /* let what is already finishing finish */
@@ -2900,6 +2998,15 @@ bool sandbox_sweep_task(pid_t pid, unsigned long long start, bool grace) {
     bool left;
     sbx_task_name(mark, sizeof mark, pid, start);
     sbx_sweep(mark, grace, &left);
+    return !left;
+}
+
+bool sandbox_sweep_mark(const char *mark) {
+    static const char head[] = "fw.mark.";
+    if (!mark || strncmp(mark, head, sizeof head - 1) || strlen(mark) > 80
+        || mark[strspn(mark, "abcdefghijklmnopqrstuvwxyz0123456789._")]) return false;
+    bool left;
+    sbx_sweep(mark, false, &left);
     return !left;
 }
 
@@ -2967,20 +3074,31 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
     /* nothing outlives a network command, nor a gate; what a worker's commands
        leave behind is swept when its run ends */
     bool each = net || (g_cfg.strict_box && !*sbx_task);
+    bool fresh_tmp = clean && g_cfg.strict_box && !*sbx_task;
+    char fresh[PATH_MAX] = "";
     if (clean) {
         /* the networked setup command: no cache a gate or earlier command could
            have written. The old directory goes only if nothing is left in it */
-        if (net && g_cfg.strict_box && *sbx_tmp) {
+        if (net && g_cfg.strict_box && !fresh_tmp && *sbx_tmp) {
             sbx_tmp_remove();
             *sbx_tmp = 0;
         }
-        const char *tmp = sbx_tmpdir();
+        /* a gate or setup of the parent has a TMPDIR, and so caches, of its own */
+        const char *tmp = fresh_tmp ? (sbx_tmp_new(fresh, sizeof fresh) ? fresh : NULL)
+                                    : sbx_tmpdir();
         if (!tmp) return str_dup("error: cannot create a private TMPDIR — not executed");
         if (boxed) {
             char why[PATH_MAX + 128];
             if (each) sbx_mark(mark, sizeof mark);
+            if (*mark && mark_hook && !mark_hook(mark, fresh, false, mark_ud)) {
+                if (*fresh) sbx_tmp_drop(fresh);
+                return str_dup("error: cannot record the command — not executed");
+            }
             prof = sbx_setup(cwd, tmp, net, *mark ? mark : NULL, NULL, why, sizeof why);
-            if (!prof) return str_dup(why);
+            if (!prof) {
+                if (*fresh) sbx_tmp_drop(fresh);
+                return str_dup(why);
+            }
         }
         sbx_env(env, cwd, tmp);
     }
@@ -3016,7 +3134,10 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
     }
     free(prof);
     for (int i = 0; env[i]; i++) free(env[i]);
-    if (pid < 0) return str_dup("error: pipe failed");
+    if (pid < 0) {
+        if (*fresh) sbx_tmp_drop(fresh);
+        return str_dup("error: pipe failed");
+    }
     close(fds[1]);
     char *buf = malloc(OUT_CAP + 1);
     size_t len = 0;
@@ -3045,6 +3166,10 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
     int swept = 0;
     bool left = false;
     if (boxed && each) swept = sbx_sweep(mark, !timed && !g_abort, &left);
+    if (swept < 0) swept = 0;
+    /* nothing of it is left, so nothing writes there any more */
+    if (*fresh && !left) sbx_tmp_drop(fresh);
+    if (boxed && each && *mark && mark_hook && !left) mark_hook(mark, fresh, true, mark_ud);
     /* drain what is left; bounded so a surviving background writer can't pin us */
     drain_pipe(fds[0], buf, &len, OUT_CAP, 1024);
     close(fds[0]);

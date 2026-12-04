@@ -266,13 +266,22 @@ bool worker_ask_network(const char *call_id, const char *cmd) {
     return event_send("question", q);
 }
 
+/* the owner reads this: nothing in it may be a control or bidi character. What
+   clean_text would change is missing, not repaired */
+static bool plain_text(const char *s) {
+    char *c = clean_text(s, false, true);
+    bool same = c && !strcmp(c, s);
+    free(c);
+    return same;
+}
+
 /* a string argument with some text in it and not too much, else NULL */
 static const char *arg_text(const cJSON *args, const char *key) {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(args, key);
     if (!cJSON_IsString(v)) return NULL;
     size_t n = strlen(v->valuestring);
     return n && n <= ASK_TEXT_MAX && v->valuestring[strspn(v->valuestring, " \t\r\n")]
-           ? v->valuestring : NULL;
+           && plain_text(v->valuestring) ? v->valuestring : NULL;
 }
 
 /* fills q from args; NULL, else why not (a static tool result) */
@@ -290,7 +299,7 @@ static const char *question_fill(const cJSON *args, const char *cwd, cJSON *q) {
         if (good)
             cJSON_ArrayForEach(o, opts)
                 good = good && cJSON_IsString(o) && *o->valuestring
-                       && strlen(o->valuestring) <= ASK_TEXT_MAX;
+                       && strlen(o->valuestring) <= ASK_TEXT_MAX && plain_text(o->valuestring);
         if (!good)
             return "error: a choice needs \"text\", 2 to 4 \"options\" (strings) and "
                    "\"recommended\" (the index of one, from 0)";
@@ -300,8 +309,10 @@ static const char *question_fill(const cJSON *args, const char *cwd, cJSON *q) {
         cJSON_AddNumberToObject(q, "recommended", rec->valuedouble);
     } else if (!strcmp(kind, "network")) {
         const char *command = arg_text(args, "command");
-        if (!command) return "error: a network question needs the exact \"command\"";
+        if (!command || strpbrk(command, "\r\n"))
+            return "error: a network question needs the exact \"command\" on one line";
         char *fixed = heredoc_fix(command);   /* as the bash tool runs it */
+        if (!fixed) return "error: out of memory";
         const char *no = deny_check(fixed, cwd);
         if (!no && worker_granted(fixed))
             no = "already granted: run that exact command with bash and \"network\": true";
@@ -362,11 +373,13 @@ int worker_steer(Msgs *msgs) {
         if (more) {
             steered = more;
             steered[nsteered] = str_dup(text->valuestring);
-            utf8_sanitize(steered[nsteered]);
-            msgs_push(msgs, "user", steered[nsteered]);
-            ack(steer_line, steered[nsteered]);
-            nsteered++;
-            added++;
+            if (steered[nsteered]) {   /* else: not acknowledged, so it is sent again */
+                utf8_sanitize(steered[nsteered]);
+                msgs_push(msgs, "user", steered[nsteered]);
+                ack(steer_line, steered[nsteered]);
+                nsteered++;
+                added++;
+            }
         }
         cJSON_Delete(doc);
     }

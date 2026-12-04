@@ -8993,9 +8993,12 @@ static void test_sched_second_review(void) {
             for (int i = 0; i < 4; i++)
                 met[i] = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(crit, i),
                                                                        "met"));
-            T("final: ticked only with evidence", met[0] && met[1] && !met[2] && !met[3]);
+            T("final: ticked only with evidence, a silent check is not one",
+              !met[0] && met[1] && !met[2] && !met[3]
+              && strstr(ev_s(cJSON_GetArrayItem(crit, 0), "evidence"),
+                        "passed with no output: exit status only"));
             char *shown = board_final(sched_plan(c.s), f);
-            T("final: the checklist", strstr(shown, "✓ 1 base stays") && strstr(shown, "2/4 met")
+            T("final: the checklist", strstr(shown, "· 1 base stays") && strstr(shown, "✓ 2 a.txt greets") && strstr(shown, "1/4 met")
               && strstr(shown, "no evidence: not ticked") && strstr(shown, "1/1 tasks merged"));
             free(shown);
 
@@ -9012,7 +9015,7 @@ static void test_sched_second_review(void) {
             cJSON *sum = sched_summary(c.s);
             sum_text = board_done(sched_plan(c.s), "Do the Thing!", sched_branch(c.s), f, sum);
             T("done: the card", strstr(sum_text, "review fixes 2") && strstr(sum_text, "1 file ·")
-              && strstr(sum_text, "merged into main") && strstr(sum_text, "acceptance 2/4"));
+              && strstr(sum_text, "merged into main") && strstr(sum_text, "acceptance 1/4"));
             free(sum_text);
             cJSON_Delete(sum);
             T("undo: after a merge, a revert commit", sched_undo(c.s, err, sizeof err)
@@ -9045,6 +9048,7 @@ static void test_sched_after_done(void) {
               && strstr(err, "conflicts") && !strcmp(git_says(c.w.proj, "rev-parse main"), tip)
               && !*git_says(c.w.proj, "status --porcelain --untracked-files=no")
               && !wk_file(c.w.proj, ".git/MERGE_HEAD"));
+            T("undo: possible", sched_can_undo(c.s));
             T("undo: before a merge, the run branch and worktrees go",
               sched_undo(c.s, err, sizeof err)
               && !*git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH)
@@ -9069,7 +9073,7 @@ static void test_sched_pr(void) {
     char hosts[] = "/tmp/fwghXXXXXX", sh[1600], p[1200];
     if (!mkdtemp(hosts)) { T("mkdtemp", false); sc_done(&c); return; }
     snprintf(sh, sizeof sh, "git init -q --bare remote.git && mkdir bin && printf '#!/bin/sh\\n"
-             "printf \"%%%%s\\\\n\" \"$@\" > %s/gh.args\\necho https://example.invalid/pr/7\\n'"
+             "printf \"%%%%s\\\\n\" \"$@\" > %s/gh.args\\necho https://u:SECRET@example.invalid/pr/7\\n'"
              " > bin/gh && chmod 755 bin/gh", hosts);
     host(hosts, sh);
     char *path = str_dup(getenv("PATH"));
@@ -9087,7 +9091,7 @@ static void test_sched_pr(void) {
             T("pr: where it would go", sched_pr_target(c.s, remote, sizeof remote, url, sizeof url,
               err, sizeof err) && !strcmp(remote, "origin") && !strcmp(url, bare));
             T("pr: pushed and opened", sched_pr(c.s, "origin", err, sizeof err)
-              && strstr(err, "https://example.invalid/pr/7"));
+              && strstr(err, "https://example.invalid/pr/7") && !strstr(err, "SECRET"));
             char *there = str_dup(git_says(bare, "rev-parse " SC_BRANCH));
             T("pr: the run branch only", !strcmp(there, git_says(c.w.proj, "rev-parse " SC_BRANCH))
               && !*git_says(bare, "rev-parse --verify -q main"));
@@ -9171,6 +9175,7 @@ static void test_sched_stuck(void) {
             T("stuck: both merged, the skipped one stays", sc_t(&c, 0)->state == TS_DONE
               && sc_t(&c, 1)->state == TS_DONE && sc_t(&c, 2)->state == TS_FAILED
               && !sched_final_due(c.s) && !sched_merge(c.s, err, sizeof err));
+            T("stuck: undo is possible with a skipped task", sched_can_undo(c.s));
             T("stuck: the owner's fix is in",
               !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":b.txt"), "ok by hand\n"));
 
@@ -9408,6 +9413,382 @@ static void test_board_views(void) {
 }
 
 static void test_sched_views(void);
+/* ---------- fix-core: sweeps, plain text, fresh TMPDIR, discard and undo ---------- */
+
+/* asks with ESC or a right-to-left override in a text or an option: no question,
+   the run goes on to the next call */
+static void test_worker_plain_asks(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    free(g_cfg.endpoint);
+    g_cfg.endpoint = str_dup("http://127.0.0.1:1/v1");
+    static const char *const bad[] = {
+        "ask", "{\"kind\":\"choice\",\"text\":\"Wh\\u001b[2Jich?\",\"options\":[\"a\",\"b\"],\"recommended\":0}",
+        "ask", "{\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[\"a\",\"b\\u202eA\"],\"recommended\":0}",
+        "ask", "{\"kind\":\"outside_write\",\"path\":\"/tmp/x\\u202e\",\"reason\":\"why\"}",
+        "ask", "{\"kind\":\"outside_write\",\"path\":\"/tmp/x\",\"reason\":\"w\\u001bhy\"}",
+        "write_file", "{\"path\":\"b.txt\",\"content\":\"x\"}"};
+    wk_say(5, bad);
+    cJSON *ev = wk_run(&w, NULL);
+    T("ask: ESC and U+202E make an argument missing", run_status == 0 && !ev_count(ev, "question")
+      && wk_file(w.wt, "b.txt"));
+    cJSON_Delete(ev);
+    wk_done(&w);
+}
+
+/* a worker killed on its own: its commands stay. The next life of the run stops them */
+static void test_run_dead_worker(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    pid_t srv;
+    char err[300] = "";
+    Run *r = run_create(w.proj, err, sizeof err);
+    Plan *p = plan_parse(PLAN(PT("T1", "a", "")), w.proj, err, sizeof err);
+    if (!r || !p || g_cfg.unsafe) {
+        T("dead worker: no sandbox or no run, skipped", g_cfg.unsafe);
+        plan_free(p);
+        run_close(r);
+        wk_done(&w);
+        return;
+    }
+    wk_say(1, WK_SLEEPS);
+    pid_t pid = wk_spawn(&w, &srv);
+    T("dead worker: its command runs", wk_sleeping(&w));
+    p->t[0].state = TS_RUNNING;
+    T("dead worker: recorded", run_save_plan(r, p) && run_approve(r, p) && run_task_state(r, &p->t[0])
+      && run_worker(r, "T1", pid));
+    kill(pid, SIGKILL);
+    wk_wait(pid);
+    T("dead worker: its commands outlive it", !wk_all_gone(&w));
+    struct stopped stop_ = {0};
+    T("dead worker: replay", run_replay(r, p, err, sizeof err));
+    T("dead worker: resume sweeps it", run_resume(r, p, stop_child, &stop_, err, sizeof err)
+      && stop_.n == 0 && wk_all_gone(&w));
+    T("dead worker: back to queued", p->t[0].state == TS_QUEUED);
+    stop(srv);
+    wk_forget();
+    plan_free(p);
+    run_close(r);
+    wk_done(&w);
+}
+
+static void quiet_in(const char *dir, const char *cmd) { host(dir, cmd); }
+
+/* no link is followed, read-only and immutable entries go */
+static void test_remove_tree(void) {
+    char base[] = "/tmp/fwrmXXXXXX", sh[1400];
+    if (!mkdtemp(base)) { T("mkdtemp", false); return; }
+    snprintf(sh, sizeof sh, "mkdir outside tree tree/ro tree/ro/sub tree/closed && echo c > tree/closed/f && chmod 000 tree/closed"
+             " && echo keep > outside/keep"
+             " && echo x > tree/ro/sub/f && ln -s ../outside tree/link && ln -s ../outside tree/ro/sub/l2"
+             " && echo y > tree/ro/f2 && chflags uchg tree/ro/f2 && chmod a-w tree/ro/sub tree/ro");
+    host(base, sh);
+    int dir = open(base, O_RDONLY | O_DIRECTORY);
+    T("remove tree: opened", dir >= 0);
+    T("remove tree: a name with a slash is refused", dir >= 0 && !fw_remove_tree_at(dir, "tree/ro")
+      && !fw_remove_tree_at(dir, "..") && wk_file(base, "tree/ro/f2"));
+    T("remove tree: read-only and immutable go", dir >= 0 && fw_remove_tree_at(dir, "tree")
+      && !wk_file(base, "tree"));
+    T("remove tree: nothing behind a link", wk_file(base, "outside/keep"));
+    T("remove tree: what is not there is fine", dir >= 0 && fw_remove_tree_at(dir, "tree"));
+    /* an owner's immutable file hard-linked into a tree keeps its flag: left behind, not freed */
+    host(base, "mkdir tree2 && echo h > outside/h && ln outside/h tree2/hl && chflags uchg outside/h");
+    T("remove tree: a hard link is not unflagged", dir >= 0 && !fw_remove_tree_at(dir, "tree2")
+      && wk_file(base, "outside/h") && wk_file(base, "tree2/hl"));
+    struct stat hs;
+    char hp[PATH_MAX];
+    snprintf(hp, sizeof hp, "%s/outside/h", base);
+    T("remove tree: and the flag is still set", !stat(hp, &hs) && (hs.st_flags & UF_IMMUTABLE));
+    quiet_in(base, "chflags nouchg outside/h");
+    if (dir >= 0) close(dir);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", base);   /* our own temp dir */
+    if (system(sh)) T("remove tree: cleanup", false);
+}
+
+static int hook_n;
+static char hook_mark[4][96];
+static bool hook_done[4], hook_deny;
+static char hook_tmp[PATH_MAX];
+static bool test_hook(const char *mark, const char *tmp, bool done, void *ud) {
+    (void)ud;
+    if (!done && tmp) snprintf(hook_tmp, sizeof hook_tmp, "%s", tmp);
+    if (hook_deny && !done) return false;
+    if (hook_n < 4) {
+        snprintf(hook_mark[hook_n], sizeof hook_mark[0], "%s", mark);
+        hook_done[hook_n] = done;
+    }
+    hook_n++;
+    return true;
+}
+
+/* a gate or setup command of the parent: a TMPDIR of its own, and its mark written down */
+static void test_fresh_tmp(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    if (g_cfg.unsafe) { T("fresh tmp: no sandbox, skipped", true); wk_done(&w); return; }
+    in_dir(w.proj);
+    g_cfg.strict_box = true;
+    sandbox_mark_watch(test_hook, NULL);
+    hook_n = 0;
+    int code = -1;
+    char *o = run_bash_status("echo $TMPDIR > t1.txt; touch $TMPDIR/x", w.proj, 30, &code);
+    if (code) printf("%s\n", o);
+    free(o);
+    o = run_bash_status("echo $TMPDIR > t2.txt", w.proj, 30, &code);
+    free(o);
+    char *t1 = slurp(under(w.proj, "t1.txt")), *t2 = slurp(under(w.proj, "t2.txt"));
+    if (t1) t1[strcspn(t1, "\n")] = 0;
+    if (t2) t2[strcspn(t2, "\n")] = 0;
+    T("fresh tmp: a new one for each command", t1 && t2 && *t1 && *t2 && strcmp(t1, t2));
+    T("fresh tmp: gone after the command", t1 && access(t1, F_OK) && t2 && access(t2, F_OK));
+    T("fresh tmp: each mark noted before and after", hook_n == 4 && !hook_done[0] && hook_done[1]
+      && !hook_done[2] && hook_done[3] && !strcmp(hook_mark[0], hook_mark[1])
+      && !strcmp(hook_mark[2], hook_mark[3]) && strcmp(hook_mark[0], hook_mark[2])
+      && !strncmp(hook_mark[0], "fw.mark.", 8));
+    T("fresh tmp: the hook is told which", t2 && !strcmp(hook_tmp, t2) && strstr(hook_tmp, "/fwsbx-"));
+    free(t1);
+    free(t2);
+    hook_deny = true;
+    hook_n = 0;
+    o = run_bash_status("echo ran > ran.txt", w.proj, 30, &code);
+    T("fresh tmp: not noted, not run", strstr(o, "not executed") && !wk_file(w.proj, "ran.txt"));
+    free(o);
+    hook_deny = false;
+    sandbox_mark_watch(NULL, NULL);
+    T("sweep by mark: a mark of ours only", !sandbox_sweep_mark("../x") && !sandbox_sweep_mark("fw.task.1.2")
+      && !sandbox_sweep_mark("fw.mark.a b") && sandbox_sweep_mark("fw.mark.1.2.3.4"));
+    g_cfg.strict_box = false;
+    wk_done(&w);
+}
+
+/* the end of events.jsonl holds this text */
+static int events_count(const Sc *c, const char *part) {
+    char path[PATH_MAX + 32];
+    snprintf(path, sizeof path, "%s/events.jsonl", run_dir(c->run));
+    char *d = slurp(path);
+    int n = 0;
+    for (const char *at = d; at && (at = strstr(at, part)); at += strlen(part)) n++;
+    free(d);
+    return n;
+}
+
+/* a gate mark never marked over is swept when the run opens, and marked over */
+static void test_sched_gate_marks(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        cJSON *ev = cJSON_Parse("{\"e\":\"gate_mark\",\"mark\":\"fw.mark.1.2.3.4\",\"done\":false}");
+        T("gate marks: one left pending", run_event(c.run, ev));
+        cJSON_Delete(ev);
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("gate marks: swept and marked over", events_count(&c, "\"mark\":\"fw.mark.1.2.3.4\"") == 2
+              && events_count(&c, "\"done\":true") >= 1);
+            T("gate marks: and the run goes on", sc_drive(&c) == SCHED_DONE);
+            T("gate marks: this life's gates were noted and marked over",
+              events_count(&c, "\"e\":\"gate_mark\",") >= 4 && events_count(&c, "\"done\":false")
+              <= events_count(&c, "\"done\":true"));
+            T("worktree: its git directory is on record", events_count(&c, "\"task_admin\"") >= 1);
+        }
+    }
+    sc_done(&c);
+}
+
+/* what an interrupted gate left, read-only or immutable, does not block the next one */
+static void test_sched_gate_leftovers(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "git checkout -q base.txt && rm dirty.txt && mkdir -p .fw/gate"
+                   " && git worktree add -q --detach .fw/gate/base && mkdir .fw/gate/base/ro"
+                   " && echo x > .fw/gate/base/ro/f && chflags uchg .fw/gate/base/ro/f"
+                   " && chmod a-w .fw/gate/base/ro");
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("leftovers: the preflight is not blocked", sc_drive(&c) == SCHED_DONE
+              && !*sched_why(c.s));
+            T("leftovers: and they are gone", !wk_file(c.w.proj, ".fw/gate/base"));
+        }
+    }
+    host(c.w.proj, "chflags -R nouchg .fw; chmod -R u+w .fw");   /* our own temp dir */
+    sc_done(&c);
+}
+
+/* a setup that fails in a task's worktree is that task's failed attempt */
+static void test_sched_setup_retries(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"),
+                "{\"dirs\":[],\"setup\":\"case $PWD in */.fw/wt/*) echo NO-GO-HERE; exit 1;; esac\"}", NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            SchedStatus st = sc_drive(&c);
+            if (st != SCHED_NEEDS_OWNER) printf("  status %d, paused: %s\n", (int)st, sched_why(c.s));
+            T("setup retries: a failed attempt, not a pause", st == SCHED_NEEDS_OWNER
+              && sc_t(&c, 0)->state == TS_FAILED && sc_t(&c, 0)->tries == SCHED_RETRIES
+              && sc_why(&c, "T1", "setup command failed") && sc_why(&c, "T1", "NO-GO-HERE"));
+            T("setup retries: no worker ran", !wk_file(c.w.base, "requests"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* the base fails its own gate: the owner says go on */
+static void test_sched_preflight_fails(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, "test -f a.txt")) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("preflight fails: paused for the owner", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "preflight") && strstr(sched_why(c.s), "fails on the base")
+              && sc_t(&c, 0)->state == TS_QUEUED && !wk_file(c.w.base, "requests"));
+            sc_close(&c);
+            if (sc_open(&c))
+                T("preflight fails: still paused after a restart", sc_drive(&c) == SCHED_PAUSED
+                  && strstr(sched_why(c.s), "preflight") && !wk_file(c.w.base, "requests"));
+            T("preflight fails: the owner goes on", sched_continue(c.s) && sc_drive(&c) != SCHED_PAUSED
+              && wk_file(c.w.base, "requests"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* a directory to provision that the project tracks is not cloned over */
+static void test_sched_provision_tracked(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "git checkout -q base.txt && rm dirty.txt && mkdir deps && echo t > deps/t.txt"
+                   " && git add deps && git commit -qm deps");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), "{\"dirs\":[\"deps\"]}", NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c))
+            T("provision: a tracked directory cannot be cloned", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "cannot be cloned") && !wk_file(c.w.base, "requests"));
+    }
+    sc_done(&c);
+}
+
+/* conditional includes could switch a driver on: no run */
+static void test_sched_includeif(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        host(c.w.proj, "git config includeIf.gitdir:/nowhere/.path /nowhere/inc");
+        char err[600] = "";
+        SchedOpts opt = {.worker_bin = c.bin, .cmd_timeout_s = 30, .gate_timeout_s = 30};
+        Sched *s = sched_open(c.run, &opt, NULL, err, sizeof err);
+        bool refused = !s || (sched_step(s) == SCHED_PAUSED && strstr(sched_why(s), "configuration"));
+        T("includeif: refused with a reason", refused && (s || strstr(err, "configuration")));
+        sched_close(s);
+    }
+    sc_done(&c);
+}
+
+/* an owner's file in the worktree of a done task: undo does not delete it */
+static void test_sched_undo_kept(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "high"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c) && sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_REVIEW) {
+            char err[900] = "", commit[96];
+            T("undo kept: nothing to undo before the task is done", !sc_t(&c, 0)->skipped
+              && !sched_can_undo(c.s));
+            host(c.w.proj, "echo mine > .fw/wt/T1/hand.txt");
+            snprintf(commit, sizeof commit, "%s", sched_commit(c.s, "T1"));
+            T("undo kept: approved", sched_approve(c.s, "T1", commit, err, sizeof err)
+              && sc_drive(&c) == SCHED_DONE);
+            T("undo kept: the worktree stays", wk_file(c.w.proj, ".fw/wt/T1/hand.txt"));
+            T("undo kept: refused, naming it", sched_can_undo(c.s) && !sched_undo(c.s, err, sizeof err)
+              && strstr(err, "T1: its worktree") && strstr(err, "has changes of yours: move them, then undo")
+              && wk_file(c.w.proj, ".fw/wt/T1/hand.txt")
+              && *git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
+            host(c.w.proj, "rm .fw/wt/T1/hand.txt");
+            T("undo kept: then it goes", sched_undo(c.s, err, sizeof err) && !wk_file(c.w.proj, ".fw/wt/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* the same after the owner agreed: force */
+static void test_sched_undo_force(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "high"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c) && sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_REVIEW) {
+            char err[900] = "", commit[96];
+            host(c.w.proj, "echo mine > .fw/wt/T1/hand.txt");
+            snprintf(commit, sizeof commit, "%s", sched_commit(c.s, "T1"));
+            T("undo force: approved", sched_approve(c.s, "T1", commit, err, sizeof err)
+              && sc_drive(&c) == SCHED_DONE);
+            T("undo force: refused first", !sched_undo(c.s, err, sizeof err)
+              && wk_file(c.w.proj, ".fw/wt/T1/hand.txt"));
+            T("undo force: then it goes", sched_undo_force(c.s, err, sizeof err)
+              && !wk_file(c.w.proj, ".fw/wt/T1")
+              && !*git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
+        }
+    }
+    sc_done(&c);
+}
+
+/* a worker that never finishes leaves its work there: that is not the owner's */
+static void test_sched_discard_died(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    for (int n = 0; n < 3; n++) {
+        sc_say("write_file", "{\"path\":\"a.txt\",\"content\":\"half\"}");
+        sc_say("bash", "{\"command\":\"sleep 30\"}");
+    }
+    sc_wall = 2;
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[600] = "";
+            SchedStatus st = sc_drive(&c);
+            if (st != SCHED_NEEDS_OWNER || sc_t(&c, 0)->state != TS_FAILED)
+                printf("  status %d, T1: %s (%s)\n", (int)st, sched_task_why(c.s, "T1"), sched_why(c.s));
+            T("died: the task failed", st == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_FAILED
+              && wk_file(c.w.proj, ".fw/wt/T1/a.txt"));
+            T("died: discard is not refused", sched_discard(c.s, "T1", err, sizeof err)
+              && !wk_file(c.w.proj, ".fw/wt/T1"));
+        }
+    }
+    sc_wall = 0;
+    sc_done(&c);
+}
+
+/* a failed task's worktree with the owner's hand fixes is not discarded by mistake */
+static void test_sched_discard_dirty(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    for (int n = 1; n <= 3; n++) {
+        char text[8];
+        snprintf(text, sizeof text, "no%d", n);
+        sc_writes("a.txt", text);
+    }
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "grep ok a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[600] = "";
+            T("discard: the task failed", sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_FAILED);
+            host(c.w.proj, "echo mine > .fw/wt/T1/hand.txt");
+            T("discard: refused for the owner's changes", !sched_discard(c.s, "T1", err, sizeof err)
+              && !strncmp(err, SCHED_DIRTY, strlen(SCHED_DIRTY)) && wk_file(c.w.proj, ".fw/wt/T1/hand.txt"));
+            T("discard: forced", sched_discard_force(c.s, "T1", err, sizeof err)
+              && !wk_file(c.w.proj, ".fw/wt/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
 static void test_sched(void) {
     test_sched_review_findings();
     test_sched_lanes();
@@ -9461,6 +9842,16 @@ static void test_sched(void) {
     test_sched_stuck();
     test_sched_regate();
     test_sched_filter_later();
+    test_sched_gate_marks();
+    test_sched_gate_leftovers();
+    test_sched_setup_retries();
+    test_sched_preflight_fails();
+    test_sched_provision_tracked();
+    test_sched_includeif();
+    test_sched_undo_kept();
+    test_sched_discard_dirty();
+    test_sched_undo_force();
+    test_sched_discard_died();
 }
 
 static void test_sched_views(void) {
@@ -9638,6 +10029,10 @@ int main(int argc, char **argv) {
         test_repo_above();
         test_sandbox_tools();
         test_strict_box();
+        test_fresh_tmp();
+        test_remove_tree();
+        test_run_dead_worker();
+        test_worker_plain_asks();
         test_worker_refusals();
         test_worker_run();
         test_worker_prefix();
