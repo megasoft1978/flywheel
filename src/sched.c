@@ -1167,9 +1167,25 @@ static void remove_checkout(Sched *s, const char *path) {
 
 /* a command's mark is written down before it starts: a crash must not leave
    what it started unknown to the next life, which sweeps it */
-static bool gate_mark_note(const char *mark, bool done, void *ud) {
+/* the TMPDIR of a gate command that is over: only a directory the sandbox made
+   (fwsbx- and six characters), removed through its parent, no link followed */
+static void gate_tmp_remove(const char *tmp) {
+    const char *leaf = tmp ? strrchr(tmp, '/') : NULL;
+    char dir[PATH_MAX];
+    if (!leaf || leaf == tmp || tmp[0] != '/' || (size_t)(leaf - tmp) >= sizeof dir
+        || strncmp(leaf + 1, "fwsbx-", 6) || strlen(leaf + 1) != 12
+        || strspn(leaf + 7, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") != 6) return;
+    snprintf(dir, sizeof dir, "%.*s", (int)(leaf - tmp), tmp);
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    fw_remove_tree_at(fd, leaf + 1);
+    close(fd);
+}
+
+static bool gate_mark_note(const char *mark, const char *tmp, bool done, void *ud) {
     cJSON *ev = ev_new("gate_mark", NULL);
     cJSON_AddStringToObject(ev, "mark", mark);
+    if (tmp && *tmp) cJSON_AddStringToObject(ev, "tmp", tmp);
     cJSON_AddBoolToObject(ev, "done", done);
     return record(ud, ev);
 }
@@ -1274,9 +1290,29 @@ static void preflight(Sched *s) {
 
 /* a gate or a run did not pass: again with the text, at most SCHED_RETRIES
    times; a merge fix has only itself */
+/* what the parent sees in the task's worktree now is written down: anything
+   different later is the owner's. Where an attempt ends without verify (a
+   worker that died, a setup that failed) nothing else says what the worker left */
+static void note_seen(Sched *s, int i) {
+    Task *k = &s->t[i];
+    char wt[PATH_MAX], base[OID_MAX], tree[OID_MAX];
+    struct stat st;
+    if (!k->tree || !*k->base || !task_wt(s, i, wt) || lstat(wt, &st)) return;
+    set_oid(base, *k->tip ? k->tip : *k->onto ? k->onto : k->base);
+    if (snapshot(s, wt, base, &s->plan->t[i], tree)
+        || (*k->ptree && !drop_provisioned(s, k->base, k->ptree, base, tree))) return;
+    cJSON *seen = ev_new("task_snap", s->plan->t[i].id);
+    cJSON_AddStringToObject(seen, "base", base);
+    cJSON_AddStringToObject(seen, "tree", tree);
+    set_oid(k->snap_base, base);
+    set_oid(k->snap_tree, tree);
+    record(s, seen);
+}
+
 static void attempt_failed(Sched *s, int i, const char *why) {
     PlanTask *t = &s->plan->t[i];
     Task *k = &s->t[i];
+    note_seen(s, i);
     /* of a long one the start says which gate, the end says what went wrong */
     size_t len = strlen(why), head = FAILURE_MAX / 5, tail = FAILURE_MAX - head;
     Buf b = {0};
@@ -1319,12 +1355,12 @@ static bool wt_untouched(Sched *s, int i) {
     const Task *k = &s->t[i];
     char wt[PATH_MAX], now[OID_MAX], want[OID_MAX], spec[OID_MAX + 16];
     struct stat st;
-    if (!k->tree || !*k->base || !*k->ptree || !task_wt(s, i, wt) || lstat(wt, &st)) return true;
+    if (!k->tree || !*k->base || !task_wt(s, i, wt) || lstat(wt, &st)) return true;
     const char *base = *k->snap_base ? k->snap_base : k->base;
     if (snapshot(s, wt, base, &s->plan->t[i], now)
-        || !drop_provisioned(s, k->base, k->ptree, base, now)) return false;
+        || (*k->ptree && !drop_provisioned(s, k->base, k->ptree, base, now))) return false;
     if (*k->snap_tree) return !strcmp(now, k->snap_tree);
-    snprintf(spec, sizeof spec, "%s^{tree}", k->base);
+    snprintf(spec, sizeof spec, "%s^{tree}", base);
     return LINE(s, s->root, want, sizeof want, "rev-parse", "--verify", "-q", spec)
            && !strcmp(now, want);
 }
@@ -1425,7 +1461,9 @@ static int merge_start(Sched *s, int i, char *why, size_t cap) {
         if ((code != 0 && code != 1)
             || !LINE(s, wt, head, sizeof head, "rev-parse", "--verify", "-q", "MERGE_HEAD")) return 0;
     }
-    return conflicts_editable(s, wt, why, cap) ? 1 : -1;
+    int ready = conflicts_editable(s, wt, why, cap) ? 1 : -1;
+    note_seen(s, i);
+    return ready;
 }
 
 /* the worker merges the run tip into its commit and mends what does not fit;
@@ -3200,7 +3238,7 @@ static cJSON *judged(const cJSON *done, const cJSON *checks, const cJSON *reply)
     cJSON_ArrayForEach(d, done) {
         j++;
         if (!cJSON_IsString(d)) continue;
-        char evidence[500] = "";
+        char evidence[500] = "", silent[500] = "";
         bool met = false;
         cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(reply, "criteria")) {
             const cJSON *n = cJSON_GetObjectItemCaseSensitive(c, "n"),
@@ -3211,10 +3249,12 @@ static cJSON *judged(const cJSON *done, const cJSON *checks, const cJSON *reply)
             const char *output = str_of(check, "output"), *quote = str_of(c, "quote");
             if (strcmp(str_of(check, "result"), "pass")) continue;
             if (!output[strspn(output, " \t\r\n")] || !strcmp(output, "(no output)")) {
-                snprintf(evidence, sizeof evidence, "%.200s: passed with no output: exit status only",
-                         str_of(check, "cmd"));
-                utf8_sanitize(evidence);
-                break;   /* shown, not ticked */
+                if (!*silent) {   /* shown, not ticked, unless another check is quoted */
+                    snprintf(silent, sizeof silent, "%.200s: passed with no output: exit status only",
+                             str_of(check, "cmd"));
+                    utf8_sanitize(silent);
+                }
+                continue;
             }
             if (!quoted(output, quote)) continue;
             snprintf(evidence, sizeof evidence, "%.200s: %.250s", str_of(check, "cmd"), quote);
@@ -3222,6 +3262,7 @@ static cJSON *judged(const cJSON *done, const cJSON *checks, const cJSON *reply)
             met = true;
             break;
         }
+        if (!met) snprintf(evidence, sizeof evidence, "%s", silent);
         cJSON *one = cJSON_CreateObject();
         cJSON_AddStringToObject(one, "text", d->valuestring);
         cJSON_AddBoolToObject(one, "met", met);
@@ -3715,7 +3756,7 @@ static bool revert_merge(Sched *s, char *err, size_t cap) {
     return true;
 }
 
-bool sched_undo(Sched *s, char *err, size_t cap) {
+static bool undo(Sched *s, bool force, char *err, size_t cap) {
     if (cap) err[0] = 0;
     if (s->undone) snprintf(err, cap, "this run was undone");
     else if (*s->paused) snprintf(err, cap, "the run is paused: continue it first");
@@ -3740,7 +3781,7 @@ bool sched_undo(Sched *s, char *err, size_t cap) {
         task_ref(s, i, ref);
         if (!s->t[i].tree || !task_wt(s, i, wt) || lstat(wt, &st)) continue;
         bool done = s->plan->t[i].state == TS_DONE;
-        if (done ? !wt_clean(s, i, wt, ref) : !wt_untouched(s, i)) {
+        if (!force && (done ? !wt_clean(s, i, wt, ref) : !wt_untouched(s, i))) {
             snprintf(err, cap, "%s: its worktree %.300s has changes of yours: move them, then undo",
                      s->plan->t[i].id, wt);
             return false;
@@ -3773,6 +3814,14 @@ bool sched_undo(Sched *s, char *err, size_t cap) {
     s->undone = true;
     record(s, ev_new("run_undone", NULL));
     return true;
+}
+
+bool sched_undo(Sched *s, char *err, size_t cap) {
+    return undo(s, false, err, cap);
+}
+
+bool sched_undo_force(Sched *s, char *err, size_t cap) {
+    return undo(s, true, err, cap);
 }
 
 void sched_close(Sched *s) {
@@ -3986,21 +4035,31 @@ static bool open_run(Sched *s, char *err, size_t cap) {
     cJSON *all = run_events(s->run, err, cap);
     if (!all) return false;
     const cJSON *ev;
-    cJSON *marks = cJSON_CreateObject();   /* of gates and setups not known to be over */
+    /* of gates and setups not known to be over: mark, and the TMPDIR it had */
+    cJSON *marks = cJSON_CreateObject();
+    if (!marks) {
+        cJSON_Delete(all);
+        snprintf(err, cap, "out of memory");
+        return false;
+    }
     cJSON_ArrayForEach(ev, all) {
         replay_one(s, ev);
         const char *mark = str_of(ev, "mark");
         if (strcmp(str_of(ev, "e"), "gate_mark") || !*mark) continue;
         cJSON_DeleteItemFromObjectCaseSensitive(marks, mark);
         if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ev, "done")))
-            cJSON_AddTrueToObject(marks, mark);
+            cJSON_AddStringToObject(marks, mark, str_of(ev, "tmp"));
     }
     cJSON_Delete(all);
     if (s->undone) {
         snprintf(err, cap, "this run was undone");
+        cJSON_Delete(marks);
         return false;
     }
-    if (!run_resume(s->run, s->plan, worker_stop, NULL, err, cap)) return false;
+    if (!run_resume(s->run, s->plan, worker_stop, NULL, err, cap)) {
+        cJSON_Delete(marks);
+        return false;
+    }
     if (!task_sweep(s, -1)) {
         snprintf(err, cap, "processes of an earlier worker could not be stopped");
         cJSON_Delete(marks);
@@ -4016,6 +4075,7 @@ static bool open_run(Sched *s, char *err, size_t cap) {
             cJSON_Delete(marks);
             return false;
         }
+        gate_tmp_remove(m->valuestring);
         record(s, over);
     }
     cJSON_Delete(marks);

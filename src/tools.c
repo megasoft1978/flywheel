@@ -2731,19 +2731,38 @@ static bool rm_entry(int dir, const char *name, dev_t dev, int depth) {
     struct stat st;
     if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
     if (st.st_dev != dev) return false;
+    if (!S_ISDIR(st.st_mode)) {
 #ifdef __APPLE__
-    /* only what blocks removal, and never on a file with another name: that
-       inode may be the owner's, hard-linked in, and keeps its flags */
-    if ((st.st_flags & (UF_IMMUTABLE | UF_APPEND)) && (S_ISDIR(st.st_mode) || st.st_nlink == 1))
-        fchflagsat(dir, name, st.st_flags & ~(UF_IMMUTABLE | UF_APPEND), AT_SYMLINK_NOFOLLOW);
+        /* only a plain file with this one name: another name means an inode that
+           may be the owner's, hard-linked in, and it keeps its flags. The flags
+           are cleared on the file opened, which is the one that was looked at */
+        if (S_ISREG(st.st_mode) && st.st_nlink == 1 && (st.st_flags & (UF_IMMUTABLE | UF_APPEND))) {
+            int f = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            struct stat now;
+            if (f >= 0 && !fstat(f, &now) && now.st_dev == st.st_dev && now.st_ino == st.st_ino
+                && now.st_nlink == 1)
+                fchflags(f, now.st_flags & ~(UF_IMMUTABLE | UF_APPEND));
+            if (f >= 0) close(f);
+        }
 #endif
-    if (!S_ISDIR(st.st_mode)) return !unlinkat(dir, name, 0) || errno == ENOENT;
+        return !unlinkat(dir, name, 0) || errno == ENOENT;
+    }
     int fd = depth > 200 ? -1 : openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == EACCES && depth <= 200) {   /* chmod 000: the same directory, then */
+        struct stat again;
+        if (!fstatat(dir, name, &again, AT_SYMLINK_NOFOLLOW) && S_ISDIR(again.st_mode)
+            && again.st_dev == st.st_dev && again.st_ino == st.st_ino
+            && !fchmodat(dir, name, 0700, AT_SYMLINK_NOFOLLOW))
+            fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
     struct stat in;
     if (fd < 0 || fstat(fd, &in) || in.st_dev != st.st_dev || in.st_ino != st.st_ino) {
         if (fd >= 0) close(fd);
         return false;
     }
+#ifdef __APPLE__
+    if (in.st_flags & (UF_IMMUTABLE | UF_APPEND)) fchflags(fd, in.st_flags & ~(UF_IMMUTABLE | UF_APPEND));
+#endif
     if ((in.st_mode & 0700) != 0700) fchmod(fd, (in.st_mode & 07777) | 0700);
     DIR *d = fdopendir(fd);
     if (!d) {
@@ -2791,10 +2810,11 @@ static void sbx_tmp_drop(const char *path) {
     close(fd);
 }
 
-static bool (*mark_hook)(const char *mark, bool done, void *ud);
+static bool (*mark_hook)(const char *mark, const char *tmp, bool done, void *ud);
 static void *mark_ud;
 
-void sandbox_mark_watch(bool (*fn)(const char *mark, bool done, void *ud), void *ud) {
+void sandbox_mark_watch(bool (*fn)(const char *mark, const char *tmp, bool done, void *ud),
+                        void *ud) {
     mark_hook = fn;
     mark_ud = ud;
 }
@@ -3070,7 +3090,7 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
         if (boxed) {
             char why[PATH_MAX + 128];
             if (each) sbx_mark(mark, sizeof mark);
-            if (*mark && mark_hook && !mark_hook(mark, false, mark_ud)) {
+            if (*mark && mark_hook && !mark_hook(mark, fresh, false, mark_ud)) {
                 if (*fresh) sbx_tmp_drop(fresh);
                 return str_dup("error: cannot record the command — not executed");
             }
@@ -3149,7 +3169,7 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
     if (swept < 0) swept = 0;
     /* nothing of it is left, so nothing writes there any more */
     if (*fresh && !left) sbx_tmp_drop(fresh);
-    if (boxed && each && *mark && mark_hook && !left) mark_hook(mark, true, mark_ud);
+    if (boxed && each && *mark && mark_hook && !left) mark_hook(mark, fresh, true, mark_ud);
     /* drain what is left; bounded so a surviving background writer can't pin us */
     drain_pipe(fds[0], buf, &len, OUT_CAP, 1024);
     close(fds[0]);

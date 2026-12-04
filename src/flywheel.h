@@ -198,7 +198,8 @@ bool  sandbox_sweep_task(pid_t pid, unsigned long long start, bool grace);
 /* Each command of a parent's gate or setup has a mark of its own. fn is told it
    before the command starts (done false: false there means do not run it) and
    again once nothing of it is left (done true). NULL: no watcher */
-void  sandbox_mark_watch(bool (*fn)(const char *mark, bool done, void *ud), void *ud);
+void  sandbox_mark_watch(bool (*fn)(const char *mark, const char *tmp, bool done, void *ud),
+                        void *ud);
 /* kill what is left of a command by its mark. false: some are still alive */
 bool  sandbox_sweep_mark(const char *mark);
 /* name below the directory dir and all it holds: no link followed, no other
@@ -614,6 +615,8 @@ char *sched_full_diff(Sched *);   /* start of the plan to the run branch; malloc
 /* before merge: the run branch and worktrees go. after: a revert commit. A
    worktree with changes of the owner's is kept and the undo refused */
 bool  sched_undo(Sched *, char *err, size_t cap);
+/* the same, after the owner said their changes in the worktrees may go */
+bool  sched_undo_force(Sched *, char *err, size_t cap);
 /* every task is done or skipped, nothing runs and the run is not paused or
    undone already: sched_undo may be tried (it can still refuse) */
 bool  sched_can_undo(const Sched *);

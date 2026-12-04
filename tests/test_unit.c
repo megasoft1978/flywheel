@@ -9323,7 +9323,8 @@ static void quiet_in(const char *dir, const char *cmd) { host(dir, cmd); }
 static void test_remove_tree(void) {
     char base[] = "/tmp/fwrmXXXXXX", sh[1400];
     if (!mkdtemp(base)) { T("mkdtemp", false); return; }
-    snprintf(sh, sizeof sh, "mkdir outside tree tree/ro tree/ro/sub && echo keep > outside/keep"
+    snprintf(sh, sizeof sh, "mkdir outside tree tree/ro tree/ro/sub tree/closed && echo c > tree/closed/f && chmod 000 tree/closed"
+             " && echo keep > outside/keep"
              " && echo x > tree/ro/sub/f && ln -s ../outside tree/link && ln -s ../outside tree/ro/sub/l2"
              " && echo y > tree/ro/f2 && chflags uchg tree/ro/f2 && chmod a-w tree/ro/sub tree/ro");
     host(base, sh);
@@ -9352,8 +9353,10 @@ static void test_remove_tree(void) {
 static int hook_n;
 static char hook_mark[4][96];
 static bool hook_done[4], hook_deny;
-static bool test_hook(const char *mark, bool done, void *ud) {
+static char hook_tmp[PATH_MAX];
+static bool test_hook(const char *mark, const char *tmp, bool done, void *ud) {
     (void)ud;
+    if (!done && tmp) snprintf(hook_tmp, sizeof hook_tmp, "%s", tmp);
     if (hook_deny && !done) return false;
     if (hook_n < 4) {
         snprintf(hook_mark[hook_n], sizeof hook_mark[0], "%s", mark);
@@ -9387,6 +9390,7 @@ static void test_fresh_tmp(void) {
       && !hook_done[2] && hook_done[3] && !strcmp(hook_mark[0], hook_mark[1])
       && !strcmp(hook_mark[2], hook_mark[3]) && strcmp(hook_mark[0], hook_mark[2])
       && !strncmp(hook_mark[0], "fw.mark.", 8));
+    T("fresh tmp: the hook is told which", t2 && !strcmp(hook_tmp, t2) && strstr(hook_tmp, "/fwsbx-"));
     free(t1);
     free(t2);
     hook_deny = true;
@@ -9557,6 +9561,55 @@ static void test_sched_undo_kept(void) {
     sc_done(&c);
 }
 
+/* the same after the owner agreed: force */
+static void test_sched_undo_force(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "high"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c) && sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_REVIEW) {
+            char err[900] = "", commit[96];
+            host(c.w.proj, "echo mine > .fw/wt/T1/hand.txt");
+            snprintf(commit, sizeof commit, "%s", sched_commit(c.s, "T1"));
+            T("undo force: approved", sched_approve(c.s, "T1", commit, err, sizeof err)
+              && sc_drive(&c) == SCHED_DONE);
+            T("undo force: refused first", !sched_undo(c.s, err, sizeof err)
+              && wk_file(c.w.proj, ".fw/wt/T1/hand.txt"));
+            T("undo force: then it goes", sched_undo_force(c.s, err, sizeof err)
+              && !wk_file(c.w.proj, ".fw/wt/T1")
+              && !*git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
+        }
+    }
+    sc_done(&c);
+}
+
+/* a worker that never finishes leaves its work there: that is not the owner's */
+static void test_sched_discard_died(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    for (int n = 0; n < 3; n++) {
+        sc_say("write_file", "{\"path\":\"a.txt\",\"content\":\"half\"}");
+        sc_say("bash", "{\"command\":\"sleep 30\"}");
+    }
+    sc_wall = 2;
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[600] = "";
+            SchedStatus st = sc_drive(&c);
+            if (st != SCHED_NEEDS_OWNER || sc_t(&c, 0)->state != TS_FAILED)
+                printf("  status %d, T1: %s (%s)\n", (int)st, sched_task_why(c.s, "T1"), sched_why(c.s));
+            T("died: the task failed", st == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_FAILED
+              && wk_file(c.w.proj, ".fw/wt/T1/a.txt"));
+            T("died: discard is not refused", sched_discard(c.s, "T1", err, sizeof err)
+              && !wk_file(c.w.proj, ".fw/wt/T1"));
+        }
+    }
+    sc_wall = 0;
+    sc_done(&c);
+}
+
 /* a failed task's worktree with the owner's hand fixes is not discarded by mistake */
 static void test_sched_discard_dirty(void) {
     Sc c;
@@ -9642,6 +9695,8 @@ static void test_sched(void) {
     test_sched_includeif();
     test_sched_undo_kept();
     test_sched_discard_dirty();
+    test_sched_undo_force();
+    test_sched_discard_died();
 }
 
 int main(int argc, char **argv) {
