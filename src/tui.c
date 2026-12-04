@@ -2821,7 +2821,8 @@ static bool text_dialog(const char *title, const char *question, char *out, size
         while (!(k = dialog_key())) { }
         free(body.b);
         if (k == K_ESC) break;
-        if (k == '\r' && n) { ok = true; break; }
+        if (k == '\r' && n && !paste_suspect) { ok = true; break; }
+        if (k == '\r' && n) set_notice("paste end marker missing: Esc to clear");
         if ((k == 127 || k == 8) && n) {
             n = (size_t)utf8_prev(out, (int)n);
             out[n] = 0;

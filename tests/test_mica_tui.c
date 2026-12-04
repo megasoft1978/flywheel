@@ -3129,6 +3129,16 @@ static void plan_editor_tests(const char *cmd) {
 
 /* a network grant for one command, the setup's network prompt, lanes 2, @T
    steering, pause and continue */
+/* setup_net lines in everything the throwaway HOME has recorded */
+static int count_grants(void) {
+    char sh[PATH_MAX + 64];
+    snprintf(sh, sizeof sh, "grep -rh setup_net '%s/.config/flywheel' 2>/dev/null | wc -l", getenv("HOME"));
+    FILE *f = popen(sh, "r");
+    int n = 0;
+    if (f) { if (fscanf(f, "%d", &n) != 1) n = 0; pclose(f); }
+    return n;
+}
+
 static void plan_net_tests(const char *cmd) {
     if (!sandbox_ok("plan network")) return;
     char dir[] = "/tmp/fwplann-XXXXXX", sh[1600];
@@ -3147,6 +3157,7 @@ static void plan_net_tests(const char *cmd) {
     CHECK(s, "net: setup asks for the network",
           wait_for_text(s, "Allow network for this setup command", 5000) &&
           find_row(s, "setup: echo setup-ran") >= 0 && find_row(s, "\xe2\x96\xb8 2. No network") >= 0);
+    int grants_before = count_grants();
     keys(s, "1");
     CHECK(s, "net: an early key does not grant it",
           find_row(s, "Allow network for this setup command") >= 0);
@@ -3154,8 +3165,9 @@ static void plan_net_tests(const char *cmd) {
     keys(s, "1");
     pump(s, 500);
     CHECK(s, "net: the prompt closes", find_row(s, "Allow network for this setup command") < 0);
-    snprintf(sh, sizeof sh, "grep -rq setup_net '%s/.config/flywheel'", getenv("HOME"));
-    CHECK(s, "net: the grant is in the run's record", system(sh) == 0);
+    /* the record must have gained a setup_net line, not just contain an old one */
+    int grants_after = count_grants();
+    CHECK(s, "net: the grant is in the run's record", grants_after == grants_before + 1);
 
     CHECK(s, "net: the worker asks", wait_for_text(s, "T1 asks a question", 20000));
     pump(s, 300);
