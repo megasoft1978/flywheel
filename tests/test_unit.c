@@ -9253,6 +9253,161 @@ static void test_sched_filter_later(void) {
     sc_done(&c);
 }
 
+
+/* every line of s fits width cells, and none holds an escape */
+static bool lines_fit(const char *s, int width) {
+    for (const char *l = s; *l;) {
+        const char *e = strchr(l, '\n');
+        char line[1200];
+        size_t n = e ? (size_t)(e - l) : strlen(l);
+        if (n >= sizeof line) return false;
+        memcpy(line, l, n);
+        line[n] = 0;
+        if (board_width(line) > width) { printf("  too wide: \"%s\"\n", line); return false; }
+        l = e ? e + 1 : l + n;
+    }
+    return !strchr(s, '\033') && !strchr(s, '\a');
+}
+
+static char *stub_models_ok(const char *url) {
+    return strstr(url, "/v1/models") ? str_dup("{\"data\":[{\"id\":\"qwen\\u001b[2J\"},{\"id\":\"b\"}]}")
+                                     : NULL;
+}
+static char *stub_models_none(const char *url) { (void)url; return NULL; }
+
+static void test_board_views(void) {
+    Plan *p = board_plan(PT("T1", "a", "") "," PT("T2", "b", "\"T1\"") ","
+                         PT("T3", "c", "\"T1\"") "," PT("T4", "d", "\"T2\",\"T3\""));
+    T("views: plan", p != NULL);
+    if (!p) return;
+    p->t[0].state = TS_DONE;
+    p->t[1].state = TS_RUNNING;
+    p->t[1].slot = 1;
+    p->t[2].state = TS_QUESTION;
+    free(p->t[1].title);
+    p->t[1].title = str_dup("date\033]52;c;ZZ\a filter");
+    /* moving: columns are queued, running, needs you, review, done */
+    T("views: right goes to the next column", board_move(p, 1, 'R', 80) == 2 &&
+      board_move(p, 1, 'L', 80) == 3 && board_move(p, 0, 'R', 80) == 0 &&
+      board_move(p, 3, 'U', 80) == 3 && board_move(p, 2, 'D', 80) == 2);
+    T("views: nothing selected starts at the first", board_move(p, -1, 'D', 80) == 3);
+    T("views: stacked is one list, needs you first", board_move(p, 2, 'D', 40) == 1 &&
+      board_move(p, 1, 'D', 40) == 3 && board_move(p, 3, 'U', 40) == 1 &&
+      board_move(p, 0, 'D', 40) == 0);
+    SchedEngine e = {.state = ENGINE_ALL_BUSY, .lanes = 2, .busy = 1};
+    BoardCell cell[4] = {{NULL, -1}, {NULL, 41}, {"cents or 1,234.56?\033[2J", -1}, {NULL, -1}};
+    char *wide = board_full(p, &e, "inv", 80, 1, cell);
+    T("views: wide board", strstr(wide, "NEEDS YOU") && strstr(wide, "│") && strstr(wide, "›🔨 T2") &&
+      strstr(wide, "ctx 41%") && strstr(wide, "try 1/3") && strstr(wide, "T2 T3") &&
+      strstr(wide, "1/4 · 1/2 slots") && lines_fit(wide, 80));
+    free(wide);
+    char *narrow = board_full(p, &e, "inv", 40, 1, cell);
+    T("views: stacked board", strstr(narrow, "NEEDS YOU (1)\n") && strstr(narrow, "› 🔨 T2") &&
+      strstr(narrow, "DONE (1)\n") && lines_fit(narrow, 40));
+    free(narrow);
+
+    BoardTaskInfo in = {.why = "gate failed\033[2J", .wt = ".fw/wt/T2", .branch = "fw/T2", .slot = 1,
+                        .secs = 240, .tps = 22, .ctx_pct = 41, .ctx_limit = 65536};
+    char *d = board_task(p, 1, &in, 60);
+    T("views: task detail", strstr(d, "◆ T2 date") && strstr(d, "🔨 running") &&
+      strstr(d, "try 1 of 3 · slot 1 · 4m · 22 tok/s") &&
+      strstr(d, "context ▰▰▰▰▱▱▱▱▱▱ 41% of 64k") &&
+      strstr(d, "worktree .fw/wt/T2 · branch fw/T2") && strstr(d, "owns  b") &&
+      strstr(d, "why: gate failed") && lines_fit(d, 60));
+    free(d);
+    in.ctx_pct = -1;
+    in.wt = in.branch = "";
+    d = board_task(p, 1, &in, 40);
+    T("views: unknown context and no worktree", strstr(d, "context not known yet") &&
+      strstr(d, "worktree none yet") && lines_fit(d, 40));
+    free(d);
+
+    char file[] = "/tmp/fwtailXXXXXX";
+    int fd = mkstemp(file);
+    const char *lines =
+        "{\"e\":\"tool_start\",\"id\":\"a\",\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"src/x.c\\\"}\"}\n"
+        "{\"e\":\"tool_end\",\"id\":\"a\",\"status\":0,\"output\":\"x\"}\n"
+        "{\"e\":\"tool_start\",\"id\":\"b\",\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"make\\\\u001b[2J\\\"}\"}\n"
+        "{\"e\":\"tool_end\",\"id\":\"b\",\"status\":2,\"output\":\"no\"}\n"
+        "{\"e\":\"turn_end\",\"prompt_tokens\":26000,\"content\":\"first\\nThe filter takes Date.\\u001b[31m\\n\"}\n"
+        "{\"e\":\"tool_start\",\"id\":\"c\",\"name\":\"Edit\",\"arguments\":\"not json\"}\n"
+        "garbage that is not an event\n";
+    T("views: transcript written", fd >= 0 && write(fd, lines, strlen(lines)) == (ssize_t)strlen(lines));
+    if (fd >= 0) close(fd);
+    long ptok = 0;
+    char *tail = board_tail(file, 10, 60, &ptok);
+    T("views: transcript tail", strstr(tail, "── transcript tail ──\n") &&
+      strstr(tail, "✓ Read(src/x.c)") && strstr(tail, "✗ Bash(make") &&
+      strstr(tail, "The filter takes Date.") && strstr(tail, "⠹ Edit(") && !strstr(tail, "garbage") &&
+      ptok == 26000 && lines_fit(tail, 60));
+    free(tail);
+    tail = board_tail(file, 2, 60, &ptok);
+    T("views: tail keeps only the last lines", !strstr(tail, "Read(") && strstr(tail, "Edit(") &&
+      lines_fit(tail, 60));
+    free(tail);
+    unlink(file);
+    tail = board_tail("/nonexistent/transcript.jsonl", 10, 60, &ptok);
+    T("views: no transcript", strstr(tail, "(no transcript yet)") && ptok == -1);
+    free(tail);
+
+    p->t[1].state = TS_RUNNING;
+    char *r = board_resume(p, "CSV export\033[2J", 720);
+    T("views: resume body", strstr(r, "Unfinished plan found · 12 min ago\n") &&
+      strstr(r, "CSV export") && strstr(r, " · 1/4 done\n") && strstr(r, "✅ merged work is kept") &&
+      strstr(r, "🔨 T2 T3: edits still in worktrees") && strstr(r, "❓ T3 has an open question") &&
+      strstr(r, "T2 T3 rerun the gate") && lines_fit(r, 200));
+    free(r);
+
+    int col = -1;
+    char *strip = board_strip_at(p, NULL, 0, "●", "ready", 79, 1, &col);
+    T("views: the strip says where a dot is", col == board_width("● ✅") && strstr(strip, "✅🔨❓🔒"));
+    free(strip);
+    char *pick = board_pick(p, 1, col, 79);
+    T("views: the picked task", !strncmp(pick, "    ▲ T2 date", 15) && strstr(pick, "enter opens") &&
+      lines_fit(pick, 79));
+    free(pick);
+    plan_free(p);
+
+    RoleTable t;
+    roles_init(&t);
+    t.r[ROLE_WORKER].model = str_dup("qwen3.8-27b");
+    t.r[ROLE_WORKER].endpoint = str_dup("http://127.0.0.1:8313/v1");
+    t.r[ROLE_REVIEWER].model = str_dup("edge0-145b");
+    t.lanes = 2;
+    char *m = board_models(&t, 1, 76, "test worker: answers");
+    T("views: models screen", strstr(m, "› worker") && strstr(m, "qwen3.8-27b") &&
+      strstr(m, "127.0.0.1:8313 · local") && strstr(m, "worker lanes  2") &&
+      strstr(m, "retries        2 per task") && strstr(m, "reviewer differs from worker") &&
+      strstr(m, "test worker: answers") && lines_fit(m, 76));
+    free(m);
+    m = board_models(&t, 0, 38, "");
+    T("views: models screen at 38", strstr(m, "› planner") && lines_fit(m, 38));
+    free(m);
+    char err[300], label[100];
+    T("views: a table is checked", roles_valid(&t, err, sizeof err));
+    free(t.r[ROLE_WORKER].endpoint);
+    t.r[ROLE_WORKER].endpoint = str_dup("ftp://x");
+    T("views: a bad engine is refused", !roles_valid(&t, err, sizeof err) && strstr(err, "endpoint"));
+    roles_free(&t);
+
+    models_engine_label("http://127.0.0.1:8313/v1", label, sizeof label);
+    T("views: local engine", !strcmp(label, "127.0.0.1:8313 · local"));
+    models_engine_label("https://api.example.com/v1", label, sizeof label);
+    T("views: remote engine", !strcmp(label, "api.example.com · remote"));
+    models_engine_label("http://localhost.evil.com/v1", label, sizeof label);
+    T("views: a look-alike host is remote", strstr(label, "· remote"));
+    models_engine_label(NULL, label, sizeof label);
+    T("views: no engine of its own", !strcmp(label, "chat engine"));
+    char out[200];
+    T("views: engine test answers", models_test("http://x/v1", stub_models_ok, out, sizeof out) &&
+      !strcmp(out, "answers · 2 models: qwen?[2J"));
+    T("views: engine test, no answer", !models_test("http://x/v1", stub_models_none, out, sizeof out) &&
+      strstr(out, "no answer"));
+    T("views: engine test, bad URL", !models_test("ftp://x", stub_models_ok, out, sizeof out) &&
+      !models_test("", stub_models_ok, out, sizeof out));
+}
+
+static void test_sched_views(void);
 static void test_sched(void) {
     test_sched_review_findings();
     test_sched_lanes();
@@ -9306,6 +9461,56 @@ static void test_sched(void) {
     test_sched_stuck();
     test_sched_regate();
     test_sched_filter_later();
+}
+
+static void test_sched_views(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    char err[400] = "";
+    sc_say("bash", "{\"command\":\"echo half > a.txt; sleep 40\"}");
+    sc_writes("a.txt", "whole");
+    const char *task = sc_task("T1", "a.txt", "", "grep -q whole a.txt", "low");
+    /* a dropped run is not offered again */
+    if (sc_plan(&c, task, NULL, NULL)) {
+        T("find: a run in use is not offered", !sched_find_run(c.w.proj, err, sizeof err));
+        cJSON *ev = cJSON_CreateObject();
+        cJSON_AddStringToObject(ev, "e", "run_dropped");
+        T("find: dropped", run_event(c.run, ev));
+        cJSON_Delete(ev);
+        sc_close(&c);
+        T("find: a dropped run is not offered", !sched_find_run(c.w.proj, err, sizeof err));
+    }
+    if (sc_plan(&c, task, NULL, NULL)) {
+        sc_serve(&c);
+        run_close(c.run);
+        c.run = NULL;
+        Run *f = sched_find_run(c.w.proj, err, sizeof err);
+        T("find: the unfinished run", f && !strcmp(run_id(f), c.id));
+        run_close(f);
+        if (sc_open(&c)) {
+            sched_step(c.s);
+            T("views: worker busy", wait_file(c.w.proj, ".fw/wt/T1/a.txt"));
+            char *diff = sched_task_diff(c.s, "T1");
+            T("views: diff so far", diff && strstr(diff, "+half"));
+            free(diff);
+            T("views: only a running task stops", !sched_stop_task(c.s, "T9", err, sizeof err) &&
+              strstr(err, "not running"));
+            T("views: stopped", sched_stop_task(c.s, "T1", err, sizeof err) &&
+              sc_t(&c, 0)->state == TS_PAUSED && !sc_t(&c, 0)->tries);
+            T("views: stopped twice", !sched_stop_task(c.s, "T1", err, sizeof err));
+            T("views: a paused task is not restarted", sched_step(c.s) != SCHED_DONE &&
+              sc_t(&c, 0)->state == TS_PAUSED);
+            diff = sched_task_diff(c.s, "T1");
+            T("views: diff of a paused task", diff && strstr(diff, "+half"));
+            free(diff);
+            T("views: a paused task resumes", sched_resume_task(c.s, "T1", err, sizeof err) &&
+              !sched_resume_task(c.s, "T1", err, sizeof err) && sc_t(&c, 0)->state == TS_QUEUED);
+            T("views: and finishes", sc_drive(&c) == SCHED_DONE && !sc_t(&c, 0)->tries);
+        }
+        sc_close(&c);
+        T("find: a finished run is not offered", !sched_find_run(c.w.proj, err, sizeof err));
+    }
+    sc_done(&c);
 }
 
 int main(int argc, char **argv) {
@@ -9407,6 +9612,7 @@ int main(int argc, char **argv) {
     test_ro_tools();
     test_planner();
     test_board();
+    test_board_views();
     if (sandbox_available()) {
         test_detached();
         test_many_items();
@@ -9439,6 +9645,7 @@ int main(int argc, char **argv) {
         test_worker_steer();
         test_worker_stop();
         test_sched();
+        test_sched_views();
     }
     else printf("unit: SKIP sandbox tests (no sandbox here)\n");
     test_fail_closed();

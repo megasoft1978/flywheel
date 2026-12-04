@@ -169,6 +169,14 @@ void  roles_free(RoleTable *);        /* frees the strings, then as roles_init *
    the table is empty */
 bool  roles_load(RoleTable *, const char *root, char *err, size_t cap);
 bool  roles_save(const RoleTable *, const char *root, char *err, size_t cap);  /* atomic */
+/* what roles_load and roles_save require of a table; false: err says why */
+bool  roles_valid(const RoleTable *, char *err, size_t cap);
+/* "host:port · local" (this machine) or "· remote"; NULL or "": "chat engine" */
+void  models_engine_label(const char *endpoint, char *out, size_t cap);
+/* the /models screen's t: GET <endpoint>/models through fetch (NULL: http_get_url;
+   tests pass a stub). true: it lists models; out says what came of it */
+typedef char *(*ModelsFetch)(const char *url);
+bool  models_test(const char *endpoint, ModelsFetch fetch, char *out, size_t cap);
 
 /* tools.c */
 bool  sandbox_available(void);        /* a working kernel sandbox (macOS only) */
@@ -600,6 +608,19 @@ char *sched_full_diff(Sched *);   /* start of the plan to the run branch; malloc
 /* before merge: the run branch and worktrees go. after: a revert commit */
 bool  sched_undo(Sched *, char *err, size_t cap);
 
+/* The owner stops one running task: its worker is stopped, its worktree kept,
+   and it waits as paused (no retry used) until sched_resume_task */
+bool  sched_stop_task(Sched *, const char *id, char *err, size_t cap);
+bool  sched_resume_task(Sched *, const char *id, char *err, size_t cap);
+/* what a task has changed so far (a running one: its worktree against its
+   base, without touching it); else the last diff of the run. malloc'd or NULL */
+char *sched_task_diff(Sched *, const char *id);
+/* The newest approved run of the project with something left to do, opened
+   (it holds its lock; sched_open resumes it: replay, stop a live worker, requeue).
+   NULL: none, or only ones another flywheel holds. A dropped run records
+   run_dropped through run_event and is not found again */
+Run  *sched_find_run(const char *root, char *err, size_t cap);
+
 /* planner.c — read the project, agree the goal, ask what is unclear, emit a
    plan (design/orchestration.md 3). It changes nothing in the project. */
 #define GOAL_MAX_ITEMS 12
@@ -782,6 +803,11 @@ char *board_strip(const Plan *, const SchedEngine *e, double tps, const char *le
                   const char *word, int cols);
 /* "slot N idle: why" or ""  */
 char *board_idle(const SchedEngine *, int cols);
+/* the strip with a ▲ under task sel: *col is the cell of its dot, -1 if none */
+char *board_strip_at(const Plan *, const SchedEngine *e, double tps, const char *lead,
+                     const char *word, int cols, int sel, int *col);
+/* the line under the strip for the picked task sel: ▲ at col, id, title, enter opens */
+char *board_pick(const Plan *, int sel, int col, int cols);
 /* what waits for the owner, "" if nothing; paused: sched_why */
 char *board_needs(const Plan *, const char *paused, int cols);
 char *board_goal(const PlanGoal *);
@@ -793,6 +819,30 @@ char *board_light(const Plan *, const char *name, int cols, int max_rows);
 char *board_approval(const Plan *);
 /* one command on one line, whole and escaped, as plan_commands_text shows it */
 char *board_command(const char *);
+/* per task, optional: why (a question, failure), ctx percent of the window or -1 */
+typedef struct { const char *why; int ctx; } BoardCell;
+/* ctrl-b: five columns (queued, running, needs you, review, done), or under 60
+   columns the same groups stacked; sel (or -1) is marked. Lines end in \n */
+char *board_full(const Plan *, const SchedEngine *, const char *name, int cols, int sel,
+                 const BoardCell *cells);
+/* dir U D L R: the task the cursor goes to; sel when it cannot. Stacked: one list */
+int   board_move(const Plan *, int sel, char dir, int cols);
+typedef struct {
+    const char *why, *wt, *branch;   /* wt: "" if it has none */
+    int slot, secs;                  /* secs: -1 unknown */
+    double tps;
+    int ctx_pct;                     /* -1 unknown */
+    long ctx_limit;                  /* tokens, 0 unknown */
+} BoardTaskInfo;
+/* the task detail above the transcript tail; model text escaped */
+char *board_task(const Plan *, int i, const BoardTaskInfo *, int cols);
+/* "── transcript tail ──" and the last max_lines events of a worker's transcript;
+   *prompt_tokens: the last turn's, -1 if none */
+char *board_tail(const char *transcript, int max_lines, int cols, long *prompt_tokens);
+/* the resume screen's body for a run replayed into p */
+char *board_resume(const Plan *, const char *goal, long age_s);
+/* the /models screen's body; sel 0-2 a role, 3 the lanes; note: a line under it */
+char *board_models(const RoleTable *, int sel, int cols, const char *note);
 /* a copy of p without task id: what waited for it waits for what it waited
    for. NULL: why in err */
 Plan *board_drop(const Plan *, const char *id, const char *root, char *err, size_t cap);

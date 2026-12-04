@@ -320,3 +320,58 @@ bool roles_save(const RoleTable *t, const char *root, char *err, size_t cap) {
     if (!ok) BAD("cannot write %s: %s", file, strerror(errno));
     return true;
 }
+
+/* ---------- the /models screen ---------- */
+
+bool roles_valid(const RoleTable *t, char *err, size_t cap) {
+    if (cap) err[0] = 0;
+    return roles_check(t, err, cap);
+}
+
+/* "host:port · local" for this machine, "· remote" for another; NULL or "": the
+   chat's own engine. The URL is as roles_check accepted it: visible ASCII */
+void models_engine_label(const char *endpoint, char *out, size_t cap) {
+    if (!endpoint || !*endpoint) {
+        snprintf(out, cap, "chat engine");
+        return;
+    }
+    const char *host = strstr(endpoint, "://");
+    host = host ? host + 3 : endpoint;
+    size_t n = strcspn(host, "/");
+    bool local = (n >= 9 && !strncmp(host, "127.0.0.1", 9) && (n == 9 || host[9] == ':'))
+              || (n >= 9 && !strncasecmp(host, "localhost", 9) && (n == 9 || host[9] == ':'))
+              || (n >= 5 && !strncmp(host, "[::1]", 5) && (n == 5 || host[5] == ':'));
+    snprintf(out, cap, "%.*s · %s", (int)n, host, local ? "local" : "remote");
+}
+
+bool models_test(const char *endpoint, ModelsFetch fetch, char *out, size_t cap) {
+    if (!endpoint || !*endpoint) {
+        snprintf(out, cap, "no engine of its own: it uses the chat's");
+        return false;
+    }
+    if (!visible(endpoint, MAX_ENDPOINT) ||
+        (strncmp(endpoint, "http://", 7) && strncmp(endpoint, "https://", 8))) {
+        snprintf(out, cap, "not an http:// or https:// URL");
+        return false;
+    }
+    char url[MAX_ENDPOINT + 16];
+    snprintf(url, sizeof url, "%s/models", endpoint);
+    char *body = (fetch ? fetch : http_get_url)(url);
+    cJSON *doc = body ? cJSON_Parse(body) : NULL;
+    free(body);
+    const cJSON *data = cJSON_GetObjectItemCaseSensitive(doc, "data");
+    if (!cJSON_IsArray(data)) {
+        cJSON_Delete(doc);
+        snprintf(out, cap, "no answer from %s", endpoint);
+        return false;
+    }
+    int n = cJSON_GetArraySize(data);
+    const char *first = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(data, 0), "id"));
+    char name[80] = "";
+    for (size_t i = 0; first && first[i] && i < sizeof name - 1; i++)
+        name[i] = (unsigned char)first[i] >= 0x20 && (unsigned char)first[i] < 0x7F ? first[i] : '?';
+    snprintf(out, cap, "answers · %d model%s%s%s", n, n == 1 ? "" : "s", *name ? ": " : "", name);
+    cJSON_Delete(doc);
+    return true;
+}

@@ -85,6 +85,17 @@ pushes the run branch and opens a pull request with `gh`, `d` shows the whole di
 (before a merge: run branch and worktrees removed; after: a revert commit; never a reset or a force
 push). `esc` puts the keys away, `/plan` brings them back. Nothing is ever pushed on its own.
 
+`ctrl-b` opens the full board (columns for queued, running, needs you, review and done; one stacked
+list under 60 columns). Arrow keys move, `enter` opens a task: state, try, slot, context use against the
+model's limit, worktree, owned files and the transcript tail. There `←→` go to the previous or next
+task, `↑↓` scroll, `d` shows its diff so far, `x` stops it (asks first; its edits stay in its worktree
+and no retry is used) and `c` resumes it. With an empty input, `←→` pick a dot of the strip and `enter`
+opens it. When you start flywheel or type `/plan` and an unfinished plan exists, it is offered:
+resume it (workers still alive are stopped first, finished work is kept), look at the board, not now, or
+drop it (asks again). `/models` shows the planner, worker and reviewer roles with their model and
+engine, the worker lanes and the retries (2 per task); `enter` changes one, `t` tests that engine, `esc`
+saves to `~/.config/flywheel/models.json`.
+
 ## Safety
 
 > [!WARNING]

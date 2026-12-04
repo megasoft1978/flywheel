@@ -2514,6 +2514,224 @@ static void plan_review_tests(const char *cmd) {
     system(sh);
 }
 
+
+/* /models: the screen, the engine test, a bad URL refused, saved on Esc */
+static void models_screen_tests(const char *cmd, int port) {
+    char dir[] = "/tmp/fwmodels-XXXXXX", sh[1600], url[200];
+    assert(mkdtemp(dir) != NULL);
+    snprintf(sh, sizeof sh, "echo '# models test' > '%s/.flywheel.md'", dir);
+    assert(system(sh) == 0);
+    MicaSession *s = mica_session_create(dir, cmd, 30, 76);
+    assert(s != NULL);
+    CHECK(s, "models: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    keys(s, "/models\r");
+    CHECK(s, "models: the screen", wait_for_text(s, "worker lanes", 3000) &&
+          find_row(s, "retries") >= 0 && find_row(s, "per task") >= 0 &&
+          find_row(s, "\xe2\x80\xba planner") >= 0 && find_row(s, "esc save and close") >= 0);
+    keys(s, "t");
+    CHECK(s, "models: no engine of its own", wait_for_text(s, "no engine of its own", 3000));
+    keys(s, "\r");
+    CHECK(s, "models: change menu", wait_for_text(s, "Change the engine (URL)", 3000));
+    keys(s, "2");
+    CHECK(s, "models: engine asked", wait_for_text(s, "Engine URL", 3000));
+    keys(s, "ftp://nope\r");
+    CHECK(s, "models: a bad URL is refused", wait_for_text(s, "not taken", 3000));
+    keys(s, "\r");
+    CHECK(s, "models: change menu again", wait_for_text(s, "Change the engine (URL)", 3000));
+    keys(s, "2");
+    CHECK(s, "models: engine asked again", wait_for_text(s, "Engine URL", 3000));
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/v1\r", port);
+    keys(s, url);
+    CHECK(s, "models: the URL is shown, local", wait_for_text(s, "127.0.0.1:", 3000) &&
+          find_row(s, "\xc2\xb7 local") >= 0);
+    keys(s, "t");
+    CHECK(s, "models: the engine answers", wait_for_text(s, "answers", 5000) &&
+          find_row(s, "mock/qwen") >= 0);
+    keys(s, "\r");
+    CHECK(s, "models: menu for the planner", wait_for_text(s, "Use the chat's own", 3000));
+    keys(s, "4");
+    CHECK(s, "models: back to the chat's own", wait_for_text(s, "worker lanes", 3000) &&
+          find_row(s, "\xc2\xb7 local") < 0);
+    for (int i = 0; i < 3; i++) mica_session_key(s, VTERM_KEY_DOWN, VTERM_MOD_NONE);
+    pump(s, 200);
+    CHECK(s, "models: the lanes row is picked", find_row(s, "\xe2\x80\xba worker lanes") >= 0);
+    keys(s, "\r");
+    CHECK(s, "models: lanes cycle", find_row(s, "worker lanes  2") >= 0);
+    keys(s, "\r\r\r");
+    CHECK(s, "models: and wrap", find_row(s, "worker lanes  1") >= 0);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "models: Esc saves and closes", wait_for_text(s, "models saved", 3000) &&
+          find_row(s, "esc save and close") < 0);
+    keys(s, "/exit\r");
+    CHECK(s, "models: exit", wait_for_exit(s, 5000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
+/* a plan with a worker asleep in T1: the board, the detail, stopping a task,
+   then the resume screen of the next start */
+static void plan_views_tests(const char *cmd) {
+    if (system("/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1")) {
+        printf("SKIP plan views TUI checks: no working sandbox here\n");
+        return;
+    }
+    char dir[] = "/tmp/fwplanv-XXXXXX", sh[1600];
+    plan_repo(dir);
+    g_asks = 0;
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "views: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    keys(s, "\x02");
+    CHECK(s, "views: ctrl-b without a plan does nothing", find_row(s, "ctrl-b or esc back") < 0);
+    type_str(s, "/plan PLANFLOW PLANASK");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "views: goal", wait_for_text(s, "esc cancel", 8000));
+    pump(s, 150);
+    keys(s, "\r");
+    CHECK(s, "views: planner question", wait_for_text(s, "1 of 1", 5000));
+    pump(s, 700);
+    keys(s, "1");
+    CHECK(s, "views: the view", wait_for_text(s, "enter start", 8000));
+    keys(s, "\r");
+    CHECK(s, "views: approval", wait_for_text(s, "Start with these commands?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "views: the worker asks", wait_for_text(s, "T1 asks a question", 20000));
+    pump(s, 300);
+
+    keys(s, "\x02");
+    CHECK(s, "views: ctrl-b opens the board", wait_for_text(s, "NEEDS YOU", 3000) &&
+          find_row(s, "T1") >= 0 && find_row(s, "ctrl-b or esc back to chat") >= 0);
+    keys(s, "\x02");
+    CHECK(s, "views: ctrl-b closes it", find_row(s, "ctrl-b or esc back") < 0);
+    keys(s, "a");
+    CHECK(s, "views: the question", wait_for_text(s, "Which colour?", 3000));
+    pump(s, 700);
+    keys(s, "2");
+    CHECK(s, "views: answered", wait_for_text(s, "T1 \xe2\x86\x90 blue", 3000));
+    CHECK(s, "views: it asks to write outside", wait_for_text(s, "T1 asks a question", 20000));
+    pump(s, 300);
+    keys(s, "a");
+    CHECK(s, "views: outside write", wait_for_text(s, "do it by hand, or refuse", 3000));
+    pump(s, 700);
+    keys(s, "\r");
+    CHECK(s, "views: refused", wait_for_text(s, "T1 \xe2\x86\x90 Refused", 3000));
+    for (int i = 0; i < 200 && g_asks < 3; i++) pump(s, 100);
+    CHECK(s, "views: the worker sleeps", g_asks >= 3);
+    pump(s, 600);
+
+    keys(s, "\x02");
+    CHECK(s, "views: board with a running task", wait_for_text(s, "RUNNING", 3000) &&
+          find_row(s, "\xe2\x80\xba") >= 0 && find_row(s, "enter worker detail") >= 0);
+    keys(s, "\r");
+    CHECK(s, "views: detail", wait_for_text(s, "\xe2\x97\x86 T1 paint", 3000) &&
+          find_row(s, "running") >= 0 && find_row(s, "try 1 of") >= 0 &&
+          find_row(s, "context") >= 0 && find_row(s, "worktree") >= 0 &&
+          find_row(s, "owns  c.txt") >= 0 && find_row(s, "transcript tail") >= 0);
+    keys(s, "x");
+    CHECK(s, "views: stop asks, No selected", wait_for_text(s, "Stop it?", 3000) &&
+          find_row(s, "\xe2\x96\xb8 2. No") >= 0);
+    pump(s, 700);
+    keys(s, "\r");
+    pump(s, 300);
+    CHECK(s, "views: No keeps it running", find_row(s, "Stop it?") < 0 && find_row(s, "stopped by you") < 0);
+    keys(s, "x");
+    CHECK(s, "views: stop asks again", wait_for_text(s, "Stop it?", 3000));
+    keys(s, "y");       /* typed on at once: refused */
+    CHECK(s, "views: an early key does not stop it", find_row(s, "Stop it?") >= 0);
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "views: stopped", wait_for_text(s, "why: stopped by you", 5000));
+    pump(s, 400);
+    CHECK(s, "views: the detail says paused", find_row(s, "paused") >= 0);
+    keys(s, "c");
+    for (int i = 0; i < 100 && g_asks < 4; i++) pump(s, 100);
+    CHECK(s, "views: the worker runs again", g_asks >= 4);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 300);
+    CHECK(s, "views: Esc goes back to the board", find_row(s, "enter worker detail") >= 0 ||
+          find_row(s, "ctrl-b or esc back") >= 0);
+
+    assert(mica_session_resize(s, 24, 40));
+    pump(s, 400);
+    CHECK(s, "views: stacked board at 40 columns", find_row(s, "RUNNING (1)") >= 0 ||
+          find_row(s, "T1") >= 0);
+    assert(mica_session_resize(s, 40, 100));
+    pump(s, 300);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    pump(s, 300);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);    /* Esc stops the plan */
+    CHECK(s, "views: plan stopped", wait_for_text(s, "paused", 8000));
+    pump(s, 300);
+    keys(s, "/exit\r");
+    CHECK(s, "views: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+
+    /* next start: the unfinished plan is offered; Not now keeps it */
+    s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "resume: offered at start", wait_for_text(s, "Unfinished plan found", 6000) &&
+          find_row(s, "Resume (Recommended)") >= 0 && find_row(s, "Drop the plan (asks again)") >= 0);
+    pump(s, 700);
+    keys(s, "3");
+    CHECK(s, "resume: Not now", wait_for_text(s, "ready", 3000) && find_row(s, "Unfinished plan found") < 0);
+    keys(s, "/exit\r");
+    CHECK(s, "resume: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+
+    /* look at the board, then drop it: the drop asks again */
+    s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "resume: offered again", wait_for_text(s, "Unfinished plan found", 6000));
+    pump(s, 700);
+    keys(s, "2");
+    CHECK(s, "resume: the board", wait_for_text(s, "Board of the unfinished plan", 3000));
+    pump(s, 700);
+    mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+    CHECK(s, "resume: back to the offer", wait_for_text(s, "What now?", 3000));
+    pump(s, 700);
+    keys(s, "4");
+    CHECK(s, "resume: drop asks again, No selected", wait_for_text(s, "Drop it?", 3000) &&
+          find_row(s, "\xe2\x96\xb8 2. No") >= 0);
+    pump(s, 700);
+    keys(s, "\r");
+    CHECK(s, "resume: No goes back to the offer", wait_for_text(s, "What now?", 3000) &&
+          find_row(s, "Drop it?") < 0);
+    pump(s, 700);
+    keys(s, "3");
+    CHECK(s, "resume: nothing was dropped", wait_for_text(s, "plan kept", 3000));
+    keys(s, "/exit\r");
+    CHECK(s, "resume: exit again", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+
+    s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "resume: still offered", wait_for_text(s, "Unfinished plan found", 6000));
+    pump(s, 700);
+    keys(s, "4");
+    CHECK(s, "resume: drop confirm", wait_for_text(s, "Drop it?", 3000));
+    pump(s, 700);
+    keys(s, "y");
+    CHECK(s, "resume: dropped", wait_for_text(s, "dropped", 5000));
+    keys(s, "/exit\r");
+    CHECK(s, "resume: exit after drop", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+
+    s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "resume: nothing to offer after a drop", wait_for_text(s, "ready", 3000));
+    pump(s, 1000);
+    CHECK(s, "resume: no screen", find_row(s, "Unfinished plan found") < 0);
+    keys(s, "/exit\r");
+    CHECK(s, "resume: final exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
 static void plan_tests(const char *cmd) {
     char dir[] = "/tmp/fwplan-XXXXXX", sh[1600];
     plan_repo(dir);
@@ -2622,6 +2840,14 @@ int main(int argc, char **argv) {
 
     char cmd[2048];
     snprintf(cmd, sizeof cmd, "exec '%s' -e http://127.0.0.1:%d/v1 -m mock/qwen", abs_fw, g_srv_port);
+
+    if (getenv("MICA_ONLY_VIEWS")) {      /* just the slice 9 screens, while working on them */
+        models_screen_tests(cmd, g_srv_port);
+        plan_views_tests(cmd);
+        stop_mock_server(srv_th);
+        printf("mica-tui: %d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
 
     MicaSession *s = mica_session_create(testdir, cmd, 24, 80);
     assert(s != NULL);
@@ -2975,6 +3201,8 @@ int main(int argc, char **argv) {
     plan_tests(cmd);
     plan_guard_tests(cmd);
     plan_review_tests(cmd);
+    models_screen_tests(cmd, g_srv_port);
+    plan_views_tests(cmd);
     startup_tests(testdir, abs_fw);
     stop_mock_server(srv_th);
 

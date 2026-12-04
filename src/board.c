@@ -137,19 +137,29 @@ static void ids(Out *o, const Plan *p, uint64_t set, const char *sep) {
 /* ---------- strip ---------- */
 
 /* a dot per task; with fold, the finished ones as ✅×N in front. At most limit
-   dots, the rest counted */
-static char *dots(const Plan *p, bool fold, int limit) {
+   dots, the rest counted. *at: the cell where task sel's dot starts (the ✅×N or
+   the +N that stands for it if it is not shown), else -1 */
+static char *dots(const Plan *p, bool fold, int limit, int sel, int *at) {
     Out o = {0};
     int done = fold ? done_count(p) : 0, shown = 0, rest = 0;
+    bool hidden = false;
+    if (at) *at = -1;
     if (done) out_fmt(&o, "✅×%d", done);
     for (int i = 0; i < p->n; i++) {
-        if (fold && p->t[i].state == TS_DONE) continue;
-        if (shown == limit) rest++;
-        else {
+        if (fold && p->t[i].state == TS_DONE) {
+            if (i == sel && at) *at = 0;
+            continue;
+        }
+        if (shown == limit) {
+            rest++;
+            hidden |= i == sel;
+        } else {
+            if (i == sel && at) *at = o.s ? board_width(o.s) : 0;
             out_str(&o, board_icon(p, i));
             shown++;
         }
     }
+    if (hidden && at) *at = o.s ? board_width(o.s) : 0;
     if (rest) out_fmt(&o, "+%d", rest);
     return out_done(&o);
 }
@@ -168,8 +178,9 @@ static void meter(const SchedEngine *e, double tps, bool narrow, char *out, size
     }
 }
 
-char *board_strip(const Plan *p, const SchedEngine *e, double tps, const char *lead,
-                  const char *word, int cols) {
+/* sel >= 0: *col gets the cell its dot is at, else -1 */
+static char *strip_make(const Plan *p, const SchedEngine *e, double tps, const char *lead,
+                        const char *word, int cols, int sel, int *col) {
     bool narrow = cols < STRIP_NARROW;
     char m[96];
     if (word) snprintf(m, sizeof m, "%s", word);
@@ -177,9 +188,11 @@ char *board_strip(const Plan *p, const SchedEngine *e, double tps, const char *l
     /* whole, then folded, then folded with fewer dots */
     int done = done_count(p);
     for (int limit = p->n, fold = 0;;) {
-        char *d = dots(p, fold, limit);
+        int at;
+        char *d = dots(p, fold, limit, sel, &at);
         Out o = {0};
         out_fmt(&o, "%s ", lead);
+        if (col) *col = at < 0 ? -1 : board_width(o.s) + at;
         out_str(&o, d);
         free(d);
         out_fmt(&o, narrow ? " %d/%d" : "  %d/%d", done, p->n);
@@ -198,6 +211,31 @@ char *board_strip(const Plan *p, const SchedEngine *e, double tps, const char *l
         }
         free(s);
     }
+}
+
+char *board_strip(const Plan *p, const SchedEngine *e, double tps, const char *lead,
+                  const char *word, int cols) {
+    return strip_make(p, e, tps, lead, word, cols, -1, NULL);
+}
+
+char *board_strip_at(const Plan *p, const SchedEngine *e, double tps, const char *lead,
+                     const char *word, int cols, int sel, int *col) {
+    return strip_make(p, e, tps, lead, word, cols, sel, col);
+}
+
+/* under the strip: ▲ at task sel's dot, its name, and what enter does */
+char *board_pick(const Plan *p, int sel, int col, int cols) {
+    if (sel < 0 || sel >= p->n) return str_dup("");
+    Out o = {0};
+    int lead = col < 0 ? 0 : col;
+    if (lead > cols - 16) lead = cols > 16 ? cols - 16 : 0;
+    for (int i = 0; i < lead; i++) out_str(&o, " ");
+    char *title = line_of(p->t[sel].title);
+    out_fmt(&o, "▲ %s %s · enter opens", p->t[sel].id, title);
+    free(title);
+    char *s = out_done(&o), *cut = board_clip(s, cols);
+    free(s);
+    return cut;
 }
 
 char *board_idle(const SchedEngine *e, int cols) {
@@ -942,4 +980,511 @@ Plan *board_split(const Plan *p, const char *id, const Plan *parts, int next, co
     Plan *out = made ? plan_parse(made, root, err, cap) : NULL;
     free(made);
     return out;
+}
+
+/* ---------- full board, task detail, resume, models ---------- */
+
+enum { G_QUEUED, G_RUNNING, G_NEEDS, G_REVIEW, G_DONE, G_COUNT };
+static const char *const GROUP[G_COUNT] = {"QUEUED / BLOCKED", "RUNNING", "NEEDS YOU", "REVIEW",
+                                           "DONE"};
+static const int STACKED[G_COUNT] = {G_NEEDS, G_REVIEW, G_RUNNING, G_QUEUED, G_DONE};
+#define BOARD_COLUMNS 60    /* below this many columns the groups stack */
+
+static int group_of(const Plan *p, int i) {
+    const PlanTask *t = &p->t[i];
+    switch (t->state) {
+    case TS_RUNNING: return G_RUNNING;
+    case TS_QUESTION: return G_NEEDS;
+    case TS_FAILED:
+    case TS_BLOCKED: return t->skipped ? G_QUEUED : G_NEEDS;
+    case TS_REVIEW: return G_REVIEW;
+    case TS_DONE: return G_DONE;
+    default: return G_QUEUED;
+    }
+}
+
+/* the tasks of a group, in plan order; returns how many */
+static int members(const Plan *p, int g, int *out) {
+    int n = 0;
+    for (int i = 0; i < p->n; i++)
+        if (group_of(p, i) == g) out[n++] = i;
+    return n;
+}
+
+int board_move(const Plan *p, int sel, char dir, int cols) {
+    int all[PLAN_MAX_TASKS], n = 0, at = -1;
+    bool stacked = cols < BOARD_COLUMNS;
+    if (stacked) {
+        for (int g = 0; g < G_COUNT; g++) n += members(p, STACKED[g], all + n);
+    } else {
+        for (int g = 0; g < G_COUNT; g++) n += members(p, g, all + n);
+    }
+    for (int k = 0; k < n; k++)
+        if (all[k] == sel) at = k;
+    if (!n) return -1;
+    if (at < 0) return all[0];
+    if (stacked || dir == 'U' || dir == 'D') {
+        /* a column holds one group: up and down stay in it; stacked, one list */
+        int k = at + (dir == 'U' || dir == 'L' ? -1 : 1);
+        if (k < 0 || k >= n) return sel;
+        if (!stacked && group_of(p, all[k]) != group_of(p, sel)) return sel;
+        return all[k];
+    }
+    int g = group_of(p, sel), col[PLAN_MAX_TASKS], row = 0, m = members(p, g, col);
+    for (int k = 0; k < m; k++)
+        if (col[k] == sel) row = k;
+    for (int h = g + (dir == 'L' ? -1 : 1); h >= 0 && h < G_COUNT; h += dir == 'L' ? -1 : 1) {
+        m = members(p, h, col);
+        if (m) return col[row < m ? row : m - 1];
+    }
+    return sel;
+}
+
+/* what a task's card says besides its id and title */
+static char *card_detail(const Plan *p, int i, const BoardCell *c, int which) {
+    const PlanTask *t = &p->t[i];
+    Out o = {0};
+    if (which == 0) {
+        switch (t->state) {
+        case TS_RUNNING: out_fmt(&o, "try %d/%d", t->tries + 1, SCHED_RETRIES + 1); break;
+        case TS_QUESTION:
+        case TS_FAILED:
+        case TS_BLOCKED: {
+            char *w = line_of(c && c->why ? c->why : task_state_name(t->state));
+            out_str(&o, *w ? w : task_state_name(t->state));
+            free(w);
+            break;
+        }
+        case TS_REVIEW: out_str(&o, risky(t) ? "risky" : "review"); break;
+        case TS_DONE: break;
+        default:
+            if (waiting(p, i)) ids(&o, p, unmet(p, i), " ");
+            else out_str(&o, t->state == TS_PAUSED ? "paused" : "next slot");
+        }
+    } else if (t->state == TS_RUNNING && c && c->ctx >= 0) out_fmt(&o, "ctx %d%%", c->ctx);
+    return out_done(&o);
+}
+
+static void put_cell(Out *o, const char *s, int w) {
+    char *c = board_clip(s, w);
+    pad(o, c, w);
+    free(c);
+}
+
+char *board_full(const Plan *p, const SchedEngine *e, const char *name, int cols,
+                 int sel, const BoardCell *cells) {
+    Out o = {0};
+    char *proj = line_of(name ? name : "");
+    char head[400];
+    snprintf(head, sizeof head, "◆ %s · board  %d/%d", proj, done_count(p), p->n);
+    free(proj);
+    if (e && e->lanes) {
+        size_t n = strlen(head);
+        snprintf(head + n, sizeof head - n, " · %d/%d slots", e->busy, e->lanes);
+    }
+    char *h = board_clip(head, cols);
+    out_line(&o, "", h);
+    free(h);
+    int idx[PLAN_MAX_TASKS];
+    if (cols < BOARD_COLUMNS) {
+        for (int g = 0; g < G_COUNT; g++) {
+            int m = members(p, STACKED[g], idx);
+            if (!m) continue;
+            char t[80];
+            snprintf(t, sizeof t, "%s (%d)", GROUP[STACKED[g]], m);
+            out_line(&o, "", t);
+            for (int k = 0; k < m; k++) {
+                int i = idx[k];
+                char *title = line_of(p->t[i].title), *d0 = card_detail(p, i, cells ? &cells[i] : NULL, 0),
+                     *d1 = card_detail(p, i, cells ? &cells[i] : NULL, 1);
+                char line[600];
+                snprintf(line, sizeof line, "%s%s %s %s%s%s%s%s", i == sel ? "› " : "  ",
+                         board_icon(p, i), p->t[i].id, title, *d0 ? " · " : "", d0,
+                         *d1 ? " · " : "", d1);
+                char *c = board_clip(line, cols);
+                out_line(&o, "", c);
+                free(c);
+                free(title);
+                free(d0);
+                free(d1);
+            }
+        }
+        return out_done(&o);
+    }
+    int w = (cols - 4 * 3) / 5;
+    if (w < 6) w = 6;
+    out_str(&o, " ");
+    for (int g = 0; g < G_COUNT; g++) {
+        char t[40];
+        snprintf(t, sizeof t, "%s", g == G_QUEUED ? "QUEUED" : GROUP[g]);
+        put_cell(&o, t, w);
+        out_str(&o, g + 1 < G_COUNT ? " │ " : "");
+    }
+    out_str(&o, "\n");
+    for (int g = 0; g < G_COUNT; g++) {
+        for (int k = 0; k < w + 1; k++) out_str(&o, "─");
+        out_str(&o, g + 1 < G_COUNT ? "┼" : "");
+    }
+    out_str(&o, "\n");
+    int rows = 0;
+    int lists[G_COUNT][PLAN_MAX_TASKS], counts[G_COUNT];
+    for (int g = 0; g < G_COUNT; g++) {
+        counts[g] = members(p, g, lists[g]);
+        if (counts[g] * 5 > rows) rows = counts[g] * 5;
+    }
+    for (int r = 0; r < rows; r++) {
+        out_str(&o, " ");
+        for (int g = 0; g < G_COUNT; g++) {
+            int k = r / 5, line = r % 5;
+            char buf[400] = "";
+            if (k < counts[g] && line < 4) {
+                int i = lists[g][k];
+                const BoardCell *c = cells ? &cells[i] : NULL;
+                if (line == 0)
+                    snprintf(buf, sizeof buf, "%s%s %s", i == sel ? "›" : " ", board_icon(p, i),
+                             p->t[i].id);
+                else if (line == 1) {
+                    char *title = line_of(p->t[i].title);
+                    snprintf(buf, sizeof buf, "%s", title);
+                    free(title);
+                } else {
+                    char *d = card_detail(p, i, c, line - 2);
+                    snprintf(buf, sizeof buf, "%s", d);
+                    free(d);
+                }
+            }
+            put_cell(&o, buf, w);
+            out_str(&o, g + 1 < G_COUNT ? " │ " : "");
+        }
+        out_str(&o, "\n");
+    }
+    if (sel >= 0 && sel < p->n) {
+        char *title = line_of(p->t[sel].title);
+        char line[600];
+        snprintf(line, sizeof line, "› %s %s", p->t[sel].id, title);
+        free(title);
+        char *c = board_clip(line, cols);
+        out_line(&o, "", c);
+        free(c);
+    }
+    return out_done(&o);
+}
+
+static void tokens_text(long n, char *out, size_t cap) {
+    if (n >= 1000000 && n % 1000000 == 0) snprintf(out, cap, "%ldM", n / 1000000);
+    else if (n >= 1000) snprintf(out, cap, "%ldk", n / 1024 ? (n + 512) / 1024 : n / 1000);
+    else snprintf(out, cap, "%ld", n);
+}
+
+char *board_task(const Plan *p, int i, const BoardTaskInfo *in, int cols) {
+    Out o = {0};
+    const PlanTask *t = &p->t[i];
+    char *title = line_of(t->title);
+    char line[700];
+    snprintf(line, sizeof line, "◆ %s %s  %s %s", t->id, title, board_icon(p, i),
+             waiting(p, i) ? "waiting" : task_state_name(t->state));
+    free(title);
+    char *c = board_clip(line, cols);
+    out_line(&o, "", c);
+    free(c);
+    /* try, slot, time, speed */
+    Out l = {0};
+    out_fmt(&l, "try %d of %d", t->tries + 1, SCHED_RETRIES + 1);
+    if (in->slot > 0) out_fmt(&l, " · slot %d", in->slot);
+    if (in->secs >= 0) {
+        if (in->secs < 60) out_fmt(&l, " · %ds", in->secs);
+        else out_fmt(&l, " · %dm", in->secs / 60);
+    }
+    if (in->tps > 0) out_fmt(&l, " · %.0f tok/s", in->tps);
+    c = board_clip(out_done(&l), cols);
+    free(l.s);
+    out_line(&o, "", c);
+    free(c);
+    if (in->ctx_pct >= 0) {
+        int full = (in->ctx_pct * 10 + 50) / 100;
+        if (full > 10) full = 10;
+        Out b = {0};
+        out_str(&b, "context ");
+        for (int k = 0; k < 10; k++) out_str(&b, k < full ? "▰" : "▱");
+        char lim[24] = "";
+        if (in->ctx_limit > 0) {
+            char t2[16];
+            tokens_text(in->ctx_limit, t2, sizeof t2);
+            snprintf(lim, sizeof lim, " of %s", t2);
+        }
+        out_fmt(&b, " %d%%%s", in->ctx_pct > 999 ? 999 : in->ctx_pct, lim);
+        c = board_clip(out_done(&b), cols);
+        free(b.s);
+        out_line(&o, "", c);
+        free(c);
+    } else out_str(&o, "context not known yet\n");
+    char *wt = line_of(in->wt ? in->wt : ""), *br = line_of(in->branch ? in->branch : "");
+    snprintf(line, sizeof line, "worktree %s · branch %s", *wt ? wt : "none yet", *br ? br : "none");
+    free(wt);
+    free(br);
+    c = board_clip(line, cols);
+    out_line(&o, "", c);
+    free(c);
+    for (int f = 0; f < t->nfiles; f++) {
+        char *file = line_of(t->files[f]);
+        snprintf(line, sizeof line, "%s%s", f ? "      " : "owns  ", file);
+        free(file);
+        c = board_clip(line, cols);
+        out_line(&o, "", c);
+        free(c);
+    }
+    if (in->why && *in->why) {
+        char *why = line_of(in->why);
+        snprintf(line, sizeof line, "why: %s", why);
+        free(why);
+        c = board_clip(line, cols);
+        out_line(&o, "", c);
+        free(c);
+    }
+    return out_done(&o);
+}
+
+/* the last bytes of a file, from the start of a line; malloc'd, NUL-ended */
+static char *file_tail(const char *path, size_t max) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    long from = size > (long)max ? size - (long)max : 0;
+    fseek(f, from, SEEK_SET);
+    char *buf = malloc(max + 2);
+    size_t got = buf ? fread(buf, 1, max + 1, f) : 0;
+    fclose(f);
+    if (!buf) return NULL;
+    buf[got] = 0;
+    if (from > 0) {   /* the first line may be cut */
+        char *nl = strchr(buf, '\n');
+        memmove(buf, nl ? nl + 1 : buf + got, strlen(nl ? nl + 1 : buf + got) + 1);
+    }
+    return buf;
+}
+
+/* a tool call's first argument that says what it works on */
+static char *tool_arg(const char *arguments) {
+    cJSON *a = arguments ? cJSON_Parse(arguments) : NULL;
+    static const char *const keys[] = {"cmd", "command", "path", "file_path", "file", "pattern",
+                                       "query", NULL};
+    const char *v = NULL;
+    for (int k = 0; keys[k] && !v; k++)
+        v = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(a, keys[k]));
+    char *r = line_of(v ? v : "");
+    cJSON_Delete(a);
+    return r;
+}
+
+char *board_tail(const char *transcript, int max_lines, int cols, long *prompt_tokens) {
+    if (prompt_tokens) *prompt_tokens = -1;
+    Out o = {0};
+    out_str(&o, "── transcript tail ──\n");
+    char *raw = transcript ? file_tail(transcript, 96 * 1024) : NULL;
+    if (!raw) {
+        out_str(&o, "(no transcript yet)\n");
+        return out_done(&o);
+    }
+    typedef struct { char *text; char id[64]; int mark; } Row;   /* mark: 0 text, 1 running, 2 ok, 3 failed */
+    Row *rows = NULL;
+    int n = 0, cap = 0;
+    for (char *at = raw, *end; *at; at = end ? end + 1 : at + strlen(at)) {
+        end = strchr(at, '\n');
+        if (end) *end = 0;
+        cJSON *ev = cJSON_Parse(at);
+        const char *e = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev, "e"));
+        if (e) {
+            const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev, "id"));
+            char *text = NULL;
+            int mark = 0;
+            if (!strcmp(e, "tool_start")) {
+                const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev, "name"));
+                char *nm = line_of(name ? name : "tool"),
+                     *arg = tool_arg(cJSON_GetStringValue(
+                         cJSON_GetObjectItemCaseSensitive(ev, "arguments")));
+                Out t = {0};
+                out_fmt(&t, "%s(%s)", nm, arg);
+                text = out_done(&t);
+                free(nm);
+                free(arg);
+                mark = 1;
+            } else if (!strcmp(e, "tool_end")) {
+                for (int k = n - 1; k >= 0 && id; k--)
+                    if (rows[k].mark == 1 && !strcmp(rows[k].id, id)) {
+                        const cJSON *st = cJSON_GetObjectItemCaseSensitive(ev, "status");
+                        rows[k].mark = cJSON_IsNumber(st) && st->valueint != 0 ? 3 : 2;
+                        break;
+                    }
+            } else if (!strcmp(e, "turn_end")) {
+                const cJSON *pt = cJSON_GetObjectItemCaseSensitive(ev, "prompt_tokens");
+                if (cJSON_IsNumber(pt) && prompt_tokens) *prompt_tokens = (long)pt->valuedouble;
+                const char *content = cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(ev, "content"));
+                if (content && *content) {
+                    char *clean = clean_text(content, false, true);
+                    char *last = clean ? clean : NULL;
+                    /* its last non-empty line: what the model said it did */
+                    for (char *q = last; q && *q;) {
+                        char *nl = strchr(q, '\n');
+                        size_t len = nl ? (size_t)(nl - q) : strlen(q);
+                        bool blank = true;
+                        for (size_t k = 0; k < len; k++) blank &= q[k] == ' ' || q[k] == '\t';
+                        if (!blank) { free(text); text = strndup(q, len); }
+                        q = nl ? nl + 1 : q + len;
+                    }
+                    free(clean);
+                }
+            } else if (!strcmp(e, "question")) {
+                char *q = line_of(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev, "text"))
+                                  ? cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev, "text"))
+                                  : "a question");
+                Out t = {0};
+                out_fmt(&t, "❓ %s", q);
+                text = out_done(&t);
+                free(q);
+            } else if (!strcmp(e, "run_end")) {
+                const char *fin = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev, "finish"));
+                char *f = line_of(fin ? fin : "");
+                Out t = {0};
+                out_fmt(&t, "■ finished: %s", f);
+                text = out_done(&t);
+                free(f);
+            }
+            if (text) {
+                if (n == cap) {
+                    cap = cap ? cap * 2 : 64;
+                    Row *v = realloc(rows, (size_t)cap * sizeof *v);
+                    if (!v) { free(text); text = NULL; }
+                    else rows = v;
+                }
+                if (text) {
+                    rows[n].text = text;
+                    rows[n].mark = mark;
+                    snprintf(rows[n].id, sizeof rows[n].id, "%s", mark && id ? id : "");
+                    n++;
+                }
+            }
+        }
+        cJSON_Delete(ev);
+        if (!end) break;
+    }
+    free(raw);
+    int first = n > max_lines ? n - max_lines : 0;
+    if (n == 0) out_str(&o, "(nothing yet)\n");
+    for (int k = 0; k < n; k++) {
+        if (k >= first) {
+            const char *mark = rows[k].mark == 1 ? "⠹ " : rows[k].mark == 2 ? "✓ "
+                             : rows[k].mark == 3 ? "✗ " : "";
+            Out l = {0};
+            out_fmt(&l, "%s%s", mark, rows[k].text);
+            char *c = board_clip(out_done(&l), cols);
+            free(l.s);
+            out_line(&o, "", c);
+            free(c);
+        }
+        free(rows[k].text);
+    }
+    free(rows);
+    return out_done(&o);
+}
+
+char *board_resume(const Plan *p, const char *goal, long age_s) {
+    Out o = {0};
+    char age[40];
+    if (age_s < 60) snprintf(age, sizeof age, "just now");
+    else if (age_s < 3600) snprintf(age, sizeof age, "%ld min ago", age_s / 60);
+    else if (age_s < 86400) snprintf(age, sizeof age, "%ld h ago", age_s / 3600);
+    else snprintf(age, sizeof age, "%ld d ago", age_s / 86400);
+    out_fmt(&o, "Unfinished plan found · %s\n", age);
+    char *g = line_of(goal ? goal : "");
+    out_fmt(&o, "%s · %d/%d done\n\n", *g ? g : "(no goal)", done_count(p), p->n);
+    free(g);
+    out_str(&o, done_count(p) ? "✅ merged work is kept\n" : "nothing is merged yet\n");
+    uint64_t trees = 0, asks = 0;
+    for (int i = 0; i < p->n; i++) {
+        TaskState st = p->t[i].state;
+        if (st == TS_RUNNING || st == TS_PAUSED || st == TS_QUESTION) trees |= BIT(i);
+        if (st == TS_QUESTION) asks |= BIT(i);
+    }
+    if (trees) {
+        out_str(&o, "🔨 ");
+        ids(&o, p, trees, " ");
+        out_str(&o, ": edits still in worktrees\n");
+    }
+    if (asks) {
+        out_str(&o, "❓ ");
+        ids(&o, p, asks, " ");
+        out_str(&o, asks & (asks - 1) ? " have open questions\n" : " has an open question\n");
+    } else out_str(&o, "   no open questions\n");
+    if (trees) {
+        out_str(&o, "\n");
+        ids(&o, p, trees, " ");
+        out_str(&o, " rerun the gate, continue; an interrupted turn uses no retry\n");
+    }
+    return out_done(&o);
+}
+
+char *board_models(const RoleTable *t, int sel, int cols, const char *note) {
+    Out o = {0};
+    bool narrow = cols < BOARD_COLUMNS;
+    static const char *const names[] = {"planner", "worker", "reviewer"};
+    static const Role roles[] = {ROLE_PLANNER, ROLE_WORKER, ROLE_REVIEWER};
+    if (!narrow) out_str(&o, "  role       model                      engine\n");
+    for (int k = 0; k < 3; k++) {
+        const RoleCfg *c = &t->r[roles[k]];
+        char *model = line_of(c->model ? c->model : "chat model");
+        char engine[420];
+        models_engine_label(c->endpoint, engine, sizeof engine);
+        char *eng = line_of(engine);
+        char effort[40] = "";
+        if (c->effort) snprintf(effort, sizeof effort, " · effort %s", c->effort);
+        char line[900];
+        if (narrow) {
+            Out l = {0};
+            out_fmt(&l, "%s %-9s %s", k == sel ? "›" : " ", names[k], model);
+            char *c1 = board_clip(out_done(&l), cols);
+            free(l.s);
+            out_line(&o, "", c1);
+            free(c1);
+            snprintf(line, sizeof line, "    %s%s", eng, effort);
+            c1 = board_clip(line, cols);
+            out_line(&o, "", c1);
+            free(c1);
+        } else {
+            char *m = board_clip(model, 26);
+            Out l = {0};
+            out_fmt(&l, "%s %-9s  ", k == sel ? "›" : " ", names[k]);
+            pad(&l, m, 26);
+            out_fmt(&l, " %s%s", eng, effort);
+            free(m);
+            char *c1 = board_clip(out_done(&l), cols);
+            free(l.s);
+            out_line(&o, "", c1);
+            free(c1);
+        }
+        free(model);
+        free(eng);
+    }
+    out_fmt(&o, "\n%s worker lanes  %d\n", sel == 3 ? "›" : " ", t->lanes);
+    out_fmt(&o, "  retries        %d per task (fixed)\n", SCHED_RETRIES);
+    out_str(&o, "  paid API provider: later\n");
+    const RoleCfg *w = &t->r[ROLE_WORKER], *r = &t->r[ROLE_REVIEWER];
+    bool differs = (r->model || r->endpoint) &&
+                   (!w->model != !r->model || (w->model && r->model && strcmp(w->model, r->model)) ||
+                    !w->endpoint != !r->endpoint ||
+                    (w->endpoint && r->endpoint && strcmp(w->endpoint, r->endpoint)));
+    if (differs) {
+        char *d = board_clip(narrow ? "reviewer differs: engine swaps" :
+                             "reviewer differs from worker: the engine swaps for each review", cols);
+        out_line(&o, "", d);
+        free(d);
+    }
+    if (note && *note) {
+        char *n = line_of(note), *c = board_clip(n, cols);
+        out_line(&o, "", c);
+        free(c);
+        free(n);
+    }
+    return out_done(&o);
 }

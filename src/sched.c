@@ -7,6 +7,7 @@
    this process moves refs. What it needs to go on after a crash is in the run's
    events.jsonl and refs.json; nothing inside the project is trusted. */
 #include "flywheel.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -326,7 +327,7 @@ static void replay_one(Sched *s, const cJSON *ev) {
         set_oid(s->merged, str_of(ev, "commit"));
     } else if (!strcmp(e, "run_reverted")) {
         s->reverted = true;
-    } else if (!strcmp(e, "run_undone")) {
+    } else if (!strcmp(e, "run_undone") || !strcmp(e, "run_dropped")) {
         s->undone = true;
     } else if (!strcmp(e, "worker")) {
         const cJSON *pid = cJSON_GetObjectItemCaseSensitive(ev, "pid"),
@@ -2337,6 +2338,8 @@ static void idle_why(const Sched *s, char *why, size_t cap) {
     snprintf(why, cap, "no task left");
 }
 
+static int task_index(const Sched *s, const char *id);
+
 static void engine_tell(Sched *s) {
     if (!lanes_used(s)) s->swap_since = 0;   /* nothing asks for a model */
     if (!s->ui.on_engine) return;
@@ -2453,6 +2456,46 @@ int sched_worker_pids(const Sched *s, pid_t *out, int max) {
 void sched_stop(Sched *s) {
     pause_run(s, "stopped");
     engine_tell(s);
+}
+
+/* the owner stops one running task: its worker is stopped, its worktree kept,
+   and it waits as paused until sched_resume_task. No retry is used */
+bool sched_stop_task(Sched *s, const char *id, char *err, size_t cap) {
+    if (cap) err[0] = 0;
+    int i = task_index(s, id);
+    if (i < 0 || s->plan->t[i].state != TS_RUNNING) {
+        snprintf(err, cap, "%.8s is not running", id ? id : "");
+        return false;
+    }
+    for (int n = 0; n < LANES_MAX; n++) {
+        Lane *l = &s->lane[n];
+        if (l->task != i) continue;
+        bool ok = worker_stop(l->pid, l->start, NULL);
+        while (waitpid(l->pid, NULL, ok ? 0 : WNOHANG) < 0 && errno == EINTR) {}
+        lane_events(s, l);
+        lane_clear(l);
+        set_state(s, i, TS_PAUSED, ok ? "stopped by you" : "its processes could not all be stopped");
+        engine_tell(s);
+        return true;
+    }
+    snprintf(err, cap, "%s has no worker now: it is being checked", s->plan->t[i].id);
+    return false;
+}
+
+/* a paused task goes back in the queue */
+bool sched_resume_task(Sched *s, const char *id, char *err, size_t cap) {
+    if (cap) err[0] = 0;
+    int i = task_index(s, id);
+    if (i < 0 || s->plan->t[i].state != TS_PAUSED) {
+        snprintf(err, cap, "%.8s is not paused", id ? id : "");
+        return false;
+    }
+    if (*s->paused) {
+        snprintf(err, cap, "the run is paused: continue it first");
+        return false;
+    }
+    set_state(s, i, TS_QUEUED, NULL);
+    return true;
 }
 
 bool sched_continue(Sched *s) {
@@ -2691,6 +2734,24 @@ char *sched_diff(Sched *s, const char *id) {
         if (!LINE(s, s->root, base, sizeof base, "rev-parse", "--verify", "-q", spec)) return NULL;
     }
     return tree_diff(s, base, s->t[i].commit);
+}
+
+/* what a task has changed so far: a running one's worktree against its base
+   (taken as a snapshot, which touches nothing in it), else the last diff kept in
+   the run's T<n>/diff */
+char *sched_task_diff(Sched *s, const char *id) {
+    int i = task_index(s, id);
+    if (i < 0) return NULL;
+    const Task *k = &s->t[i];
+    TaskState st = s->plan->t[i].state;
+    char wt[PATH_MAX], tree[OID_MAX], file[PATH_MAX];
+    if ((st == TS_RUNNING || st == TS_QUESTION || st == TS_PAUSED) && k->tree && *k->base
+        && task_wt(s, i, wt)) {
+        const char *base = *k->onto ? k->onto : k->base;
+        if (snapshot(s, wt, base, &s->plan->t[i], tree)) return NULL;
+        return tree_diff(s, base, tree);
+    }
+    return task_file(s, i, "diff", file) ? read_file(file) : NULL;
 }
 
 const cJSON *sched_verdict(const Sched *s, const char *id) {
@@ -3872,4 +3933,74 @@ Sched *sched_open(Run *run, const SchedOpts *opt, const SchedUi *ui, char *err, 
         return NULL;
     }
     return s;
+}
+
+/* ---------- finding a run to resume ---------- */
+
+/* the run directory of a project, named as plan.c names it (FNV-1a of the
+   resolved project path); test_unit checks that they agree */
+static bool project_runs_dir(const char *root, char *dir, size_t cap) {
+    const char *home = getenv("HOME");
+    char real[PATH_MAX];
+    if (!home || home[0] != '/' || !root || !realpath(root, real)) return false;
+    unsigned long long h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)real; *p; p++)
+        h = (h ^ *p) * 1099511628211ULL;
+    return snprintf(dir, cap, "%s/.config/flywheel/runs/%016llx", home, h) < (int)cap;
+}
+
+static int name_later(const void *a, const void *b) {
+    return strcmp(*(char *const *)b, *(char *const *)a);   /* newest first */
+}
+
+/* approved, not undone or dropped, and something of it left to do */
+static bool run_unfinished(Run *run) {
+    char err[200];
+    Plan *p = run_load_plan(run, err, sizeof err);
+    if (!p) return false;
+    bool open = run_approved(run, p) && run_replay(run, p, err, sizeof err);
+    cJSON *all = open ? run_events(run, err, sizeof err) : NULL;
+    const cJSON *ev;
+    cJSON_ArrayForEach(ev, all) {
+        const char *e = str_of(ev, "e");
+        if (!strcmp(e, "run_undone") || !strcmp(e, "run_dropped")) open = false;
+    }
+    cJSON_Delete(all);
+    bool left = false;
+    for (int i = 0; open && i < p->n; i++)
+        left |= p->t[i].state != TS_DONE && !p->t[i].skipped;
+    plan_free(p);
+    return open && left;
+}
+
+Run *sched_find_run(const char *root, char *err, size_t cap) {
+    if (cap) err[0] = 0;
+    char dir[PATH_MAX];
+    if (!project_runs_dir(root, dir, sizeof dir)) return NULL;
+    DIR *d = opendir(dir);
+    if (!d) return NULL;
+    char **names = NULL;
+    int n = 0;
+    for (const struct dirent *e; (e = readdir(d)) != NULL;) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char **v = realloc(names, (size_t)(n + 1) * sizeof *v);
+        if (!v) break;
+        names = v;
+        names[n] = str_dup(e->d_name);
+        if (names[n]) n++;
+    }
+    closedir(d);
+    qsort(names, (size_t)n, sizeof *names, name_later);
+    Run *found = NULL;
+    for (int i = 0; i < n; i++) {
+        char why[200];
+        if (!found) {   /* one in use by another flywheel is not ours to offer */
+            Run *run = run_open(root, names[i], why, sizeof why);
+            if (run && run_unfinished(run)) found = run;
+            else run_close(run);
+        }
+        free(names[i]);
+    }
+    free(names);
+    return found;
 }

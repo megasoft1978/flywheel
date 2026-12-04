@@ -64,6 +64,8 @@ static void chat_request(bool begin, void *ud);
 static void chat_first(void *ud);
 static bool plan_key_wanted(int key);
 static void plan_key(int key);
+static bool card_keys_on(void);
+static bool resume_offer(void);
 static void done_card(void);
 static int stuck_waiting(void);
 static void stuck_open(int i);
@@ -102,6 +104,9 @@ static bool qheld;                /* one was not sent: the rest wait for the use
 static Images pending;            /* attached, waiting for the next message */
 static bool want_exit;
 
+/* what the chat's viewport shows instead of the transcript */
+enum { VIEW_NONE, VIEW_BOARD, VIEW_TASK };
+
 /* /plan and the plan being run (design/orchestration.md 3, 4, 7) */
 static struct {
     Run *draft_run; Plan *draft;       /* a plan that waits for the owner's start */
@@ -125,12 +130,18 @@ static struct {
     char doing[80];                    /* the scheduler's step now running */
     char note[200];                    /* a warning that stays: the preflight */
     double next;
+    int view, sel, vscroll;            /* ctrl-b board, a task's detail; its task */
+    bool from_board;                   /* the detail came from the board */
+    bool has_pick; int pick;           /* a dot of the strip, picked with ←→ */
+    double started[PLAN_MAX_TASKS];    /* when each running task began */
+    long ptok[PLAN_MAX_TASKS];         /* the prompt of its last turn */
+    long ctx_limit;                    /* the worker model's window, 0 unknown */
 } orch;
 
 static const struct { const char *cmd, *desc; } SLASH[] = {
     {"/init",   "write .flywheel.md project notes + check engine"},
     {"/clear",  "clear conversation and screen"},
-    {"/model",  "show or switch model (/model NAME)"},
+    {"/model",  "switch model (/model NAME) · /models: roles, engines"},
     {"/allow",  "list this project's permission rules"},
     {"/status", "engine, model, profile, conversation size"},
     {"/paste",  "attach the clipboard image (also ^V)"},
@@ -1457,7 +1468,7 @@ static const Plan *shown_plan(void) {
     return orch.sched ? sched_plan(orch.sched) : NULL;
 }
 
-static char *plan_strip(const Plan *p) {
+static char *plan_strip(const Plan *p, int *pick_col) {
     double tps = 0;
     for (int i = 0; i < p->n; i++)
         if (p->t[i].state == TS_RUNNING) tps += orch.tps[i];
@@ -1467,7 +1478,11 @@ static char *plan_strip(const Plan *p) {
                      : orch.st == SCHED_DONE ? "done" : NULL;
     const char *lead = run && !word && ((orch.has_engine && orch.engine.busy) || orch.stepping)
                      ? SPIN_FRAMES[(int)(mono_now() * 10) % 10] : "●";
-    return board_strip(p, run && orch.has_engine ? &orch.engine : NULL, tps, lead, word, cols - 1);
+    const SchedEngine *e = run && orch.has_engine ? &orch.engine : NULL;
+    if (pick_col) *pick_col = -1;
+    if (run && orch.has_pick && pick_col)
+        return board_strip_at(p, e, tps, lead, word, cols - 1, orch.pick, pick_col);
+    return board_strip(p, e, tps, lead, word, cols - 1);
 }
 
 /* the second line: what needs the owner, else what the parent is doing */
@@ -1489,6 +1504,121 @@ static char *plan_second(const Plan *p, bool *needs) {
     if (orch.card)
         return board_clip("m merge · p open PR · d full diff · u undo all · esc close", cols - 1);
     return board_idle(orch.has_engine && orch.st != SCHED_DONE ? &orch.engine : NULL, cols - 1);
+}
+
+/* ---------- the board and a task's detail, in the chat's viewport ---------- */
+
+static int ctx_pct(int i, long fallback) {
+    long lim = orch.ctx_limit > 0 ? orch.ctx_limit : g_stat.ctx_limit;
+    long pt = orch.ptok[i] > 0 ? orch.ptok[i] : fallback;
+    return pt > 0 && lim > 0 ? (int)(pt * 100 / lim) : -1;
+}
+
+/* lines [from, from + n) of s, each ending in \n; *total: how many s has */
+static char *lines_of(const char *s, int from, int n, int *total) {
+    size_t cap = strlen(s) + 1, len = 0;
+    char *out = malloc(cap);
+    int at = 0;
+    if (!out) return NULL;
+    for (const char *e; *s; s = e + 1, at++) {
+        e = strchr(s, '\n');
+        if (!e) e = s + strlen(s) - 1;
+        if (at >= from && at < from + n) {
+            memcpy(out + len, s, (size_t)(e - s) + 1);
+            len += (size_t)(e - s) + 1;
+        }
+    }
+    out[len] = 0;
+    if (total) *total = at;
+    return out;
+}
+
+/* what the viewport shows: avail lines at most; the keys in *footer */
+static char *view_build(const Plan *p, int avail, char **footer) {
+    int w = cols - 1;
+    bool done = orch.st == SCHED_DONE;
+    if (orch.sel >= p->n) orch.sel = p->n - 1;
+    if (orch.sel < 0) orch.sel = 0;
+    if (orch.view == VIEW_BOARD) {
+        BoardCell cell[PLAN_MAX_TASKS];
+        for (int i = 0; i < p->n; i++) {
+            cell[i].why = sched_task_why(orch.sched, p->t[i].id);
+            cell[i].ctx = ctx_pct(i, 0);
+        }
+        char *full = board_full(p, orch.has_engine ? &orch.engine : NULL, g_stat.proj_name, w,
+                                orch.sel, cell);
+        int total, sel_line = 0, at = 0;
+        char *all = lines_of(full, 0, 1 << 20, &total);
+        for (const char *l = full; *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : l + strlen(l), at++)
+            if (strstr(l, "›") && strstr(l, "›") < (strchr(l, '\n') ? strchr(l, '\n') : l + strlen(l))) {
+                sel_line = at;
+                break;
+            }
+        free(all);
+        if (sel_line < orch.vscroll) orch.vscroll = sel_line;
+        if (sel_line >= orch.vscroll + avail) orch.vscroll = sel_line - avail + 1;
+        if (orch.vscroll < 0 || total <= avail) orch.vscroll = 0;
+        char *out = lines_of(full, orch.vscroll, avail, NULL);
+        free(full);
+        *footer = str_dup(w < 60 ? (done ? "←→↑↓ · enter · a r · m p d u · esc"
+                                         : "←→↑↓ move · enter detail · a r · esc")
+                          : done ? "←→↑↓ move · enter worker detail · a answer · r review · m merge · p PR · d diff · u undo · esc back"
+                                 : "←→↑↓ move · enter worker detail · a answer · r review · ctrl-b or esc back to chat");
+        return out;
+    }
+    const PlanTask *t = &p->t[orch.sel];
+    char wt[PATH_MAX], rel[64], branch[80], path[PATH_MAX + 32], dir[PATH_MAX];
+    struct stat st;
+    snprintf(rel, sizeof rel, ".fw/wt/%s", t->id);
+    snprintf(wt, sizeof wt, "%s/%s", run_root(orch.run), rel);
+    bool has_wt = !lstat(wt, &st);
+    snprintf(branch, sizeof branch, "fw/%s", t->id);
+    long ptok = -1;
+    char *tail = NULL;
+    if (run_task_dir(orch.run, t->id, dir, sizeof dir)) {
+        snprintf(path, sizeof path, "%s/transcript.jsonl", dir);
+        tail = board_tail(path, 200, w, &ptok);
+    } else tail = board_tail(NULL, 200, w, &ptok);
+    BoardTaskInfo in = {.why = sched_task_why(orch.sched, t->id), .wt = has_wt ? rel : "",
+                        .branch = has_wt ? branch : "", .slot = t->state == TS_RUNNING ? t->slot : 0,
+                        .secs = t->state == TS_RUNNING && orch.started[orch.sel] > 0
+                                ? (int)(mono_now() - orch.started[orch.sel]) : -1,
+                        .tps = t->state == TS_RUNNING ? orch.tps[orch.sel] : 0,
+                        .ctx_pct = ctx_pct(orch.sel, ptok),
+                        .ctx_limit = orch.ctx_limit > 0 ? orch.ctx_limit : g_stat.ctx_limit};
+    char *head = board_task(p, orch.sel, &in, w);
+    int hn = 0;
+    for (const char *l = head; *l; l++) hn += *l == '\n';
+    char *out;
+    if (hn + 1 >= avail) out = lines_of(head, 0, avail, NULL);
+    else {
+        int total, room = avail - hn - 1;   /* the tail's own title takes one */
+        char *body = lines_of(tail, 1, 1 << 20, &total);
+        int content = total - 1;
+        int max_back = content > room ? content - room : 0;
+        if (orch.vscroll > max_back) orch.vscroll = max_back;
+        if (orch.vscroll < 0) orch.vscroll = 0;
+        int from = content - room - orch.vscroll;
+        char *shown = lines_of(body, from < 0 ? 0 : from, room, NULL);
+        char *title = lines_of(tail, 0, 1, NULL);
+        size_t n = strlen(head) + strlen(title) + strlen(shown) + 1;
+        out = malloc(n);
+        if (out) snprintf(out, n, "%s%s%s", head, title, shown);
+        free(body);
+        free(shown);
+        free(title);
+    }
+    free(head);
+    free(tail);
+    char f[300];
+    snprintf(f, sizeof f, w < 60 ? "esc · ←→ task · ↑↓ · d diff%s"
+                                 : "esc back · ←→ previous / next · ↑↓ scroll · d diff so far%s",
+             t->state == TS_RUNNING ? (w < 60 ? " · x stop" : " · x stop task")
+             : t->state == TS_PAUSED ? (w < 60 ? " · c resume" : " · c resume task") : "");
+    size_t n = strlen(f);
+    snprintf(f + n, sizeof f - n, w < 60 ? " · @%s" : " · send a hint with @%s text", t->id);
+    *footer = str_dup(f);
+    return out;
 }
 
 /* lines of s (each ending in \n) from row r down; returns the row after */
@@ -1557,8 +1687,15 @@ static void render_screen(void) {
         chips = pending.n > CHIP_ROWS ? CHIP_ROWS : pending.n;
         const Plan *plan = shown_plan();
         if (plan) {   /* the strip stands for the idle status bar */
-            strip = plan_strip(plan);
+            int pick_col = -1;
+            strip = plan_strip(plan, &pick_col);
             second = plan_second(plan, &needs);
+            if (orch.has_pick && orch.sched && !orch.viewing && !orch.view) {
+                if (orch.pick >= plan->n) orch.pick = plan->n - 1;
+                free(second);
+                second = board_pick(plan, orch.pick, pick_col, cols - 1);
+                needs = false;
+            }
             bar = working || notice[0] || !sandbox_on();
         }
         int below = bar + (strip != NULL) + (second && *second);
@@ -1617,7 +1754,24 @@ static void render_screen(void) {
     begin_sync();
     printf("\033[1;%dr", rows);   /* full screen region (no DECSTBM drift) */
 
-    /* 1. Transcript viewport rows [0 .. view_h - 1] */
+    /* 1. Transcript viewport rows [0 .. view_h - 1], or the board / a task */
+    char *vtext = NULL, *vfoot = NULL;
+    if (!active_modal && orch.view && orch.sched && view_h >= 2 && sched_plan(orch.sched)->n)
+        vtext = view_build(sched_plan(orch.sched), view_h - 1, &vfoot);
+    if (vtext) {
+        const char *at = vtext;
+        for (int r = 0; r < view_h; r++) {
+            printf("\033[%d;1H" CLR_LINE, r + 1);
+            if (r == view_h - 1) {
+                printf("\033[?7l" DIM "%s" RESET "\033[?7h", vfoot ? vfoot : "");
+            } else if (*at) {
+                const char *e = strchr(at, '\n');
+                if (!e) e = at + strlen(at);
+                printf("\033[?7l%.*s\033[?7h", (int)(e - at), at);
+                at = *e ? e + 1 : e;
+            }
+        }
+    } else
     for (int r = 0; r < view_h; r++) {
         printf("\033[%d;1H" CLR_LINE, r + 1);
         int idx = start_idx + r;
@@ -1626,6 +1780,8 @@ static void render_screen(void) {
             if (r < 512) row_tool_idx[r] = vb.v[idx].tool_idx;
         }
     }
+    free(vtext);
+    free(vfoot);
 
     /* 2. Chrome at rows [view_h + 1 .. rows] (1-based) */
     int r = view_h + 1;
@@ -2544,7 +2700,7 @@ static void effort_note(void) {
 
 /* ---------- /plan: dialogs (design/orchestration.md 3 and 7) ---------- */
 
-enum { K_ESC = 27, K_UP = 256, K_DOWN, K_PGUP, K_PGDN };
+enum { K_ESC = 27, K_UP = 256, K_DOWN, K_PGUP, K_PGDN, K_LEFT, K_RIGHT };
 
 /* one key for a plan dialog, 0 if none yet. Pasted bytes are never keys */
 static int dialog_key(void) {
@@ -2575,6 +2731,8 @@ static int dialog_key(void) {
         char k = (char)eb[en - 1];
         if (k == 'A') return K_UP;
         if (k == 'B') return K_DOWN;
+        if (k == 'D') return K_LEFT;
+        if (k == 'C') return K_RIGHT;
         if (k == '~' && en >= 3 && eb[2] == '5') return K_PGUP;
         if (k == '~' && en >= 3 && eb[2] == '6') return K_PGDN;
     }
@@ -2935,6 +3093,18 @@ static int plan_lanes(void) {
     return lanes;
 }
 
+/* the worker model's window, from its profile (the role table's model, else the chat's) */
+static void ctx_limit_refresh(void) {
+    RoleTable t;
+    char err[300];
+    const char *model = g_cfg.model;
+    bool loaded = roles_load(&t, g_cfg.cwd, err, sizeof err);
+    if (loaded && t.r[ROLE_WORKER].model) model = t.r[ROLE_WORKER].model;
+    const ModelProfile *prof = model ? model_profile(model) : NULL;
+    orch.ctx_limit = prof ? prof->context : 0;
+    if (loaded) roles_free(&t);
+}
+
 static void draft_drop(void) {
     plan_free(orch.draft);
     run_close(orch.draft_run);
@@ -2952,8 +3122,12 @@ static void run_forget(void) {
     orch.asked = orch.belled = orch.told_stuck = 0;
     orch.belled_paused = orch.told_paused = orch.told_done = false;
     orch.doing[0] = orch.note[0] = 0;
+    orch.view = orch.vscroll = 0;
+    orch.has_pick = false;
     memset(orch.seen, 0, sizeof orch.seen);
     memset(orch.tps, 0, sizeof orch.tps);
+    memset(orch.started, 0, sizeof orch.started);
+    memset(orch.ptok, 0, sizeof orch.ptok);
 }
 
 /* takes next if it can be saved */
@@ -3029,6 +3203,11 @@ static Sched *plan_open(Run *run, const Plan *p, char *err, size_t cap) {
     memset(orch.tps, 0, sizeof orch.tps);
     orch.asked = orch.belled = orch.told_stuck = 0;
     orch.card = orch.final_tried = orch.told_done = false;
+    orch.view = orch.vscroll = 0;
+    orch.has_pick = false;
+    memset(orch.started, 0, sizeof orch.started);
+    memset(orch.ptok, 0, sizeof orch.ptok);
+    ctx_limit_refresh();
     SchedOpts opt = {.reviewer = true};
     SchedUi ui = {.on_task = on_sched_task, .on_worker = on_sched_worker,
                   .on_status = on_sched_status, .on_engine = on_sched_engine};
@@ -3108,6 +3287,7 @@ static void plan_view(void) {
 
 static void plan_command(const char *goal) {
     while (*goal == ' ' || *goal == '\n') goal++;
+    if (!orch.draft && !orch.sched && resume_offer()) return;
     if (!*goal) {
         if (orch.draft) plan_view();
         else if (orch.sched && orch.st == SCHED_DONE) done_card();
@@ -3214,6 +3394,10 @@ static void on_sched_task(const PlanTask *t, const char *why, void *ud) {
     (void)ud;
     int i = orch_index(t->id);
     orch.dirty = true;
+    if (i >= 0) {
+        if (t->state != TS_RUNNING) orch.started[i] = 0;
+        else if (!orch.started[i]) orch.started[i] = mono_now();
+    }
     if (i < 0 || orch.seen[i] == (int)t->state + 1) return;
     orch.seen[i] = (int)t->state + 1;
     if (t->state != TS_QUESTION) orch.asked &= ~(1ULL << i);
@@ -3245,6 +3429,11 @@ static void on_sched_worker(const char *task, const cJSON *ev, void *ud) {
     int i = orch_index(task);
     const char *e = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ev, "e"));
     if (i < 0 || !e || strcmp(e, "turn_end")) return;
+    const cJSON *pt = cJSON_GetObjectItemCaseSensitive(ev, "prompt_tokens");
+    if (cJSON_IsNumber(pt) && pt->valuedouble > 0) {
+        orch.ptok[i] = (long)pt->valuedouble;
+        orch.dirty = true;
+    }
     const cJSON *toks = cJSON_GetObjectItemCaseSensitive(ev, "completion_tokens");
     const cJSON *secs = cJSON_GetObjectItemCaseSensitive(ev, "gen_secs");
     if (cJSON_IsNumber(toks) && cJSON_IsNumber(secs) && secs->valuedouble > 0) {
@@ -3594,6 +3783,14 @@ static void review_open(void) {
         free(diff);
         char typed[1000];
         if (pick == 0) {
+            const cJSON *vd = sched_verdict(orch.sched, id);
+            const char *word = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(vd, "verdict"));
+            if (!word || (strcmp(word, "pass") && strcmp(word, "changes"))) {
+                const char *no2[] = {"Approve anyway", "No"};
+                int sure = tui_choose_menu(title, "No second review ran.", "Approve anyway?", no2, 2,
+                                           "yn", true);
+                if (sure != 0) continue;
+            }
             if (!sched_approve(orch.sched, id, commit, err, sizeof err))
                 push_with(YELLOW "  not approved: %s" RESET, err);
             else push_with("  👀 %s approved", id);
@@ -3754,9 +3951,14 @@ static void card_undo(const char *from, bool merged) {
     }
 }
 
+/* the done plan's keys: its card is open, or the board of a done plan */
+static bool card_keys_on(void) {
+    return orch.card || (orch.view == VIEW_BOARD && orch.st == SCHED_DONE);
+}
+
 /* m, p, d, u on the done plan's card */
 static void card_key(int key) {
-    if (!orch.sched || !orch.card) return;
+    if (!orch.sched || !card_keys_on()) return;
     cJSON *sum = sched_summary(orch.sched);
     const char *f = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(sum, "from"));
     char from[300];
@@ -3812,7 +4014,20 @@ static void split_task(const char *id) {
         return;
     }
     show_block(-1, board_list(next, plan_lanes(), cols - 1));
-    char *body = board_approval(next);
+    char *plain = board_approval(next), wt[PATH_MAX + 8];
+    snprintf(wt, sizeof wt, "%s/.fw/wt/%s", root, id);
+    struct stat wst;
+    MdBuf wbody = {0};
+    if (!lstat(wt, &wst)) {
+        md_cat(&wbody, "The worktree of ");
+        cat_line(&wbody, id);
+        md_cat(&wbody, " is deleted: ");
+        cat_line(&wbody, wt);
+        md_cat(&wbody, "\n\n");
+    }
+    md_cat(&wbody, plain ? plain : "");
+    free(plain);
+    char *body = wbody.b;
     const char *opts[] = {"Approve the new plan", "No, keep the old one"};
     int pick = tui_choose_menu("⚠ Approve the plan's commands", body,
                                "Replace the task? Running workers restart.", opts, 2, "yn", true);
@@ -3921,16 +4136,325 @@ static void orch_stop(void) {
 /* a key of the plan on an empty line: is there something it opens? */
 static bool plan_key_wanted(int key) {
     if (!orch.sched) return false;
+    if (orch.view == VIEW_TASK && orch.sel < sched_plan(orch.sched)->n) {
+        TaskState st = sched_plan(orch.sched)->t[orch.sel].state;
+        if (key == 'd') return true;
+        if (key == 'x') return st == TS_RUNNING;
+        if (key == 'c') return st == TS_PAUSED;
+    }
     if (key == 'a') return orch_needs_answer();
     if (key == 'r') return review_waiting() >= 0;
-    return orch.card && (key == 'm' || key == 'p' || key == 'd' || key == 'u');
+    return card_keys_on() && (key == 'm' || key == 'p' || key == 'd' || key == 'u');
+}
+
+/* d, x, c in a task's detail */
+static void task_key(int key) {
+    const Plan *p = sched_plan(orch.sched);
+    if (orch.sel >= p->n) return;
+    char id[8], title[96], err[400] = "";
+    snprintf(id, sizeof id, "%s", p->t[orch.sel].id);
+    snprintf(title, sizeof title, "%s", id);
+    if (key == 'd') {
+        char *diff = sched_task_diff(orch.sched, id);
+        snprintf(title, sizeof title, "Diff so far · %s", id);
+        if (diff && *diff) view_text(title, diff);
+        else push_with("  %s: no changes yet", id);
+        free(diff);
+    } else if (key == 'x') {
+        MdBuf body = {0};
+        cat_line(&body, id);
+        md_cat(&body, " ");
+        cat_line(&body, p->t[orch.sel].title);
+        md_cat(&body, "\n\nIts worker stops now. Its edits stay in its worktree and no retry is "
+                      "used. It waits, paused, until you resume it here with c.");
+        char stop[24];
+        snprintf(stop, sizeof stop, "Stop %s", id);
+        const char *opts[] = {stop, "No"};
+        int pick = tui_choose_menu("⚠ Stop a task", body.b, "Stop it?", opts, 2, "yn", true);
+        free(body.b);
+        if (pick != 0) return;
+        if (!sched_stop_task(orch.sched, id, err, sizeof err)) push_with(YELLOW "  not stopped: %s" RESET, err);
+        else push_with("  ⏸ %s stopped by you: c in its detail resumes it", id);
+        orch.dirty = true;
+    } else if (key == 'c') {
+        if (!sched_resume_task(orch.sched, id, err, sizeof err)) push_with(YELLOW "  not resumed: %s" RESET, err);
+        else {
+            push_with("  ▶ %s queued again", id);
+            orch_resume();
+        }
+    }
+    render_screen();
 }
 
 static void plan_key(int key) {
     if (!plan_key_wanted(key)) return;
-    if (key == 'a') plan_answer();
+    if (orch.view == VIEW_TASK && (key == 'd' || key == 'x' || key == 'c')) task_key(key);
+    else if (key == 'a') plan_answer();
     else if (key == 'r') review_open();
     else card_key(key);
+}
+
+/* the task the board starts on: one that wants the owner, else a running one */
+static int view_first(const Plan *p) {
+    static const TaskState order[] = {TS_QUESTION, TS_FAILED, TS_BLOCKED, TS_REVIEW, TS_RUNNING};
+    for (size_t k = 0; k < sizeof order / sizeof *order; k++)
+        for (int i = 0; i < p->n; i++)
+            if (p->t[i].state == order[k]) return i;
+    for (int i = 0; i < p->n; i++)
+        if (p->t[i].state != TS_DONE) return i;
+    return 0;
+}
+
+/* ctrl-b */
+static void view_toggle(void) {
+    const Plan *p = orch.sched ? sched_plan(orch.sched) : NULL;
+    if (!p || !p->n) return;
+    if (orch.view) orch.view = VIEW_NONE;
+    else {
+        orch.view = VIEW_BOARD;
+        orch.sel = orch.has_pick ? orch.pick : view_first(p);
+        orch.vscroll = 0;
+        orch.has_pick = false;
+        orch.light = false;
+    }
+    render_screen();
+}
+
+/* Enter on an empty line: open the picked dot, or the board's task */
+static bool view_enter(void) {
+    const Plan *p = orch.sched ? sched_plan(orch.sched) : NULL;
+    if (!p || !p->n) return false;
+    if (orch.view == VIEW_BOARD) {
+        orch.view = VIEW_TASK;
+        orch.from_board = true;
+    } else if (orch.view == VIEW_NONE && orch.has_pick) {
+        orch.view = VIEW_TASK;
+        orch.from_board = false;
+        orch.sel = orch.pick < p->n ? orch.pick : p->n - 1;
+        orch.has_pick = false;
+    } else if (orch.view != VIEW_TASK) return false;
+    orch.vscroll = 0;
+    render_screen();
+    return true;
+}
+
+static void view_back(void) {
+    orch.vscroll = 0;
+    orch.view = orch.view == VIEW_TASK && orch.from_board ? VIEW_BOARD : VIEW_NONE;
+}
+
+/* an arrow (the letter of its escape sequence) on an empty line; true: used */
+static bool view_arrow(char k) {
+    const Plan *p = orch.sched ? sched_plan(orch.sched) : NULL;
+    if (!p || !p->n || orch.viewing) return false;
+    if (orch.view == VIEW_BOARD) {
+        orch.sel = board_move(p, orch.sel, k == 'A' ? 'U' : k == 'B' ? 'D' : k == 'D' ? 'L' : 'R',
+                              cols - 1);
+    } else if (orch.view == VIEW_TASK) {
+        if (k == 'A') orch.vscroll++;          /* back through the transcript */
+        else if (k == 'B') orch.vscroll--;
+        else {
+            orch.sel += k == 'D' ? -1 : 1;
+            if (orch.sel < 0) orch.sel = 0;
+            if (orch.sel >= p->n) orch.sel = p->n - 1;
+            orch.vscroll = 0;
+        }
+    } else if (k == 'D' || k == 'C') {
+        if (!orch.has_pick) {
+            orch.has_pick = true;
+            orch.pick = view_first(p);
+        } else {
+            orch.pick += k == 'D' ? -1 : 1;
+            if (orch.pick < 0) orch.pick = 0;
+            if (orch.pick >= p->n) orch.pick = p->n - 1;
+        }
+    } else return false;
+    render_screen();
+    return true;
+}
+
+/* ---------- resume (design/orchestration.md 1, mockup H) ---------- */
+
+/* the unfinished run is dropped: its branch and worktrees go if the run can be
+   opened to do it, else it is only marked, so that it is not offered again */
+static void resume_drop(Run *run, Plan *p) {
+    char err[500] = "";
+    bool gone = false;
+    if (!g_cfg.unsafe && !g_cfg.outside_writes && sandbox_available()) {
+        Sched *s = plan_open(run, p, err, sizeof err);
+        if (s) {
+            gone = sched_undo(s, err, sizeof err);
+            sched_close(s);
+        }
+    }
+    if (gone) {
+        push_raw(GREEN "  ✓ plan dropped: the run branch and worktrees are gone" RESET);
+        return;
+    }
+    cJSON *ev = cJSON_CreateObject();
+    cJSON_AddStringToObject(ev, "e", "run_dropped");
+    bool marked = run_event(run, ev);
+    cJSON_Delete(ev);
+    if (marked) push_with(YELLOW "  plan dropped. Its branch and worktrees stay (%s)" RESET,
+                          *err ? err : "they could not be removed now");
+    else push_raw(YELLOW "  ✗ the plan could not be dropped" RESET);
+}
+
+/* the unfinished plan of this project, if there is one: resume, look, later or
+   drop. true: it was resumed */
+static bool resume_offer(void) {
+    if (orch.sched || orch.draft || orch.planning) return false;
+    if (g_cfg.unsafe || g_cfg.outside_writes || !sandbox_available()) return false;
+    char err[400] = "";
+    Run *run = sched_find_run(g_cfg.cwd, err, sizeof err);
+    if (!run) return false;
+    Plan *p = run_load_plan(run, err, sizeof err);
+    if (!p || !run_replay(run, p, err, sizeof err)) {
+        plan_free(p);
+        run_close(run);
+        return false;
+    }
+    cJSON *goal = run_read_json(run, "goal.json");
+    char text[400];
+    clean_line(text, sizeof text, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(goal, "text")));
+    cJSON_Delete(goal);
+    char file[PATH_MAX + 16];
+    struct stat st;
+    snprintf(file, sizeof file, "%s/events.jsonl", run_dir(run));
+    long age = !stat(file, &st) ? (long)(time(NULL) - st.st_mtime) : 0;
+    char title[200];
+    snprintf(title, sizeof title, "⚡ %s · resume", g_stat.proj_name);
+    bool resumed = false;
+    for (;;) {
+        char *body = board_resume(p, text, age < 0 ? 0 : age);
+        const char *opts[] = {"Resume (Recommended)", "Look at the board first",
+                              "Not now (keep for later)", "Drop the plan (asks again)"};
+        int pick = tui_choose_menu(title, body, "What now?", opts, 4, NULL, false);
+        free(body);
+        if (pick == 1) {
+            char *board = board_full(p, NULL, g_stat.proj_name, cols - 5, -1, NULL);
+            view_text("Board of the unfinished plan", board);
+            free(board);
+            continue;
+        }
+        if (pick == 0) {
+            run_forget();
+            Sched *s = plan_open(run, p, err, sizeof err);
+            if (!s) {
+                push_with(YELLOW "  ✗ not resumed: %s" RESET, err);
+                break;
+            }
+            orch.viewing = false;
+            orch.sched = s;
+            orch.run = run;
+            run = NULL;
+            orch.st = SCHED_BUSY;
+            orch.next = 0;
+            push_with("  ▶ plan resumed on branch %s", sched_branch(s));
+            resumed = true;
+        } else if (pick == 3) {
+            const char *no[] = {"Drop the plan", "No"};
+            int sure = tui_choose_menu("⚠ Drop the plan",
+                                       "The plan's run branch and task worktrees are removed. "
+                                       "What was merged into your branch stays. This cannot be "
+                                       "undone.",
+                                       "Drop it?", no, 2, "yn", true);
+            if (sure != 0) continue;
+            resume_drop(run, p);
+        } else push_raw(DIM "  plan kept: /plan offers it again" RESET);
+        break;
+    }
+    plan_free(p);
+    run_close(run);
+    render_screen();
+    return resumed;
+}
+
+/* ---------- /models (design/orchestration.md 8, mockup I) ---------- */
+
+static void models_screen(void) {
+    RoleTable t;
+    char err[400];
+    if (!roles_load(&t, g_cfg.cwd, err, sizeof err)) {
+        push_with(YELLOW "  %s" RESET, err);
+        return;
+    }
+    static const Role roles[] = {ROLE_PLANNER, ROLE_WORKER, ROLE_REVIEWER};
+    int sel = 0;
+    bool changed = false;
+    char note[300] = "";
+    Modal m = {.title = "models", .prompt = "", .opt_row_start = -1,
+               .footer = "↑↓ pick · enter change · t test the engine · esc save and close"};
+    for (;;) {
+        char *body = board_models(&t, sel, cols - 4, note);
+        m.body = body;
+        active_modal = &m;
+        render_screen();
+        int k;
+        while (!(k = dialog_key())) { }
+        free(body);
+        m.body = NULL;
+        note[0] = 0;
+        if (k == K_ESC) break;
+        if (k == K_UP) sel = (sel + 3) % 4;
+        else if (k == K_DOWN) sel = (sel + 1) % 4;
+        else if (k == 't' || k == 'T') {
+            const RoleCfg *c = &t.r[roles[sel < 3 ? sel : 1]];
+            char got[200];
+            snprintf(note, sizeof note, "testing…");
+            body = board_models(&t, sel, cols - 4, note);
+            m.body = body;
+            render_screen();
+            free(body);
+            m.body = NULL;
+            models_test(c->endpoint, NULL, got, sizeof got);
+            snprintf(note, sizeof note, "test %s: %s", sel < 3 ? role_name(roles[sel]) : "worker", got);
+        } else if (k == '\r' && sel == 3) {
+            t.lanes = t.lanes % LANES_MAX + 1;
+            changed = true;
+        } else if (k == '\r') {
+            RoleCfg *c = &t.r[roles[sel]];
+            const char *opts[] = {"Change the model", "Change the engine (URL)",
+                                  "Change the reasoning effort", "Use the chat's own", "Back"};
+            active_modal = NULL;
+            int what = tui_choose_menu(role_name(roles[sel]), NULL, "What to change?", opts, 5,
+                                       NULL, false);
+            char typed[420];
+            char **slot = what == 0 ? &c->model : what == 1 ? &c->endpoint : what == 2 ? &c->effort : NULL;
+            if (what == 3) {
+                free(c->model); free(c->endpoint); free(c->effort);
+                c->model = c->endpoint = c->effort = NULL;
+                changed = true;
+            } else if (slot && text_dialog(role_name(roles[sel]),
+                                           what == 0 ? "Model name, as the server lists it"
+                                           : what == 1 ? "Engine URL, for example http://127.0.0.1:8313/v1"
+                                                       : "Effort: off, low, medium, high or xhigh",
+                                           typed, sizeof typed)) {
+                char *old = *slot;
+                *slot = str_dup(typed);
+                if (!*slot || !roles_valid(&t, err, sizeof err)) {
+                    snprintf(note, sizeof note, "not taken: %s", *slot ? err : "out of memory");
+                    free(*slot);
+                    *slot = old;
+                } else {
+                    free(old);
+                    changed = true;
+                }
+            }
+        }
+    }
+    active_modal = NULL;
+    if (changed) {
+        if (!roles_save(&t, g_cfg.cwd, err, sizeof err))
+            push_with(YELLOW "  ✗ models not saved: %s" RESET, err);
+        else {
+            push_raw("  models saved");
+            if (orch.sched) sched_set_lanes(orch.sched, t.lanes);
+            ctx_limit_refresh();
+        }
+    }
+    roles_free(&t);
+    render_screen();
 }
 
 /* from the idle loop, about every 100 ms */
@@ -4405,12 +4929,14 @@ static void run_slash(const char *cmd) {
     } else if (!strcmp(cmd, "/mouse")) {
         toggle_mouse();
     } else if (!strcmp(cmd, "/help")) {
-        char b[1200];
+        char b[2400];
         snprintf(b, sizeof b,
-                 "commands: /init /clear /model /allow /status /paste /copy /mouse /help /preview /plan /lanes /exit\n"
+                 "commands: /init /clear /model /allow /status /paste /copy /mouse /help /preview /models /plan /lanes /exit\n"
+                 "plan: /plan GOAL · space (empty input) tasks · ^B board · ←→ pick a task, Enter opens it · a answer or decide · r review · @T2 text steers · Esc stops\n"
+                 "task detail: d diff so far · x stop task · c resume task · ←→ other task · Esc back\n"
+                 "plan done (or its board): m merge · p open PR · d full diff · u undo\n"
+                 "/models: roles, models, engines, lanes\n"
                  "keys: ↑↓ history · Alt+Enter newline (Shift+Enter if the terminal sends it) · ^O expand/collapse cmd · PgUp/PgDn%s scroll · Esc aborts · ^C clear · ^D quit\n"
-                 "plan: /plan GOAL · space (empty input) tasks · a answer or decide · r review · @T2 text steers · Esc stops\n"
-                 "plan done: m merge · p open PR · d full diff · u undo\n"
                  "copy: /copy takes the last reply · /mouse lets the terminal select text\n"
                  "images: drag a file in, give an image URL, or ^V / /paste for the clipboard's\n"
                  "        click one, or /preview [N], to see it\n"
@@ -4419,6 +4945,8 @@ static void run_slash(const char *cmd) {
         push_raw(b);
     } else if (!strncmp(cmd, "/plan", 5) && (!cmd[5] || cmd[5] == ' ' || cmd[5] == '\n')) {
         plan_command(cmd + 5);
+    } else if (!strcmp(cmd, "/models")) {
+        models_screen();
     } else if (!strncmp(cmd, "/lanes", 6) && (!cmd[6] || cmd[6] == ' ')) {
         lanes_command(cmd + 6);
     } else if (!strncmp(cmd, "/model", 6)) {
@@ -4727,6 +5255,9 @@ static void handle_key(unsigned char ch, bool busy) {
     }
     notice[0] = 0;
     bool step = orch.stepping && !working;   /* busy with the plan, not the chat */
+    if (ch == 2 && orch.sched && (!busy || step)) { view_toggle(); return; }   /* ^B */
+    if ((ch == '\r' || ch == '\n') && !ilen && orch.sched && (!busy || step) && view_enter())
+        return;
     if (ch == ' ' && !ilen && orch.sched) {
         orch.light = !orch.light;
         render_screen();
@@ -4748,6 +5279,8 @@ static void handle_key(unsigned char ch, bool busy) {
             paste_suspect = false;
             if (busy && !step) { g_abort = 1; queue_clear(); set_status("aborting…"); render_screen(); }
             else if (menu_count()) { menu_dismissed = true; render_screen(); }
+            else if (orch.view) { view_back(); render_screen(); }
+            else if (orch.has_pick) { orch.has_pick = false; render_screen(); }
             else if (orch.light) { orch.light = false; render_screen(); }
             else if (orch.card && !step) { orch.card = false; render_screen(); }
             else if (step) {
@@ -4796,6 +5329,9 @@ if (busy) {
         if (escbuf[1] == '[' || escbuf[1] == 'O') {
             char k = (char)escbuf[escn - 1];
             int mc = menu_count();
+            if (!ilen && !mc && (!busy || step) && (k == 'A' || k == 'B' || k == 'C' || k == 'D')
+                && view_arrow(k))
+                return;
             if (k == 'A') {   /* up */
                 if (mc) { menu_sel = (menu_sel > 0) ? menu_sel - 1 : mc - 1; }
                 else if (hpos < hist_n - 1) {
@@ -5016,6 +5552,7 @@ void tui_repl(void) {
     }
 
     render_screen();
+    resume_offer();
 
     want_exit = false;
     for (;;) {
