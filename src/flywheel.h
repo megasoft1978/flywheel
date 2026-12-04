@@ -252,6 +252,13 @@ const Profile *profile_detect(const char *cwd);
 /* runs the profile's check; *failed from its exit status. Never NULL. */
 char *gate_run(const Profile *, const char *cwd, int timeout_s, bool *failed);
 
+/* a command the owner approved with a plan (its gates and setup): deny check,
+   then the strict sandbox, no network unless network. Only exit 0 passes; a
+   timeout fails; no sandbox, a refusal, exit 126/127 or a missing tool or
+   dependency is "could not run". *out is malloc'd, never NULL */
+typedef enum { GATE_PASS, GATE_FAIL, GATE_COULD_NOT_RUN } GateResult;
+GateResult gate_check(const char *cmd, const char *cwd, int timeout_s, bool network, char **out);
+
 /* plan.c — task plans and run state (design/orchestration.md 1-3) */
 #define PLAN_MAX_TASKS 64         /* deps are a bit per task */
 #define PLAN_MAX_FILES 3
@@ -379,7 +386,9 @@ bool chat_error_transient(const char *error);
      run_end     finish, summary (the last reply)
    Strings come from the model and its commands: clean_text them before a
    terminal sees them. The steering file holds lines {"text": "..."}; the grant
-   file {"network": ["exact command", ...]}, each entry removed when used. */
+   file {"network": ["exact command", ...]}, each entry removed when used; it
+   is changed only under flock on <file>.lock (worker_grant_add for the parent,
+   and never while that task's worker is alive). */
 #define WORKER_EXIT_DONE     0
 #define WORKER_EXIT_FAILED   1    /* as any other status: not done */
 #define WORKER_EXIT_REFUSED  2    /* it did not start */
@@ -395,8 +404,10 @@ void  worker_event(const char *kind, cJSON *fields);   /* takes fields (may be N
 void  worker_first_token(void *ud);
 int   worker_steer(Msgs *);              /* adds new steering lines; returns how many */
 void  worker_steer_restore(Msgs *);      /* puts back what a prune or reset cut */
-bool  worker_granted(const char *cmd);
+bool  worker_granted(const char *cmd);      /* as the grant file says now */
 bool  worker_grant_take(const char *cmd);   /* use it up; false: do not run */
+/* the parent: add one exact command to the grant file at path, made if absent */
+bool  worker_grant_add(const char *path, const char *cmd);
 /* the ask tool: the result for the model; *asked: a question was recorded */
 char *worker_ask(const char *call_id, const char *rawargs, const char *cwd, bool *asked);
 bool  worker_ask_network(const char *call_id, const char *cmd);
@@ -412,6 +423,67 @@ cJSON *worker_events_read(const char *path, long long *offset);
 bool  worker_stop(pid_t pid, unsigned long long start, void *ud);
 /* for a worker that is gone, however it ended: kill what its commands left */
 bool  worker_sweep(pid_t pid, unsigned long long start);
+
+/* sched.c — runs an approved plan, one task at a time (design/orchestration.md
+   4 and 6): worktree and branch per task, provisioning, worker, snapshot,
+   gates, commit, merge into the run branch. It never touches another branch of
+   the owner and never pushes. Only the parent moves refs; a change it did not
+   make pauses the run. One thread: while a gate or setup command runs only
+   fw_tick_hook is called. The last diff and worker summary of a task are in
+   T<n>/diff and T<n>/summary of the run. */
+#define SCHED_RETRIES     2     /* after a failed gate */
+#define SCHED_MERGE_FIXES 1
+#define SCHED_LARGE_DIFF  150   /* changed lines: more is risky */
+#define SCHED_GATE_TIMEOUT 600  /* seconds, a gate or the setup command */
+
+typedef struct Sched Sched;
+typedef struct {
+    const char *worker_bin;     /* NULL: this executable */
+    int max_turns, wall_s, cmd_timeout_s;   /* of a worker; 0: its defaults */
+    int gate_timeout_s;         /* 0: SCHED_GATE_TIMEOUT */
+} SchedOpts;
+
+/* Every member may be NULL. They must not call back into the scheduler. Text
+   that came from a model or its commands is as is: clean_text it */
+typedef struct {
+    /* a task's state changed; why may be "" */
+    void (*on_task)(const PlanTask *, const char *why, void *ud);
+    void (*on_worker)(const char *task, const cJSON *event, void *ud);  /* one transcript event */
+    void (*on_status)(const char *what, void *ud);   /* the parent's step now running */
+    void *ud;
+} SchedUi;
+
+typedef enum {
+    SCHED_BUSY,          /* call sched_step again, after a short wait */
+    SCHED_NEEDS_OWNER,   /* nothing can run: a question, failed, blocked or review */
+    SCHED_PAUSED,        /* see sched_why; sched_continue goes on */
+    SCHED_DONE           /* every task is done */
+} SchedStatus;
+
+/* run must hold an approved plan and stays the caller's. Stops and sweeps the
+   workers of an earlier life. NULL with err. Refused with --unsafe,
+   --allow-outside-writes or no sandbox */
+Sched *sched_open(Run *run, const SchedOpts *, const SchedUi *, char *err, size_t cap);
+/* one step: reads the workers, verifies the finished ones, starts the next.
+   Gates, provisioning and git run inside it, so it can take long */
+SchedStatus sched_step(Sched *);
+const Plan *sched_plan(const Sched *);            /* with the runtime fields */
+const char *sched_branch(const Sched *);          /* the run branch */
+const char *sched_why(const Sched *);             /* why paused; "" if not */
+const char *sched_task_why(const Sched *, const char *id);
+const cJSON *sched_question(const Sched *, const char *id);   /* NULL: none open */
+/* answers a TS_QUESTION task. grant: allow the one command of a network
+   question; an outside write cannot be granted */
+bool  sched_answer(Sched *, const char *id, const char *answer, bool grant, char *err, size_t cap);
+/* to a running worker between turns, else into the task's next brief */
+bool  sched_steer(Sched *, const char *id, const char *text);
+/* the owner lets exactly the plan's setup command use the network */
+bool  sched_setup_network(Sched *, const char *cmd);
+/* the owner has seen why: go on. After a ref change, the refs as they are now
+   are accepted; nothing is repaired */
+bool  sched_continue(Sched *);
+void  sched_stop(Sched *);     /* stops the workers, tasks back to queued, pauses */
+void  sched_close(Sched *);    /* stops the workers; the run can be opened again */
 
 /* planner.c — read the project, agree the goal, ask what is unclear, emit a
    plan (design/orchestration.md 3). It changes nothing in the project. */

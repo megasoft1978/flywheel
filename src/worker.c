@@ -1,4 +1,4 @@
-#define _DARWIN_C_SOURCE 1   /* O_NOFOLLOW, usleep */
+#define _DARWIN_C_SOURCE 1   /* O_NOFOLLOW, usleep, flock */
 #define _DEFAULT_SOURCE 1    /* the same on glibc */
 /* worker.c — one task of a plan, run as a child flywheel (design/orchestration.md
    5): events, the ask tool, network grants, steering, stopping. The files the
@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -24,7 +25,6 @@ static long long steer_at;           /* bytes of the steering file used */
 static int steer_line;
 static char **steered;               /* every text added, to restore after a prune */
 static int nsteered;
-static cJSON *grants;                /* array of exact commands */
 static pid_t self_pid;
 static unsigned long long self_start;
 
@@ -128,54 +128,66 @@ void worker_first_token(void *ud) {
 
 /* ---------- grants ---------- */
 
-static bool grants_load(char *err, size_t cap) {
+/* The file is the only record: it is read anew for every question about it,
+   and changed only under the lock, from what it holds then, so that no copy
+   read earlier can bring back an entry used or taken away since. The lock is a
+   file of its own beside it, which the rename does not replace. */
+static int grants_lock(const char *path) {
+    char lock[PATH_MAX];
+    if (snprintf(lock, sizeof lock, "%s.lock", path) >= (int)sizeof lock) return -1;
+    int fd = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     struct stat st;
-    int fd = open(grant_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int got = fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ? -1 : 0;
+    while (!got && flock(fd, LOCK_EX))
+        if (errno != EINTR || g_abort) got = -1;
+    if (got) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void grants_unlock(int fd) {
+    flock(fd, LOCK_UN);   /* a child forked since may share it */
+    close(fd);
+}
+
+/* the array of exact commands the file holds now; NULL if it cannot be read
+   (errno ENOENT: there is none) */
+static cJSON *grants_read(const char *path) {
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
     char *s = NULL;
-    if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1
         && st.st_size < GRANTS_MAX && (s = calloc(1, (size_t)st.st_size + 1))
         && read(fd, s, (size_t)st.st_size) != (ssize_t)st.st_size) {
         free(s);
         s = NULL;
     }
-    if (fd >= 0) close(fd);
+    close(fd);
     cJSON *doc = s ? cJSON_ParseWithOpts(s, NULL, true) : NULL;
     free(s);
     cJSON *list = cJSON_GetObjectItemCaseSensitive(doc, "network");
     bool ok = cJSON_IsObject(doc) && (!list || cJSON_IsArray(list));
     const cJSON *c;
     if (ok) cJSON_ArrayForEach(c, list) ok = ok && cJSON_IsString(c);
-    if (ok) grants = list ? cJSON_DetachItemViaPointer(doc, list) : cJSON_CreateArray();
-    else snprintf(err, cap, "cannot read the grant file");
+    cJSON *got = !ok ? NULL : list ? cJSON_DetachItemViaPointer(doc, list) : cJSON_CreateArray();
     cJSON_Delete(doc);
-    return ok;
+    errno = EINVAL;
+    return got;
 }
 
-/* the entry for exactly this command, -1 if there is none */
-static int grant_at(const char *cmd) {
-    int i = 0;
-    const cJSON *c;
-    cJSON_ArrayForEach(c, grants) {
-        if (!strcmp(c->valuestring, cmd)) return i;
-        i++;
-    }
-    return -1;
-}
-
-bool worker_granted(const char *cmd) { return grant_at(cmd) >= 0; }
-
-/* gone from the file before the command runs: a grant is used once, also by a
-   worker started again on the same file */
-bool worker_grant_take(const char *cmd) {
-    int at = grant_at(cmd);
-    if (at < 0 || !grant_path) return false;
-    cJSON_DeleteItemFromArray(grants, at);
+/* temp file and rename */
+static bool grants_write(const char *path, cJSON *list) {
     cJSON *doc = cJSON_CreateObject();
-    cJSON_AddItemReferenceToObject(doc, "network", grants);
+    cJSON_AddItemReferenceToObject(doc, "network", list);
     char *s = cJSON_PrintUnformatted(doc);
     cJSON_Delete(doc);
     char tmp[PATH_MAX];
-    bool ok = s && snprintf(tmp, sizeof tmp, "%s.%ld.tmp", grant_path, (long)getpid()) < (int)sizeof tmp;
+    bool ok = s && strlen(s) < GRANTS_MAX
+              && snprintf(tmp, sizeof tmp, "%s.%ld.tmp", path, (long)getpid()) < (int)sizeof tmp;
     int fd = -1;
     if (ok) {
         unlink(tmp);
@@ -183,9 +195,62 @@ bool worker_grant_take(const char *cmd) {
         ok = fd >= 0 && put_all(fd, s, strlen(s)) && !fsync(fd);
     }
     if (fd >= 0 && close(fd)) ok = false;
-    if (ok && rename(tmp, grant_path)) ok = false;
+    if (ok && rename(tmp, path)) ok = false;
     if (!ok && fd >= 0) unlink(tmp);
     free(s);
+    return ok;
+}
+
+/* the entry for exactly this command, -1 if there is none */
+static int grant_at(const cJSON *list, const char *cmd) {
+    int i = 0;
+    const cJSON *c;
+    cJSON_ArrayForEach(c, list) {
+        if (!strcmp(c->valuestring, cmd)) return i;
+        i++;
+    }
+    return -1;
+}
+
+bool worker_granted(const char *cmd) {
+    int lock = grant_path ? grants_lock(grant_path) : -1;
+    if (lock < 0) return false;
+    cJSON *list = grants_read(grant_path);
+    grants_unlock(lock);
+    bool found = grant_at(list, cmd) >= 0;
+    cJSON_Delete(list);
+    return found;
+}
+
+/* gone from the file before the command runs: a grant is used once, also by a
+   worker started again on the same file */
+bool worker_grant_take(const char *cmd) {
+    int lock = grant_path ? grants_lock(grant_path) : -1;
+    if (lock < 0) return false;
+    cJSON *list = grants_read(grant_path);
+    int at = grant_at(list, cmd);
+    bool ok = at >= 0;
+    if (ok) {
+        cJSON_DeleteItemFromArray(list, at);
+        ok = grants_write(grant_path, list);
+    }
+    grants_unlock(lock);
+    cJSON_Delete(list);
+    return ok;
+}
+
+bool worker_grant_add(const char *path, const char *cmd) {
+    int lock = grants_lock(path);
+    if (lock < 0) return false;
+    cJSON *list = grants_read(path);
+    if (!list && errno == ENOENT) list = cJSON_CreateArray();
+    bool ok = list != NULL;
+    if (ok) {
+        cJSON_AddItemToArray(list, cJSON_CreateString(cmd));
+        ok = grants_write(path, list);
+    }
+    grants_unlock(lock);
+    cJSON_Delete(list);
     return ok;
 }
 
@@ -393,7 +458,14 @@ bool worker_start(const char *transcript, const char *steer, const char *grant_f
     }
     steer_path = steer ? str_dup(steer) : NULL;
     grant_path = grant_file ? str_dup(grant_file) : NULL;
-    if (grant_path && !grants_load(err, cap)) return false;
+    if (grant_path) {
+        cJSON *list = grants_read(grant_path);
+        if (!list) {
+            snprintf(err, cap, "cannot read the grant file");
+            return false;
+        }
+        cJSON_Delete(list);
+    }
     ev_fd = transcript_open(transcript);
     if (ev_fd < 0) {
         snprintf(err, cap, "cannot open the transcript");

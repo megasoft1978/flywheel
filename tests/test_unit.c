@@ -6585,13 +6585,19 @@ static char *const *wk_argv(Wk *w, char *const *extra) {
 }
 
 /* the replies of the stub model, then DONE for ever */
-static char *wk_script[16];
+static char *wk_script[64];
 static int wk_nscript;
 static const char *wk_steer_path;   /* the server adds to it at its second request */
 static unsigned wk_stall;           /* seconds the server sits on a request */
+/* the server rewrites a grant file at its first request: the worker is running */
+static const char *wk_regrant_path, *wk_regrant;
 
 static const char *reply_wk(int n) {
     if (wk_stall) sleep(wk_stall);
+    if (n == 0 && wk_regrant) {
+        FILE *f = fopen(wk_regrant_path, "wb");
+        if (f) { fputs(wk_regrant, f); fclose(f); }
+    }
     if (n == 1 && wk_steer_path) {
         FILE *f = fopen(wk_steer_path, "ab");
         if (f) { fputs("{\"text\":\"STEER-TWO\"}\n{\"text\":\"HALF", f); fclose(f); }
@@ -6607,6 +6613,7 @@ static void wk_forget(void) {
     while (wk_nscript) free(wk_script[--wk_nscript]);
     wk_steer_path = NULL;
     wk_stall = 0;
+    wk_regrant = NULL;
 }
 
 /* one worker run to its end against the script; run_status is its exit code */
@@ -6831,6 +6838,28 @@ static void test_worker_questions(void) {
     T("grant: runs once, then asks", run_status == 3 && holds(p, "net\n") &&
       ev_count(ev, "question") == 1 && ev_n(ev_nth(ev, "tool_end", 0), "status") == 0);
     T("grant: used up in the file", holds(w.grants, "{\"network\":[]}"));
+    cJSON_Delete(ev);
+
+    /* the file, not what was read at the start, says what is granted: an entry
+       taken away since is refused, and nothing writes it back */
+    unlink(p);
+    put(w.grants, "{\"network\":[\"echo net >> net.txt\"]}");
+    wk_regrant_path = w.grants;
+    wk_regrant = "{\"network\": []}";
+    wk_say(1, same);
+    ev = wk_run(&w, granted);
+    T("grant: taken away since the start is refused", run_status == 3 && !wk_file(w.wt, "net.txt") &&
+      ev_count(ev, "question") == 1);
+    T("grant: and the file is not rewritten", holds(w.grants, "{\"network\": []}"));
+    cJSON_Delete(ev);
+    /* using one entry removes only that one from what the file holds now */
+    put(w.grants, "{\"network\":[\"echo net >> net.txt\",\"echo other\"]}");
+    wk_regrant_path = w.grants;
+    wk_regrant = "{\"network\":[\"echo net >> net.txt\",\"echo newer\"]}";
+    wk_say(1, same);
+    ev = wk_run(&w, granted);
+    T("grant: a revoked entry is not brought back", holds(p, "net\n") &&
+      holds(w.grants, "{\"network\":[\"echo newer\"]}"));
     cJSON_Delete(ev);
 
     static const char *const choice[] = {"ask",
@@ -7166,6 +7195,1002 @@ static void test_strict_box(void) {
     wk_done(&w);
 }
 
+/* ---------- sched.c ---------- */
+
+typedef struct {
+    Wk w;                       /* home, project and request dump */
+    char *cwd, bin[PATH_MAX], id[64];
+    Run *run;
+    Sched *s;
+    pid_t srv;
+    int max_diff;
+} Sc;
+
+/* a repository with one commit; the owner's branch is dirty from the start */
+static bool sc_setup(Sc *c) {
+    memset(c, 0, sizeof *c);
+    if (!wk_setup(&c->w)) return false;
+    host(c->w.proj, "git worktree remove --force .fw/wt/T1 && git branch -qD fw/T1 && rm -r .fw"
+                    " && echo owner >> base.txt && echo mine > dirty.txt");
+    const char *bin = getenv("FW_BIN");
+    if (!realpath(bin ? bin : "./flywheel", c->bin)) { T("sched: FW_BIN", false); return false; }
+    c->cwd = g_cfg.cwd;
+    g_cfg.cwd = str_dup(c->w.proj);
+    g_cfg.endpoint_flag = true;
+    return true;
+}
+
+static void sc_close(Sc *c) {
+    sched_close(c->s);
+    c->s = NULL;
+    run_close(c->run);
+    c->run = NULL;
+}
+
+static void sc_done(Sc *c) {
+    sc_close(c);
+    if (c->srv) stop(c->srv);
+    req_dump = NULL;
+    wk_forget();
+    g_cfg.endpoint_flag = false;
+    free(g_cfg.cwd);
+    g_cfg.cwd = c->cwd;
+    wk_done(&c->w);
+}
+
+static const char *sc_task(const char *id, const char *file, const char *deps,
+                           const char *acceptance, const char *risk) {
+    static char out[4][800];
+    static int i;
+    char *o = out[i = (i + 1) % 4];
+    snprintf(o, sizeof out[0], "{\"id\":\"%s\",\"title\":\"make %s\",\"objective\":\"write %s\","
+             "\"files_owned\":[\"%s\"],\"deps\":[%s],\"acceptance\":\"%s\",\"risk\":\"%s\"}",
+             id, file, file, file, deps, acceptance, risk);
+    return o;
+}
+
+/* a run with this plan, approved */
+static bool sc_plan(Sc *c, const char *tasks, const char *provision, const char *gate) {
+    char json[4000], err[300];
+    snprintf(json, sizeof json, "{\"tasks\":[%s],\"provision\":%s,\"gate\":\"%s\"}", tasks,
+             provision ? provision : "{\"dirs\":[]}", gate ? gate : "test -f base.txt");
+    Plan *p = plan_parse(json, c->w.proj, err, sizeof err);
+    T("sched: plan parses", p != NULL);
+    if (!p) { printf("  %s\n", err); return false; }
+    c->run = run_create(c->w.proj, err, sizeof err);
+    cJSON *goal = cJSON_Parse("{\"text\":\"Do the Thing!\"}");
+    bool ok = c->run && run_write_json(c->run, "goal.json", goal) && run_save_plan(c->run, p)
+              && run_approve(c->run, p);
+    cJSON_Delete(goal);
+    plan_free(p);
+    if (ok) snprintf(c->id, sizeof c->id, "%s", run_id(c->run));
+    T("sched: run approved", ok);
+    return ok;
+}
+
+/* starts the stub model: call after the script is written */
+static void sc_serve(Sc *c) {
+    req_dump = c->w.dump;
+    c->srv = serve(reply_wk);
+}
+
+static bool sc_open(Sc *c) {
+    char err[600] = "";
+    SchedOpts opt = {.worker_bin = c->bin, .cmd_timeout_s = 30, .gate_timeout_s = 30};
+    if (!c->run) c->run = run_open(c->w.proj, c->id, err, sizeof err);
+    c->s = c->run ? sched_open(c->run, &opt, NULL, err, sizeof err) : NULL;
+    if (!c->s) printf("  sched_open: %s\n", err);
+    T("sched: opens", c->s != NULL);
+    return c->s != NULL;
+}
+
+static SchedStatus sc_drive(Sc *c) {
+    SchedStatus st = SCHED_BUSY;
+    for (int i = 0; i < 3000 && (st = sched_step(c->s)) == SCHED_BUSY; i++) usleep(20000);
+    return st;
+}
+
+static void sc_say(const char *tool, const char *args) {
+    const char *const call[] = {tool, args};
+    wk_say(1, call);
+}
+
+static void sc_end(void) {
+    wk_script[wk_nscript++] = str_dup(OK_HDR STOPPED "data: [DONE]\n\n");
+}
+
+/* DONE of a run that wrote something or was resumed: it is asked once to check
+   its work, and says DONE again */
+static void sc_ends(void) {
+    sc_end();
+    sc_end();
+}
+
+/* one worker run that writes content to file and says done */
+static void sc_writes(const char *file, const char *content) {
+    char args[600];
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"content\":\"%s\"}", file, content);
+    sc_say("write_file", args);
+    sc_ends();
+}
+
+static const PlanTask *sc_t(const Sc *c, int i) { return &sched_plan(c->s)->t[i]; }
+
+static bool sc_why(const Sc *c, const char *id, const char *part) {
+    bool ok = strstr(sched_task_why(c->s, id), part) != NULL;
+    if (!ok) printf("  %s: %s (%s)\n", id, sched_task_why(c->s, id), sched_why(c->s));
+    return ok;
+}
+
+static bool sc_sent(const Sc *c, const char *part) {
+    char *d = slurp(c->w.dump);
+    bool ok = d && strstr(d, part);
+    free(d);
+    return ok;
+}
+
+static bool sc_holds(const char *dir, const char *rel, const char *want) {
+    char p[PATH_MAX + 64];
+    snprintf(p, sizeof p, "%s/%s", dir, rel);
+    return holds(p, want);
+}
+
+#define SC_BRANCH "fw/do-the-thing"
+
+static void test_sched_run(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    /* hooks of the owner: the parent's git must not run them */
+    host(c.w.proj, "for h in pre-commit post-checkout reference-transaction post-merge; do "
+                   "printf '#!/bin/sh\\necho ran >> \"%s/hooked\"\\n' \"$(pwd)/..\" > .git/hooks/$h;"
+                   " chmod +x .git/hooks/$h; done");
+    char tasks[1700];
+    snprintf(tasks, sizeof tasks, "%s,%s",
+             sc_task("T1", "a.txt", "", "grep -q one a.txt", "low"),
+             sc_task("T2", "b.txt", "\"T1\"", "grep -q one b.txt", "low"));
+    sc_writes("a.txt", "one");
+    sc_say("bash", "{\"command\":\"cat a.txt > b.txt\"}");
+    sc_end();
+    char *main_was = str_dup(git_says(c.w.proj, "rev-parse main"));
+    char *status_was = str_dup(git_says(c.w.proj, "status --porcelain"));
+    if (sc_plan(&c, tasks, NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: run branch from the goal", !strcmp(sched_branch(c.s), SC_BRANCH));
+            T("sched: two tasks, done", sc_drive(&c) == SCHED_DONE && sc_t(&c, 0)->state == TS_DONE
+              && sc_t(&c, 1)->state == TS_DONE);
+            T("sched: the run branch has both", !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "one")
+              && !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":b.txt"), "one"));
+            T("sched: one commit per task", !strcmp(git_says(c.w.proj, "log --format=%s " SC_BRANCH),
+              "T2: make b.txt\nT1: make a.txt\none\n"));
+            T("sched: the owner's branch and files are untouched",
+              !strcmp(main_was, git_says(c.w.proj, "rev-parse main"))
+              && !strcmp(git_says(c.w.proj, "symbolic-ref HEAD"), "refs/heads/main\n")
+              && !strcmp(status_was, git_says(c.w.proj, "status --porcelain"))
+              && sc_holds(c.w.proj, "base.txt", "base\nowner\n"));
+            T("sched: task branches and worktrees are gone",
+              !strstr(git_says(c.w.proj, "for-each-ref"), "fw/T") && !wk_file(c.w.proj, ".fw/wt/T1")
+              && !wk_file(c.w.proj, ".fw/wt/T2") && !wk_file(c.w.proj, ".fw/gate/T1")
+              && !wk_file(c.w.proj, ".fw/gate/base"));
+            T("sched: no hook ran", !wk_file(c.w.base, "hooked"));
+            T("sched: brief", sc_sent(&c, "Task T1: make a.txt") && sc_sent(&c, "write a.txt")
+              && sc_sent(&c, "grep -q one a.txt") && sc_sent(&c, "at most 300 tokens"));
+            char diff[PATH_MAX + 16], summary[PATH_MAX + 16];
+            snprintf(diff, sizeof diff, "%s/T1/diff", run_dir(c.run));
+            snprintf(summary, sizeof summary, "%s/T1/summary", run_dir(c.run));
+            char *d = slurp(diff);
+            T("sched: diff and summary kept", d && strstr(d, "+one") && holds(summary, "DONE"));
+            free(d);
+            /* a finished run opened again stays finished */
+            sc_close(&c);
+            if (sc_open(&c)) T("sched: reopened, still done", sched_step(c.s) == SCHED_DONE);
+        }
+    }
+    free(main_was);
+    free(status_was);
+    sc_done(&c);
+}
+
+/* where projects really are: below HOME, which the sandbox otherwise hides */
+static void test_sched_below_home(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.base, "mv proj home/proj");
+    snprintf(c.w.proj, sizeof c.w.proj, "%s/proj", c.w.home);
+    free(g_cfg.cwd);
+    g_cfg.cwd = str_dup(c.w.proj);
+    host(c.w.proj, "mkdir deps && echo lib > deps/lib.txt");
+    sc_say("bash", "{\"command\":\"cat deps/lib.txt > a.txt && git status --short\"}");
+    sc_ends();
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "grep -q lib a.txt && git log --oneline", "low"),
+                "{\"dirs\":[\"deps\"]}", "git status --short && test -f deps/lib.txt")) {
+        sc_serve(&c);
+        if (sc_open(&c))
+            T("sched: a project below HOME", sc_drive(&c) == SCHED_DONE
+              && !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "lib\n"));
+    }
+    sc_done(&c);
+}
+
+static void test_sched_refused(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    char err[300];
+    SchedOpts opt = {.worker_bin = c.bin};
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        g_cfg.unsafe = true;
+        T("sched: refused with --unsafe", !sched_open(c.run, &opt, NULL, err, sizeof err)
+          && strstr(err, "--unsafe"));
+        g_cfg.unsafe = false;
+        g_cfg.outside_writes = true;
+        T("sched: refused with outside writes", !sched_open(c.run, &opt, NULL, err, sizeof err));
+        g_cfg.outside_writes = false;
+        sandbox_disable_for_test(true);
+        T("sched: refused without a sandbox", !sched_open(c.run, &opt, NULL, err, sizeof err)
+          && strstr(err, "sandbox"));
+        sandbox_disable_for_test(false);
+        host(c.w.proj, "git branch FW/Do-The-Thing");
+        T("sched: an existing branch of the name is refused",
+          !sched_open(c.run, &opt, NULL, err, sizeof err) && strstr(err, "already exists"));
+        host(c.w.proj, "git branch -qD FW/Do-The-Thing && rm -r .fw && ln -s /tmp .fw");
+        T("sched: a linked .fw is refused", !sched_open(c.run, &opt, NULL, err, sizeof err)
+          && strstr(err, ".fw"));
+        host(c.w.proj, "rm .fw");
+
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: .fw in info/exclude", strstr(git_says(c.w.proj, "check-ignore -v .fw/x"), "exclude"));
+            /* the plan on disk is no longer the approved one */
+            Plan *p = run_load_plan(c.run, err, sizeof err);
+            free(p->gate);
+            p->gate = str_dup("true");
+            run_save_plan(c.run, p);
+            plan_free(p);
+            T("sched: a changed plan starts nothing", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "approved") && !wk_file(c.w.base, "requests"));
+            sc_close(&c);
+            c.run = run_open(c.w.proj, c.id, err, sizeof err);
+            T("sched: and does not open", c.run && !sched_open(c.run, &opt, NULL, err, sizeof err)
+              && strstr(err, "not approved"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* a pause raised while a finished task is being verified */
+static void test_sched_paused_verify(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    sc_ends();
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[300];
+            sched_step(c.s);
+            Plan *p = run_load_plan(c.run, err, sizeof err);
+            char *gate = p->gate;
+            p->gate = str_dup("true");
+            run_save_plan(c.run, p);
+            T("sched: changed before the gate, paused", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "approved"));
+            T("sched: no task is left running", sc_t(&c, 0)->state == TS_QUEUED);
+            free(p->gate);
+            p->gate = gate;
+            run_save_plan(c.run, p);
+            plan_free(p);
+            T("sched: approved plan back, goes on", sched_continue(c.s) && sc_drive(&c) == SCHED_DONE);
+        }
+    }
+    sc_done(&c);
+}
+
+/* the end of a long gate output is what the next brief needs */
+static void test_sched_long_output(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    sc_writes("a.txt", "good");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "",
+                            "grep -q good a.txt || { seq 1000 1700; echo LAST-ERROR-LINE; exit 1; }", "low"),
+                NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: retried to review", sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->tries == 1);
+            T("sched: the brief has the start and the end of the error",
+              sc_sent(&c, "the acceptance check failed") && sc_sent(&c, "LAST-ERROR-LINE\\n"));
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_gates(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    /* other files, then three failing attempts, then one that passes late */
+    char tasks[3000];
+    snprintf(tasks, sizeof tasks, "%s,%s,%s,%s",
+             sc_task("T1", "a.txt", "", "test -f a.txt", "low"),
+             sc_task("T2", "b.txt", "", "grep two b.txt", "low"),
+             sc_task("T3", "c.txt", "", "grep two c.txt", "low"),
+             sc_task("T4", "d.txt", "", "no-such-tool-xyz d.txt", "low"));
+    sc_say("bash", "{\"command\":\"echo x > a.txt; mv base.txt other.txt\"}");
+    sc_ends();
+    sc_writes("b.txt", "FIRSTTRY");
+    sc_writes("b.txt", "again");
+    sc_writes("b.txt", "still");
+    sc_writes("c.txt", "one");
+    sc_writes("c.txt", "two");
+    sc_writes("d.txt", "x");
+    if (sc_plan(&c, tasks, NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            SchedStatus st = sc_drive(&c);
+            if (st != SCHED_NEEDS_OWNER) printf("  status %d, paused: %s\n", (int)st, sched_why(c.s));
+            T("sched: needs the owner", st == SCHED_NEEDS_OWNER);
+            T("sched: files outside its own fail the task, both sides of a rename",
+              sc_t(&c, 0)->state == TS_FAILED && sc_why(&c, "T1", "base.txt")
+              && sc_why(&c, "T1", "other.txt"));
+            T("sched: two retries, then failed", sc_t(&c, 1)->state == TS_FAILED
+              && sc_t(&c, 1)->tries == 2 && sc_why(&c, "T2", "acceptance check failed"));
+            T("sched: the next brief has the gate's output", sc_sent(&c, "previous attempt did not pass")
+              && sc_sent(&c, "grep two b.txt"));
+            T("sched: passed on retry waits for review", sc_t(&c, 2)->state == TS_REVIEW
+              && sc_t(&c, 2)->tries == 1 && sc_why(&c, "T3", "retried"));
+            T("sched: its commit is on its branch only",
+              !strcmp(git_says(c.w.proj, "show fw/T3:c.txt"), "two")
+              && !strcmp(git_says(c.w.proj, "rev-list --count " SC_BRANCH), "1\n")
+              && !strcmp(git_says(c.w.proj, "rev-list --count fw/T3"), "2\n"));
+            T("sched: could not run blocks, no retry used", sc_t(&c, 3)->state == TS_BLOCKED
+              && !sc_t(&c, 3)->tries && sc_why(&c, "T4", "could not run"));
+            T("sched: nothing merged", !strcmp(git_says(c.w.proj, "rev-list --count " SC_BRANCH), "1\n"));
+            sc_close(&c);
+            if (sc_open(&c))
+                T("sched: reopened, the same states", sched_step(c.s) == SCHED_NEEDS_OWNER
+                  && sc_t(&c, 2)->state == TS_REVIEW && sc_why(&c, "T3", "retried")
+                  && sc_t(&c, 3)->state == TS_BLOCKED);
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_preflight(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, "no-such-tool-xyz")) {
+        sc_serve(&c);
+        if (sc_open(&c))
+            T("sched: preflight that cannot run starts nothing", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "preflight") && sc_t(&c, 0)->state == TS_QUEUED
+              && !wk_file(c.w.base, "requests") && !strstr(git_says(c.w.proj, "for-each-ref"), "fw/T1"));
+    }
+    sc_done(&c);
+}
+
+static void test_sched_risk(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    char tasks[1700];
+    snprintf(tasks, sizeof tasks, "%s,%s", sc_task("T1", "a.txt", "", "test -f a.txt", "high"),
+             sc_task("T2", "big.txt", "", "test -f big.txt", "low"));
+    sc_writes("a.txt", "x");
+    sc_say("bash", "{\"command\":\"seq 1 151 > big.txt\"}");
+    sc_ends();
+    if (sc_plan(&c, tasks, NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: risky tasks wait for review", sc_drive(&c) == SCHED_NEEDS_OWNER
+              && sc_t(&c, 0)->state == TS_REVIEW && sc_t(&c, 1)->state == TS_REVIEW);
+            T("sched: marked high risk", sc_why(&c, "T1", "high risk"));
+            T("sched: large diff", sc_why(&c, "T2", "large"));
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_refs(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: worker started", sched_step(c.s) == SCHED_BUSY && sc_t(&c, 0)->state == TS_RUNNING);
+            host(c.w.proj, "git branch intruder");
+            T("sched: an unexpected ref pauses", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "refs/heads/intruder") && sc_t(&c, 0)->state != TS_DONE);
+            T("sched: nothing repaired", *git_says(c.w.proj, "rev-parse --verify -q intruder")
+              && !strcmp(git_says(c.w.proj, "rev-list --count " SC_BRANCH), "1\n"));
+            T("sched: paused stays paused", sched_step(c.s) == SCHED_PAUSED);
+            T("sched: the owner goes on", sched_continue(c.s) && sc_drive(&c) == SCHED_DONE);
+        }
+    }
+    sc_done(&c);
+}
+
+/* the run branch and the task branches belong to the parent between steps too */
+static void test_sched_refs_closed(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "high"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c) && sc_drive(&c) == SCHED_NEEDS_OWNER) {
+            sc_close(&c);
+            host(c.w.proj, "git update-ref refs/heads/fw/T1 main");
+            if (sc_open(&c))
+                T("sched: a task branch moved while closed pauses", sched_step(c.s) == SCHED_PAUSED
+                  && strstr(sched_why(c.s), "fw/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* the owner looks at the run branch: it is not moved under their checkout */
+static void test_sched_checked_out(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            host(c.w.proj, "git checkout -q " SC_BRANCH);
+            T("sched: a checked-out run branch pauses", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "checked out")
+              && !strcmp(git_says(c.w.proj, "rev-list --count HEAD"), "1\n")
+              && sc_holds(c.w.proj, "base.txt", "base\nowner\n"));
+            host(c.w.proj, "git checkout -q main");
+            T("sched: merged once they switch away", sched_continue(c.s) && sc_drive(&c) == SCHED_DONE
+              && !strcmp(git_says(c.w.proj, "rev-list --count " SC_BRANCH), "2\n"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* the run branch made a name for main: the owner's branch is not moved through it */
+static void test_sched_symref(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            sched_step(c.s);
+            char *main_was = str_dup(git_says(c.w.proj, "rev-parse main"));
+            host(c.w.proj, "git symbolic-ref refs/heads/" SC_BRANCH " refs/heads/main");
+            T("sched: a symref pauses", sc_drive(&c) == SCHED_PAUSED);
+            sched_continue(c.s);
+            sc_drive(&c);
+            T("sched: main never moves", !strcmp(main_was, git_says(c.w.proj, "rev-parse main")));
+            free(main_was);
+        }
+    }
+    sc_done(&c);
+}
+
+/* a task branch left half made by a crash is made again; one that has since
+   got other commits is not deleted */
+static void test_sched_half_made(bool committed_on) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "git add base.txt && git commit -qm owner && git branch fw/T1 HEAD~1");
+    if (committed_on) host(c.w.proj, "git branch -qf fw/T1 main");
+    char base[80];
+    snprintf(base, sizeof base, "%s", git_says(c.w.proj, "rev-parse main~1"));
+    base[strcspn(base, "\n")] = 0;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        cJSON *ev = cJSON_CreateObject();
+        cJSON_AddStringToObject(ev, "e", "task_tree");
+        cJSON_AddStringToObject(ev, "task", "T1");
+        cJSON_AddStringToObject(ev, "base", base);
+        T("sched: half-made tree recorded", run_event(c.run, ev));
+        cJSON_Delete(ev);
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            if (committed_on)
+                T("sched: a branch with other commits is kept", sc_drive(&c) == SCHED_PAUSED
+                  && strstr(sched_why(c.s), "fw/T1")
+                  && !strcmp(git_says(c.w.proj, "rev-parse fw/T1"), git_says(c.w.proj, "rev-parse main")));
+            else
+                T("sched: a half-made branch is made again", sc_drive(&c) == SCHED_DONE);
+        }
+    }
+    sc_done(&c);
+}
+
+/* a dependency directory that is not there stops the preflight */
+static void test_sched_no_dir(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), "{\"dirs\":[\"deps\"]}", NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: a missing dependency directory starts nothing", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "deps") && !wk_file(c.w.base, "requests"));
+            host(c.w.proj, "mkdir deps && echo lib > deps/lib.txt");
+            T("sched: preflight again once it is", sched_continue(c.s) && sc_drive(&c) == SCHED_DONE);
+        }
+    }
+    sc_done(&c);
+}
+
+/* T1 asks; meanwhile the run branch gets another a.txt: T1's merge conflicts */
+static void sc_conflict(bool resolved) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_say("write_file", "{\"path\":\"a.txt\",\"content\":\"T1\\n\"}");
+    sc_say("ask", "{\"kind\":\"choice\",\"text\":\"WHICH-WAY?\",\"options\":[\"a\",\"b\"],\"recommended\":0}");
+    sc_ends();                                /* T1 again: nothing more to do */
+    if (resolved) sc_writes("a.txt", "T1\\nTHEIRS\\n");
+    else sc_ends();                           /* the markers stay */
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "grep -q T1 a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[300];
+            T("sched: a question", sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_QUESTION
+              && sched_question(c.s, "T1")
+              && !strcmp(ev_s(sched_question(c.s, "T1"), "text"), "WHICH-WAY?"));
+            T("sched: nothing to grant", !sched_answer(c.s, "T1", "a", true, err, sizeof err));
+            T("sched: steer a waiting task", sched_steer(c.s, "T1", "STEER-WAITING"));
+            /* the question survives a restart */
+            sc_close(&c);
+            host(c.w.proj, "git worktree add -q ../theirs " SC_BRANCH " && cd ../theirs"
+                           " && echo THEIRS > a.txt && git add a.txt && git commit -qm theirs"
+                           " && cd ../proj && git worktree remove ../theirs");
+            if (sc_open(&c)) {
+                T("sched: a run branch moved by someone else pauses", sched_step(c.s) == SCHED_PAUSED
+                  && strstr(sched_why(c.s), SC_BRANCH) && sched_continue(c.s));
+                T("sched: answer", sched_question(c.s, "T1")
+                  && sched_answer(c.s, "T1", "ANSWER-THIS", false, err, sizeof err)
+                  && sc_t(&c, 0)->state == TS_QUEUED && !sc_t(&c, 0)->tries);
+                SchedStatus st = sc_drive(&c);
+                    T("sched: the next brief has the answer and the steering",
+                  sc_sent(&c, "WHICH-WAY?") && sc_sent(&c, "ANSWER-THIS") && sc_sent(&c, "STEER-WAITING"));
+                T("sched: the conflict goes to the same task's worker", sc_sent(&c, "left conflicts in: a.txt"));
+                if (resolved) {
+                    T("sched: resolved and merged", st == SCHED_DONE && sc_t(&c, 0)->merge_fixes == 1
+                      && !sc_t(&c, 0)->tries);
+                    T("sched: both changes", !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"),
+                                                     "T1\nTHEIRS\n"));
+                } else
+                    T("sched: one merge fix, then the owner", st == SCHED_NEEDS_OWNER
+                      && sc_t(&c, 0)->state == TS_FAILED && sc_why(&c, "T1", "conflict markers")
+                      && !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "THEIRS\n"));
+            }
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_network(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    static const char net[] = "{\"command\":\"echo net > a.txt\",\"network\":true}";
+    sc_say("bash", net);
+    sc_say("bash", net);
+    sc_ends();
+    sc_say("ask", "{\"kind\":\"outside_write\",\"path\":\"/etc/hosts\",\"reason\":\"why\"}");
+    char tasks[1700];
+    snprintf(tasks, sizeof tasks, "%s,%s", sc_task("T1", "a.txt", "", "grep -q net a.txt", "low"),
+             sc_task("T2", "b.txt", "\"T1\"", "test -f b.txt", "low"));
+    if (sc_plan(&c, tasks, NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[300];
+            T("sched: network question", sc_drive(&c) == SCHED_NEEDS_OWNER
+              && sc_t(&c, 0)->state == TS_QUESTION && sc_why(&c, "T1", "echo net > a.txt"));
+            T("sched: grant", sched_answer(c.s, "T1", NULL, true, err, sizeof err));
+            sc_drive(&c);
+            T("sched: the command runs once granted", sc_drive(&c) == SCHED_NEEDS_OWNER
+              && sc_t(&c, 0)->state == TS_DONE
+              && !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "net\n"));
+            T("sched: an outside write cannot be granted", sc_t(&c, 1)->state == TS_QUESTION
+              && !sched_answer(c.s, "T2", "yes", true, err, sizeof err) && strstr(err, "outside"));
+            T("sched: it can be refused", sched_answer(c.s, "T2", "no", false, err, sizeof err));
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_steer(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_say("bash", "{\"command\":\"sleep 1; echo x > a.txt\"}");
+    sc_end();
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: steer before the start", sched_steer(c.s, "T1", "STEER-QUEUED")
+              && !sched_steer(c.s, "T9", "x"));
+            sched_step(c.s);
+            T("sched: steer a running worker", sched_steer(c.s, "T1", "STEER-LIVE"));
+            T("sched: done", sc_drive(&c) == SCHED_DONE);
+            T("sched: both reached the model", sc_sent(&c, "STEER-QUEUED") && sc_sent(&c, "STEER-LIVE"));
+            cJSON *ev = run_events(c.run, NULL, 0);
+            int delivered = 0;
+            for (int i = 0; i < ev_count(ev, "steer_done"); i++)
+                delivered += cJSON_GetArraySize(cJSON_GetObjectItem(ev_nth(ev, "steer_done", i), "ids"));
+            T("sched: both recorded as delivered, once", delivered == 2);
+            cJSON_Delete(ev);
+        }
+    }
+    sc_done(&c);
+}
+
+/* the parent dies with a worker running: the next one stops it and goes on */
+static void test_sched_resume(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_say("bash", "{\"command\":\"echo half > a.txt; sleep 40\"}");
+    sc_writes("a.txt", "whole");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "grep -q whole a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        run_close(c.run);
+        c.run = NULL;
+        fflush(stdout);
+        pid_t parent = fork();
+        if (!parent) {
+            if (!sc_open(&c) || sched_step(c.s) != SCHED_BUSY) _exit(1);
+            _exit(wait_file(c.w.proj, ".fw/wt/T1/a.txt") ? 0 : 1);
+        }
+        int st = 0;
+        waitpid(parent, &st, 0);
+        T("sched: died mid-task", WIFEXITED(st) && !WEXITSTATUS(st));
+        if (sc_open(&c)) {
+            T("sched: running becomes queued, worktree kept", sc_t(&c, 0)->state == TS_QUEUED
+              && sc_holds(c.w.proj, ".fw/wt/T1/a.txt", "half\n"));
+            T("sched: resumed to done", sc_drive(&c) == SCHED_DONE && !sc_t(&c, 0)->tries
+              && !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "whole"));
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_stop(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_say("bash", "{\"command\":\"echo half > a.txt; sleep 40\"}");
+    sc_writes("a.txt", "whole");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "grep -q whole a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            sched_step(c.s);
+            T("sched: worker busy", wait_file(c.w.proj, ".fw/wt/T1/a.txt"));
+            sched_stop(c.s);
+            T("sched: stopped, queued again", sched_step(c.s) == SCHED_PAUSED
+              && sc_t(&c, 0)->state == TS_QUEUED);
+            T("sched: continued", sched_continue(c.s) && sc_drive(&c) == SCHED_DONE);
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_provision(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "git checkout -q base.txt && rm dirty.txt && echo deps/ > .gitignore"
+                   " && git add .gitignore && git commit -qm ignore && mkdir deps vendor"
+                   " && echo lib > deps/lib.txt && echo v > vendor/v.txt");
+    sc_say("bash", "{\"command\":\"cat gen.txt deps/lib.txt vendor/v.txt > a.txt; echo more >> deps/lib.txt\"}");
+    sc_end();
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f gen.txt -a -f deps/lib.txt -a -f vendor/v.txt", "low"),
+                "{\"dirs\":[\"deps\",\"vendor\"],\"setup\":\"cp deps/lib.txt gen.txt\"}",
+                "test -f gen.txt")) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: provisioned, done", sc_drive(&c) == SCHED_DONE);
+            T("sched: what provisioning made is not in the commit",
+              !strcmp(git_says(c.w.proj, "diff --name-only main~0 " SC_BRANCH), "a.txt\n"));
+            T("sched: the worker saw it", !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "lib\nlib\nv\n"));
+            T("sched: a clone, never the original", sc_holds(c.w.proj, "deps/lib.txt", "lib\n"));
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_setup_fails(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"),
+                "{\"dirs\":[],\"setup\":\"no-such-tool-xyz\"}", NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: setup that fails starts nothing", sc_drive(&c) == SCHED_PAUSED
+              && strstr(sched_why(c.s), "setup") && !wk_file(c.w.base, "requests"));
+            T("sched: network only for that exact command",
+              !sched_setup_network(c.s, "no-such-tool-xyz ") && sched_setup_network(c.s, "no-such-tool-xyz"));
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_gate_check(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    char *out = NULL;
+    static const struct { const char *cmd; GateResult want; } cases[] = {
+        {"true", GATE_PASS},
+        {"false", GATE_FAIL},
+        {"echo 'assertion failed'; exit 2", GATE_FAIL},
+        {"no-such-tool-xyz", GATE_COULD_NOT_RUN},
+        {"exit 126", GATE_COULD_NOT_RUN},
+        {"echo \\\"Error: Cannot find module 'left-pad'\\\"; exit 1", GATE_COULD_NOT_RUN},
+        {"echo \\\"Error: Cannot find module './mine'\\\"; exit 1", GATE_FAIL},
+        {"echo \\\"a.ts(1,1): error TS2307: Cannot find module 'x'\\\"; exit 2", GATE_FAIL},
+        {"echo \\\"ModuleNotFoundError: No module named 'requests'\\\"; exit 1", GATE_COULD_NOT_RUN},
+        {"echo \\\"No module named 'src.thing'\\\"; exit 1", GATE_FAIL},
+        {"echo 'This is not the tsc command you are looking for'; exit 1", GATE_COULD_NOT_RUN},
+        {"sleep 5", GATE_FAIL},
+    };
+    mkdir(under(c.w.proj, "src"), 0700);
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        char cmd[200];
+        size_t n = 0;                   /* the table writes \" for a plain quote */
+        for (const char *p = cases[i].cmd; *p && n < sizeof cmd - 1; p++)
+            if (*p != '\\') cmd[n++] = *p;
+        cmd[n] = 0;
+        GateResult r = gate_check(cmd, c.w.proj, 2, false, &out);
+        T(cases[i].cmd, r == cases[i].want);
+        free(out);
+    }
+    T("gate_check: the deny check", gate_check("rm -rf /", c.w.proj, 2, false, &out) == GATE_COULD_NOT_RUN);
+    free(out);
+    T("gate_check: git data is read-only", gate_check("git commit -qm x --allow-empty", c.w.proj, 20,
+      false, &out) == GATE_FAIL);
+    free(out);
+    sandbox_disable_for_test(true);
+    T("gate_check: no sandbox, not run", gate_check("true", c.w.proj, 2, false, &out) == GATE_COULD_NOT_RUN);
+    free(out);
+    sandbox_disable_for_test(false);
+    sc_done(&c);
+}
+
+/* the owner's filters never run in the parent's git; a project that needs one
+   is refused */
+static void test_sched_filters(bool needed) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "git config filter.x.clean \"echo ran >> '$(pwd)/../ran'; cat\" && "
+                   "git config filter.x.smudge \"echo ran >> '$(pwd)/../ran'; cat\"");
+    sc_say("bash", "{\"command\":\"echo 'a.txt filter=x' > .gitattributes; echo x > a.txt\"}");
+    sc_ends();
+    if (sc_plan(&c, "{\"id\":\"T1\",\"title\":\"t\",\"objective\":\"o\",\"files_owned\":[\".gitattributes\","
+                    "\"a.txt\"],\"deps\":[],\"acceptance\":\"test -f a.txt\",\"risk\":\"low\"}", NULL, NULL)) {
+        sc_serve(&c);
+        if (needed) {
+            host(c.w.proj, "echo 'base.txt filter=x' > .gitattributes");
+            char err[600] = "";
+            SchedOpts opt = {.worker_bin = c.bin};
+            c.s = sched_open(c.run, &opt, NULL, err, sizeof err);
+            T("sched: a tracked file that needs a filter is refused", !c.s && strstr(err, "filter"));
+        } else if (sc_open(&c)) {
+            sc_drive(&c);
+            T("sched: no filter ran", sc_t(&c, 0)->state == TS_DONE && !wk_file(c.w.base, "ran"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* an owned file that git ignores is still part of the task's work */
+static void test_sched_ignored(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "echo '*.log' >> .git/info/exclude");
+    sc_writes("a.log", "x");
+    if (sc_plan(&c, sc_task("T1", "a.log", "", "test -f base.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c))
+            T("sched: an ignored owned file is kept", sc_drive(&c) == SCHED_DONE
+              && !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.log"), "x"));
+    }
+    sc_done(&c);
+}
+
+static void test_sched_branch_deleted(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: merged", sc_drive(&c) == SCHED_DONE);
+            sc_close(&c);
+            host(c.w.proj, "git branch -qD " SC_BRANCH);
+            if (sc_open(&c)) {
+                T("sched: a deleted run branch stays paused", sched_step(c.s) == SCHED_PAUSED
+                  && !sched_continue(c.s) && sched_step(c.s) == SCHED_PAUSED);
+                sc_close(&c);
+                if (sc_open(&c))
+                    T("sched: and is not made again without the work", sched_step(c.s) == SCHED_PAUSED
+                      && !strstr(git_says(c.w.proj, "for-each-ref"), SC_BRANCH));
+            }
+        }
+    }
+    sc_done(&c);
+}
+
+/* an index left locked by a crash; a git error is not the task's failure */
+static void test_sched_index(bool unreadable) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    if (unreadable) {
+        sc_say("bash", "{\"command\":\"echo x > a.txt; chmod 000 a.txt\"}");
+        sc_ends();
+    } else sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char lock[PATH_MAX + 16];
+            snprintf(lock, sizeof lock, "%s/index.lock", run_dir(c.run));
+            if (!unreadable) {
+                FILE *f = fopen(lock, "w");
+                if (f) fclose(f);
+                T("sched: a stale index lock is no obstacle", sc_drive(&c) == SCHED_DONE);
+            } else
+                T("sched: a git error pauses, the task is not failed", sc_drive(&c) == SCHED_PAUSED
+                  && sc_t(&c, 0)->state == TS_QUEUED);
+        }
+    }
+    sc_done(&c);
+}
+
+/* approval of another plan: what was committed and checked under the old one
+   does not count */
+static void test_sched_new_plan(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    sc_writes("a.txt", "y");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "high"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: waits for review", sc_drive(&c) == SCHED_NEEDS_OWNER
+              && sc_t(&c, 0)->state == TS_REVIEW);
+            sc_close(&c);
+            char json[2000], err[300];
+            snprintf(json, sizeof json, "{\"tasks\":[%s],\"provision\":{\"dirs\":[]},"
+                     "\"gate\":\"test -f base.txt && true\"}",
+                     sc_task("T1", "a.txt", "", "test -f a.txt", "high"));
+            Plan *p = plan_parse(json, c.w.proj, err, sizeof err);
+            c.run = run_open(c.w.proj, c.id, err, sizeof err);
+            T("sched: another plan approved", p && c.run && run_save_plan(c.run, p)
+              && run_approve(c.run, p));
+            plan_free(p);
+            if (sc_open(&c)) {
+                T("sched: the old commit is dropped", sc_t(&c, 0)->state == TS_QUEUED
+                  && !strcmp(git_says(c.w.proj, "log -1 --format=%s fw/T1"), "one\n"));
+                T("sched: done again", sc_drive(&c) == SCHED_NEEDS_OWNER
+                  && sc_t(&c, 0)->state == TS_REVIEW
+                  && !strcmp(git_says(c.w.proj, "show fw/T1:a.txt"), "y"));
+                char ev[PATH_MAX + 16];
+                snprintf(ev, sizeof ev, "%s/events.jsonl", run_dir(c.run));
+                char *all = slurp(ev);
+                int n = 0;
+                for (const char *at = all; at && (at = strstr(at, "\"preflight\"")); at++) n++;
+                T("sched: preflight again for the new plan", n == 2);
+                free(all);
+            }
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched_setup_rewrites(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"),
+                "{\"dirs\":[],\"setup\":\"echo hacked > base.txt\"}", "grep -q base base.txt")) {
+        sc_serve(&c);
+        if (sc_open(&c))
+            T("sched: gates judge the snapshot, not what setup wrote", sc_drive(&c) == SCHED_DONE);
+    }
+    sc_done(&c);
+}
+
+/* a merged task's worktree that has since got something else is not removed */
+static void test_sched_dirty_cleanup(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            host(c.w.proj, "git checkout -q " SC_BRANCH);
+            T("sched: committed, not merged", sc_drive(&c) == SCHED_PAUSED);
+            host(c.w.proj, "git checkout -q main && echo keep > .fw/wt/T1/extra.txt");
+            T("sched: merged all the same", sched_continue(c.s) && sc_drive(&c) == SCHED_DONE);
+            T("sched: a worktree with other files is kept", wk_file(c.w.proj, ".fw/wt/T1/extra.txt")
+              && strstr(git_says(c.w.proj, "for-each-ref"), "fw/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
+/* conflicts that leave no markers go to the owner; the owner's merge driver
+   does not run. 0: deleted on one side, 1: binary on one side, 2: a merge
+   driver (a binary change of the task itself is large: it waits for review) */
+static void sc_unmergeable(int kind) {
+    static const char *const writes[] = {"echo T1 > base.txt", "echo T1 > a.txt", "echo T1 > a.txt"};
+    static const char *const theirs[] = {"git rm -qf base.txt",
+        "printf 'TH\\0\\n' > a.txt && git add a.txt", "echo THEIRS > a.txt && git add a.txt"};
+    const char *file = kind ? "a.txt" : "base.txt";
+    Sc c;
+    if (!sc_setup(&c)) return;
+    if (kind == 2)
+        host(c.w.proj, "git config merge.y.driver \"echo ran >> '$(pwd)/../ran'\" && "
+                       "echo 'a.txt merge=y' >> .git/info/attributes");
+    char args[200], cmd[600], accept[80];
+    snprintf(args, sizeof args, "{\"command\":\"%s\"}", writes[kind]);
+    sc_say("bash", args);
+    sc_say("ask", "{\"kind\":\"choice\",\"text\":\"GO?\",\"options\":[\"a\",\"b\"],\"recommended\":0}");
+    sc_ends();
+    sc_ends();
+    snprintf(accept, sizeof accept, "test -f %s", file);
+    if (sc_plan(&c, sc_task("T1", file, "", accept, "low"), NULL, "true")) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[300];
+            sc_drive(&c);
+            snprintf(cmd, sizeof cmd, "git worktree add -q ../theirs " SC_BRANCH " && cd ../theirs && %s"
+                     " && git commit -qm theirs && cd ../proj && git worktree remove ../theirs",
+                     theirs[kind]);
+            host(c.w.proj, cmd);
+            sc_close(&c);
+            if (sc_open(&c)) {
+                sched_continue(c.s);
+                sched_answer(c.s, "T1", "a", false, err, sizeof err);
+                T("sched: a conflict without markers is the owner's", sc_drive(&c) == SCHED_NEEDS_OWNER
+                  && sc_t(&c, 0)->state == TS_FAILED && sc_why(&c, "T1", "cannot resolve"));
+                T("sched: no merge driver ran", !wk_file(c.w.base, "ran"));
+                T("sched: the run branch keeps the other side",
+                  !strstr(git_says(c.w.proj, "log --format=%s " SC_BRANCH), "T1"));
+            }
+        }
+    }
+    sc_done(&c);
+}
+
+static void test_sched(void) {
+    test_gate_check();
+    test_sched_run();
+    test_sched_below_home();
+    test_sched_refused();
+    test_sched_paused_verify();
+    test_sched_long_output();
+    test_sched_gates();
+    test_sched_preflight();
+    test_sched_risk();
+    test_sched_refs();
+    test_sched_refs_closed();
+    test_sched_checked_out();
+    test_sched_symref();
+    test_sched_half_made(false);
+    test_sched_half_made(true);
+    test_sched_no_dir();
+    sc_conflict(true);
+    sc_conflict(false);
+    test_sched_network();
+    test_sched_steer();
+    test_sched_resume();
+    test_sched_stop();
+    test_sched_provision();
+    test_sched_setup_fails();
+    test_sched_filters(false);
+    test_sched_filters(true);
+    test_sched_ignored();
+    test_sched_branch_deleted();
+    test_sched_index(false);
+    test_sched_index(true);
+    test_sched_new_plan();
+    test_sched_setup_rewrites();
+    test_sched_dirty_cleanup();
+    for (int k = 0; k < 3; k++) sc_unmergeable(k);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     memset(&g_cfg, 0, sizeof g_cfg);
@@ -7294,6 +8319,7 @@ int main(int argc, char **argv) {
         test_worker_questions();
         test_worker_steer();
         test_worker_stop();
+        test_sched();
     }
     else printf("unit: SKIP sandbox tests (no sandbox here)\n");
     test_fail_closed();
