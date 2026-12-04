@@ -122,7 +122,25 @@ static char *bash_out(const char *cmd, bool net, bool interactive, time_t wall0,
 #define ASK_SKIP "error: not executed: the run is waiting for the owner's answer"
 #define NOT_EXECUTED INT_MIN   /* a tool_end status of null */
 
+/* a wait before a request is sent again; ends early on abort */
+static void wait_s(int secs) {
+    for (int i = 0; i < secs * 10 && !g_abort; i++) {
+        if (fw_tick_hook) fw_tick_hook();
+        struct timespec step = {.tv_nsec = 100000000};
+        nanosleep(&step, NULL);
+    }
+}
+
 /* ---------- worker events (worker.c) ---------- */
+
+static void worker_engine_wait(const ChatResp *r, int seconds) {
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddNumberToObject(e, "status", r->status);
+    cJSON_AddNumberToObject(e, "seconds", seconds);
+    cJSON_AddBoolToObject(e, "down", http_unreachable);
+    cJSON_AddBoolToObject(e, "loading", r->status == 503 && strstr(r->error, "oading model"));
+    worker_event("engine_wait", e);
+}
 
 static void worker_turn_start(int turn) {
     cJSON *e = cJSON_CreateObject();
@@ -210,22 +228,34 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
            restart) must not kill a benchmark run — retry with backoff.
            user aborts and malformed-response errors stay fatal. */
         ChatResp *r = NULL;
-        for (int attempt = 0; attempt < 4; attempt++) {
+        int busy_s = 0;   /* waited for a server that said when to come back */
+        bool was_busy = false;   /* the last wait was for one */
+        for (int attempt = 0; attempt < 4;) {
             /* a request may not outlive the wall clock */
             long left = g_cfg.wall ? g_cfg.wall - (long)(time(NULL) - wall0) : 0;
             g_cfg.req_timeout = g_cfg.wall ? (left > 1 ? (int)left : 1) : 0;
             r = chat(msgs, &scb);
             if (!r || !r->error) break;
-            if (!chat_error_transient(r->error) || attempt == 3 || wall_over(wall0)) break;
+            if (!chat_error_transient(r->error) || wall_over(wall0)) break;
+            /* a full server is not a failing one: waiting it out is no attempt */
+            bool busy = r->status == 503 && r->retry_after >= 0;
+            int wait = !busy ? 2 << attempt : r->retry_after > 0 ? r->retry_after : 1;
+            bool no_attempt = busy && busy_s + wait <= AGENT_BUSY_MAX_S;
+            if (!no_attempt && attempt == 3) break;
             if (ui->emit_text) {
                 char nb[160];
-                snprintf(nb, sizeof nb, "\n[transport: %.60s — retry %d/3]\n", r->error, attempt + 1);
+                if (no_attempt)
+                    snprintf(nb, sizeof nb, "\n[server busy: again in %ds]\n", wait);
+                else snprintf(nb, sizeof nb, "\n[transport: %.60s — retry %d/3]\n", r->error, attempt + 1);
                 ui->emit_text(nb, ui->ud);
             }
+            if (g_cfg.worker) worker_engine_wait(r, wait);
+            was_busy = busy;
+            if (no_attempt) busy_s += wait;
+            else attempt++;
             chat_resp_free(r);
             r = NULL;
-            struct timespec ts = {.tv_sec = wall_clamp(2 << attempt, wall0), .tv_nsec = 0};
-            nanosleep(&ts, NULL);
+            wait_s(wall_clamp(wait, wall0));
             if (g_abort || wall_over(wall0)) break;
         }
         g_cfg.req_timeout = 0;
@@ -234,6 +264,12 @@ const char *agent_run(Msgs *msgs, Ui *ui, char *sum, size_t sumcap) {
             static char ferr[224];
             snprintf(ferr, sizeof ferr, "error:%.200s", r && r->error ? r->error : "null");
             finish = !g_abort && wall_over(wall0) ? "wall" : ferr;
+            if (g_abort && !r) finish = "aborted";   /* while waiting to send again */
+            /* for a worker the wall ending a wait for a full server is the
+               engine's doing, not the task's: no retry used */
+            if (g_cfg.worker && !g_abort && was_busy && wall_over(wall0)
+                && (!r || !r->status || r->status == 503))
+                finish = "error:http: status 503 (server busy until the time limit)";
             /* a refused request with images in it: drop the rejected one so the
                next request does not fail the same way; the user is told */
             char note[320];

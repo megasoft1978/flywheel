@@ -161,11 +161,14 @@ static int feed(size_t (*cb)(char *, size_t, size_t, void *), void *ud,
    transport error, truncated framing or abort, -2 when the response was
    rejected for a limit or bad framing (header line/count, Content-Length):
    response rejected, do not retry.
-   status_out receives the HTTP status code. */
+   status_out receives the HTTP status code, after_out (may be NULL) the
+   seconds of a Retry-After header, -1 if there is none. */
 static int mini_request(const char *method, const char *url, const char *payload,
                         int streaming, size_t (*cb)(char *, size_t, size_t, void *),
-                        void *ud, int timeout_s, int *status_out, char *errbuf, size_t errcap) {
+                        void *ud, int timeout_s, int *status_out, int *after_out,
+                        char *errbuf, size_t errcap) {
     char host[256], path[1024];
+    if (after_out) *after_out = -1;
     int port;
     if (parse_url(url, host, sizeof host, &port, path, sizeof path) < 0) {
         snprintf(errbuf, errcap, "bad url");
@@ -239,6 +242,8 @@ static int mini_request(const char *method, const char *url, const char *payload
             if (sscanf(line.buf, "HTTP/%*s %u", &u) == 1) status = (int)u;
         } else if (!strncasecmp(line.buf, "Transfer-Encoding:", 18) && strstr(line.buf, "chunked")) {
             chunked = 1;
+        } else if (after_out && !strncasecmp(line.buf, "Retry-After:", 12)) {
+            *after_out = http_retry_after(line.buf + 12);
         } else if (!strncasecmp(line.buf, "Content-Length:", 15)) {
             char *end = line.buf + 15;
             errno = 0;
@@ -336,8 +341,9 @@ done:
 
 int fw_mini_post_stream(const char *url, const char *payload, int streaming,
                         size_t (*cb)(char *, size_t, size_t, void *), void *ud,
-                        int timeout_s, int *status, char *errbuf, size_t errcap) {
-    return mini_request("POST", url, payload, streaming, cb, ud, timeout_s, status, errbuf, errcap);
+                        int timeout_s, int *status, int *retry_after, char *errbuf, size_t errcap) {
+    return mini_request("POST", url, payload, streaming, cb, ud, timeout_s, status, retry_after,
+                        errbuf, errcap);
 }
 
 typedef struct {
@@ -357,7 +363,7 @@ char *fw_mini_get(const char *url) {
     GetAcc a = {{0}, NULL};
     char err[128] = "";
     int status = 0;
-    int rc = mini_request("GET", url, NULL, 0, get_cb, &a, 8, &status, err, sizeof err);
+    int rc = mini_request("GET", url, NULL, 0, get_cb, &a, 8, &status, NULL, err, sizeof err);
     http_unreachable = rc != 0 && !strcmp(err, "connect failed");
     if (a.fatal) fprintf(stderr, "http get: %s (limit %zu bytes)\n", a.fatal, (size_t)FW_MAX_GET);
     if (rc != 0 || a.fatal || status < 200 || status >= 300) { free(a.body.buf); return NULL; }

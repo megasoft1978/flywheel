@@ -3,12 +3,13 @@
 #ifdef FW_MINI_HTTP
 int fw_mini_post_stream(const char *url, const char *payload, int streaming,
                         size_t (*cb)(char *, size_t, size_t, void *), void *ud,
-                        int timeout_s, int *status, char *errbuf, size_t errcap);
+                        int timeout_s, int *status, int *retry_after, char *errbuf, size_t errcap);
 char *fw_mini_get(const char *url);
 #else
 #include <curl/curl.h>
 #endif
 #include <fcntl.h>
+#include <strings.h>
 #include <sys/select.h>
 #include <termios.h>
 
@@ -320,7 +321,88 @@ static ChatResp *chat_failed(const char *why) {
     r->error = str_dup(why);
     r->finish = str_dup("stop");
     if (!r->error || !r->finish) { chat_resp_free(r); return NULL; }
+    r->retry_after = -1;
     return r;
+}
+
+/* ---------- Retry-After ---------- */
+
+static int retry_clamp(long long s) {
+    return s < 0 ? 0 : s > HTTP_RETRY_AFTER_MAX ? HTTP_RETRY_AFTER_MAX : (int)s;
+}
+
+/* seconds since 1970 of a UTC date; month from 1 */
+static long long utc_seconds(int y, int mon, int day, int h, int min, int sec) {
+    y -= mon <= 2;
+    int era = y / 400, yoe = y - era * 400;
+    int doy = (153 * (mon + (mon > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    long long days = era * 146097LL + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    return days * 86400 + h * 3600 + min * 60 + sec;
+}
+
+int http_retry_after(const char *v) {
+    while (*v == ' ' || *v == '\t') v++;
+    if (*v >= '0' && *v <= '9') {
+        long long s = 0;
+        while (*v >= '0' && *v <= '9')
+            if ((s = s * 10 + (*v++ - '0')) > HTTP_RETRY_AFTER_MAX) s = HTTP_RETRY_AFTER_MAX + 1;
+        return v[strspn(v, " \t\r\n")] ? -1 : retry_clamp(s);
+    }
+    /* the one date form servers may still send: Sun, 06 Nov 1994 08:49:37 GMT */
+    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    char mon[4] = "", zone[4] = "";
+    int day, year, h, min, sec;
+    if (sscanf(v, "%*3[A-Za-z], %2d %3[A-Za-z] %4d %2d:%2d:%2d %3s", &day, mon, &year, &h, &min,
+               &sec, zone) != 7 || strcmp(zone, "GMT")) return -1;
+    const char *m = strlen(mon) == 3 ? strstr(months, mon) : NULL;
+    if (!m || (m - months) % 3 || year < 1970 || day < 1 || day > 31 || h < 0 || h > 23
+        || min < 0 || min > 59 || sec < 0 || sec > 60) return -1;
+    return retry_clamp(utc_seconds(year, (int)(m - months) / 3 + 1, day, h, min, sec)
+                       - (long long)time(NULL));
+}
+
+#ifndef FW_MINI_HTTP
+/* the Retry-After of the last response; *ud: int, -1 if it had none */
+static size_t on_header(char *ptr, size_t sz, size_t nm, void *ud) {
+    int *after = ud;
+    size_t n = sz * nm;
+    if (n >= 5 && !strncasecmp(ptr, "HTTP/", 5)) *after = -1;
+    else if (n >= 12 && !strncasecmp(ptr, "Retry-After:", 12)) {
+        char v[64];
+        size_t len = n - 12;
+        if (len < sizeof v) {
+            memcpy(v, ptr + 12, len);
+            v[len] = 0;
+            *after = http_retry_after(v);
+        }
+    }
+    return n;
+}
+#endif
+
+/* the server that said when to come back, and when */
+static char busy_url[512];
+static double busy_until;
+
+static double mono_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* no request to url before it said, at most limit_s seconds (0: all of it).
+   The seconds waited; -1: aborted */
+static int wait_busy(const char *url, int limit_s) {
+    double from = mono_s(), end = busy_until;
+    if (strcmp(busy_url, url)) return 0;
+    if (limit_s > 0 && end > from + limit_s) end = from + limit_s;
+    while (mono_s() < end) {
+        if (fw_tick_hook) fw_tick_hook();
+        if (g_abort) return -1;
+        struct timespec step = {.tv_nsec = 50000000};
+        nanosleep(&step, NULL);
+    }
+    return (int)(mono_s() - from);
 }
 
 bool http_offer_network;   /* set by the TUI: only it can ask the user */
@@ -513,6 +595,12 @@ ChatResp *chat_ask(Msgs *msgs, StreamCb *cb, const ChatAsk *ask) {
     cJSON_Delete(body);
     if (!payload) return chat_failed("out of memory");
 
+    int waited = wait_busy(url, g_cfg.req_timeout);
+    if (waited < 0) { free(payload); return chat_failed("aborted"); }
+    int timeout_s = g_cfg.req_timeout > 0 ? g_cfg.req_timeout - waited : 3600;
+    if (timeout_s < 1) timeout_s = 1;
+    int after = -1;
+
     Acc a = {0};
     a.cb = cb;
     a.limit = FW_MAX_RESPONSE;
@@ -535,7 +623,9 @@ ChatResp *chat_ask(Msgs *msgs, StreamCb *cb, const ChatAsk *ask) {
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, on_data);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &a);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, g_cfg.req_timeout > 0 ? (long)g_cfg.req_timeout : 3600L);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, (long)timeout_s);
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, on_header);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &after);
     curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, on_progress);
     curl_easy_setopt(h, CURLOPT_XFERINFODATA, NULL);
     curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
@@ -546,9 +636,8 @@ ChatResp *chat_ask(Msgs *msgs, StreamCb *cb, const ChatAsk *ask) {
 #ifdef FW_MINI_HTTP
     char merr[256] = "";
     int status = 0;
-    int mrc = fw_mini_post_stream(url, payload, cb && cb->stream, on_data, &a,
-                                  g_cfg.req_timeout > 0 ? g_cfg.req_timeout : 3600,
-                                  &status, merr, sizeof merr);
+    int mrc = fw_mini_post_stream(url, payload, cb && cb->stream, on_data, &a, timeout_s,
+                                  &status, &after, merr, sizeof merr);
 #else
     CURLcode rc = curl_easy_perform(h);
     long status = 0;
@@ -567,9 +656,15 @@ ChatResp *chat_ask(Msgs *msgs, StreamCb *cb, const ChatAsk *ask) {
 #else
     bool broken = rc != CURLE_OK;
 #endif
+    if ((int)status == 503 && after >= 0) {
+        snprintf(busy_url, sizeof busy_url, "%s", url);
+        busy_until = mono_s() + after;
+    } else if (status && !strcmp(busy_url, url)) *busy_url = 0;
     ChatResp *r = calloc(1, sizeof *r);
     if (!r) goto out;             /* the caller treats NULL as a failed request */
     r->secs = secs;
+    r->status = (int)status;
+    r->retry_after = after;
     if (a.began)
         r->gen_secs = (t1.tv_sec - a.first.tv_sec) + (t1.tv_nsec - a.first.tv_nsec) / 1e9;
     const char *why = NULL;

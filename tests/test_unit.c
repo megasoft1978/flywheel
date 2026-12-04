@@ -491,12 +491,17 @@ static int nreq;   /* request number inside the server process */
 static const char *req_dump;   /* if set, the server appends every request there */
 /* if set, the answer to GET /v1/models, which then does not count as a request */
 static const char *models_reply;
+static const char *cur_req;   /* the request reply() answers */
+static int serve_port;        /* if set, serve() listens there */
 
 /* serve reply(n) to the n-th request until killed */
 static pid_t serve(const char *(*reply)(int)) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET};
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((uint16_t)serve_port);
+    int again = 1;
+    if (serve_port) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &again, sizeof again);
     socklen_t al = sizeof a;
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 8) ||
         getsockname(s, (struct sockaddr *)&a, &al)) return -1;
@@ -522,6 +527,7 @@ static pid_t serve(const char *(*reply)(int)) {
         }
         FILE *dump = req_dump ? fopen(req_dump, "a") : NULL;
         if (dump) { fwrite(req, 1, len, dump); fclose(dump); }
+        cur_req = req;
         const char *r = models_reply && !strncmp(req, "GET /v1/models ", 15) ? models_reply
                                                                             : reply(nreq++);
         if (write(c, r, strlen(r)) < 0) _exit(1);
@@ -1574,6 +1580,95 @@ static const char *wall_run(Msgs *m, Ui *ui, int ncalls, const char *const *call
     return fin;
 }
 
+/* ---------- Retry-After ---------- */
+
+static int busy_replies;   /* the first of them get busy_reply */
+static const char *busy_reply;
+static const char *reply_busy_then_ok(int n) {
+    return n < busy_replies ? busy_reply : OK_HDR STOPPED "data: [DONE]\n\n";
+}
+static int busy_ticks;
+static void abort_after_ticks(void) { if (++busy_ticks > 5) g_abort = 1; }
+
+static double mono_secs(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+#define BUSY(after) "HTTP/1.1 503 Unavailable\r\nretry-after: " after \
+                    "\r\nContent-Length: 4\r\n\r\nbusy"
+
+static void test_retry_after(void) {
+    T("retry-after: seconds", http_retry_after("5") == 5 && http_retry_after(" 7 \r\n") == 7
+      && http_retry_after("0") == 0);
+    T("retry-after: bounded", http_retry_after("999999999999999999999") == HTTP_RETRY_AFTER_MAX
+      && http_retry_after("61") == HTTP_RETRY_AFTER_MAX);
+    T("retry-after: junk", http_retry_after("-1") == -1 && http_retry_after("soon") == -1
+      && http_retry_after("5s") == -1 && http_retry_after("") == -1
+      && http_retry_after("Sun, 06 Nov 1994 08:49:37 PST") == -1
+      && http_retry_after("Sun, 06 Xxx 1994 08:49:37 GMT") == -1);
+    char date[64];
+    time_t later = time(NULL) + 30;
+    strftime(date, sizeof date, "%a, %d %b %Y %H:%M:%S GMT", gmtime(&later));
+    int in = http_retry_after(date);
+    T("retry-after: a date", in >= 28 && in <= 30
+      && http_retry_after("Sun, 06 Nov 1994 08:49:37 GMT") == 0);
+
+    Msgs m;
+    msgs_init(&m);
+    msgs_push(&m, "user", "hi");
+    StreamCb cb = {.stream = true};
+    busy_replies = 1;
+    busy_reply = BUSY("1");
+    pid_t p = serve(reply_busy_then_ok);
+    ChatResp *r = chat(&m, &cb);
+    T("503: status and Retry-After", r && r->error && r->status == 503 && r->retry_after == 1);
+    chat_resp_free(r);
+    double t0 = mono_secs();
+    r = chat(&m, &cb);
+    T("503: the next request waits as told", r && !r->error && r->status == 200
+      && r->retry_after == -1 && mono_secs() - t0 >= 0.9);
+    chat_resp_free(r);
+    t0 = mono_secs();
+    r = chat(&m, &cb);
+    T("503: and the one after does not", r && !r->error && mono_secs() - t0 < 0.8);
+    chat_resp_free(r);
+    stop(p);
+
+    busy_reply = BUSY("60");
+    p = serve(reply_busy_then_ok);
+    chat_resp_free(chat(&m, &cb));
+    void (*hook)(void) = fw_tick_hook;
+    fw_tick_hook = abort_after_ticks;
+    busy_ticks = 0;
+    t0 = mono_secs();
+    r = chat(&m, &cb);
+    T("503: the wait can be aborted", r && r->error && !strcmp(r->error, "aborted")
+      && mono_secs() - t0 < 3);
+    chat_resp_free(r);
+    fw_tick_hook = hook;
+    g_abort = 0;
+    stop(p);
+    msgs_free(&m);
+
+    /* more busy replies than a request has attempts */
+    busy_replies = 5;
+    busy_reply = BUSY("1");
+    p = serve(reply_busy_then_ok);
+    new_task(&m);
+    Ui u = {.interactive = true};
+    int turns = g_cfg.maxturns;
+    g_cfg.maxturns = 5;
+    const char *fin = agent_run(&m, &u, NULL, 0);
+    g_cfg.maxturns = turns;
+    bool through = !strcmp(fin, "done") && has_msg(&m, "assistant", "DONE");
+    T("503 with Retry-After uses none of the attempts", through);
+    if (!through) printf("  finish: %s\n", fin);
+    stop(p);
+    msgs_free(&m);
+}
+
 static void test_wall_limit(void) {
     char dir[] = "/tmp/fwwallXXXXXX";
     if (!mkdtemp(dir)) { T("mkdtemp", false); return; }
@@ -1666,13 +1761,13 @@ static void test_wall_limit(void) {
 #ifdef FW_MINI_HTTP
 int fw_mini_post_stream(const char *url, const char *payload, int streaming,
                         size_t (*cb)(char *, size_t, size_t, void *), void *ud,
-                        int timeout_s, int *status, char *errbuf, size_t errcap);
+                        int timeout_s, int *status, int *retry_after, char *errbuf, size_t errcap);
 static void test_connect_timeout(void) {
     char err[128] = "";
     int status = 0;
     time_t t0 = time(NULL);
     /* private address nothing answers on (or no route: fails at once) */
-    int rc = fw_mini_post_stream("http://10.255.255.1:9/v1", "{}", 0, NULL, NULL, 1, &status, err, sizeof err);
+    int rc = fw_mini_post_stream("http://10.255.255.1:9/v1", "{}", 0, NULL, NULL, 1, &status, NULL, err, sizeof err);
     T("connect honours its timeout", rc != 0 && time(NULL) - t0 <= 4);
 }
 #endif
@@ -7274,11 +7369,36 @@ static void sc_serve(Sc *c) {
     c->srv = serve(reply_wk);
 }
 
+/* the engine states the scheduler told */
+static SchedEngine seen[256];
+static int nseen;
+static void keep_engine(const SchedEngine *e, void *ud) {
+    (void)ud;
+    if (nseen < 256) seen[nseen++] = *e;
+}
+static const SchedEngine *saw(EngineState state, const char *why) {
+    for (int i = 0; i < nseen; i++)
+        if (seen[i].state == state && (!why || strstr(seen[i].why, why))) return &seen[i];
+    return NULL;
+}
+static bool engine_is(EngineState state, int lanes, int busy, const char *why) {
+    const SchedEngine *e = nseen ? &seen[nseen - 1] : NULL;
+    bool ok = e && e->state == state && e->lanes == lanes && e->busy == busy
+              && (!why || strstr(e->why, why));
+    if (!ok && e) printf("  engine: %d lanes %d busy %d (%s)\n", e->state, e->lanes, e->busy, e->why);
+    return ok;
+}
+
+static int sc_wall;   /* -W of the workers */
+
 static bool sc_open(Sc *c) {
     char err[600] = "";
-    SchedOpts opt = {.worker_bin = c->bin, .cmd_timeout_s = 30, .gate_timeout_s = 30};
+    SchedOpts opt = {.worker_bin = c->bin, .cmd_timeout_s = 30, .gate_timeout_s = 30,
+                     .engine_retry_s = 1, .wall_s = sc_wall};
+    SchedUi ui = {.on_engine = keep_engine};
+    nseen = 0;
     if (!c->run) c->run = run_open(c->w.proj, c->id, err, sizeof err);
-    c->s = c->run ? sched_open(c->run, &opt, NULL, err, sizeof err) : NULL;
+    c->s = c->run ? sched_open(c->run, &opt, &ui, err, sizeof err) : NULL;
     if (!c->s) printf("  sched_open: %s\n", err);
     T("sched: opens", c->s != NULL);
     return c->s != NULL;
@@ -8154,7 +8274,407 @@ static void sc_unmergeable(int kind) {
     sc_done(&c);
 }
 
+/* the owner granted setup the network: it runs on the trusted base only, never
+   on what a worker wrote; the gates still judge the snapshot */
+static void test_sched_setup_net_trusted(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    /* in a gate checkout it also leaves files where the snapshot has its own */
+    host(c.w.proj, "printf '%s\\n' 'echo trusted >> ran.txt' "
+                   "'case $PWD in */.fw/gate/*) echo setup > a.txt; mkdir d.txt; echo setup > d.txt/in;; esac' "
+                   "> setup.sh && git add setup.sh && git commit -qm setup");
+    static const char *const calls[] = {
+        "write_file", "{\"path\":\"setup.sh\",\"content\":\"echo worker >> ran.txt\\n\"}",
+        "write_file", "{\"path\":\"a.txt\",\"content\":\"snap\"}",
+        "write_file", "{\"path\":\"d.txt\",\"content\":\"snap\"}"};
+    wk_say(3, calls);
+    sc_ends();
+    const char *task = "{\"id\":\"T1\",\"title\":\"t\",\"objective\":\"o\","
+        "\"files_owned\":[\"setup.sh\",\"a.txt\",\"d.txt\"],\"deps\":[],"
+        "\"acceptance\":\"grep -qx trusted ran.txt && ! grep -q worker ran.txt && grep -q worker setup.sh"
+        " && grep -qx snap a.txt && grep -qx snap d.txt\",\"risk\":\"low\"}";
+    if (sc_plan(&c, task, "{\"dirs\":[],\"setup\":\"sh setup.sh\"}", "test -f base.txt")) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            T("sched: network granted to setup", sched_setup_network(c.s, "sh setup.sh"));
+            bool passed = sc_drive(&c) == SCHED_NEEDS_OWNER && sc_t(&c, 0)->state == TS_REVIEW;
+            T("sched: networked setup never runs what a worker wrote", passed);
+            if (!passed) printf("  T1: %s (%s)\n", sched_task_why(c.s, "T1"), sched_why(c.s));
+        }
+    }
+    sc_done(&c);
+}
+
+/* ---------- lanes and the engine ---------- */
+
+/* a stub that answers by what is asked, whoever asks first: the worker of task
+   T<n> runs par_cmd[n - 1], then says it is done */
+static const char *par_cmd[3];
+static const char *par_status, *par_props;   /* replies; NULL: not there */
+static const char *par_props_then;           /* /props once a chat request came */
+static const char *par_first;                /* the answer to the first requests */
+static int par_nfirst;
+static const char *reply_par(int n) {
+    (void)n;
+    static const char no[] = "HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n";
+    if (!strncmp(cur_req, "GET /status ", 12)) return par_status ? par_status : no;
+    if (!strncmp(cur_req, "GET /props ", 11)) return par_props ? par_props : no;
+    if (!strncmp(cur_req, "GET ", 4)) return no;
+    if (par_props_then) par_props = par_props_then;
+    if (par_nfirst > 0) {
+        par_nfirst--;
+        return par_first;
+    }
+    for (int i = 0; i < 3 && !strstr(cur_req, "\"role\":\"tool\""); i++) {
+        char mark[16];
+        snprintf(mark, sizeof mark, "Task T%d:", i + 1);
+        if (!par_cmd[i] || !strstr(cur_req, mark)) continue;
+        char args[600];
+        snprintf(args, sizeof args, "{\"command\":\"%s\"}", par_cmd[i]);
+        const char *const call[] = {"bash", args};
+        return tool_reply("tool_calls", 1, call);
+    }
+    return OK_HDR STOPPED "data: [DONE]\n\n";
+}
+
+#define JSON_200 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+
+/* a repository, a role table with this many lanes, an approved plan, the stub */
+static bool sc_par(Sc *c, int lanes, const char *tasks, const char *planner_model,
+                   const char *worker_model) {
+    if (!sc_setup(c)) return false;
+    RoleTable t;
+    roles_init(&t);
+    t.lanes = lanes;
+    if (planner_model) t.r[ROLE_PLANNER].model = str_dup(planner_model);
+    if (worker_model) t.r[ROLE_WORKER].model = str_dup(worker_model);
+    char err[600] = "";
+    bool ok = roles_save(&t, c->w.proj, err, sizeof err);
+    roles_free(&t);
+    T("sched: lanes set", ok);
+    if (!ok || !sc_plan(c, tasks, NULL, NULL)) return false;
+    req_dump = c->w.dump;
+    c->srv = serve(reply_par);
+    return true;
+}
+
+static void sc_par_done(Sc *c) {
+    sc_done(c);
+    memset(par_cmd, 0, sizeof par_cmd);
+    par_status = par_props = par_props_then = par_first = NULL;
+    par_nfirst = 0;
+}
+
+static bool sc_states(const Sc *c, TaskState a, TaskState b, TaskState d) {
+    bool ok = sc_t(c, 0)->state == a && sc_t(c, 1)->state == b && sc_t(c, 2)->state == d;
+    if (!ok) printf("  states %d %d %d (%s)\n", sc_t(c, 0)->state, sc_t(c, 1)->state,
+                    sc_t(c, 2)->state, sched_why(c->s));
+    return ok;
+}
+
+static const char *three_tasks(const char *deps2, const char *deps3, const char *check3) {
+    static char tasks[2600];
+    snprintf(tasks, sizeof tasks, "%s,%s,%s", sc_task("T1", "a.txt", "", "grep -q a a.txt", "low"),
+             sc_task("T2", "b.txt", deps2, "grep -q b b.txt", "low"),
+             sc_task("T3", "c.txt", deps3, check3, "low"));
+    return tasks;
+}
+
+static void test_sched_lanes(void) {
+    Sc c;
+    par_cmd[0] = "echo a > a.txt";
+    par_cmd[1] = "sleep 2; echo b > b.txt";
+    par_cmd[2] = "cat a.txt b.txt > c.txt";
+    /* T3 passes only on the merged state of both */
+    if (sc_par(&c, 3, three_tasks("", "\"T1\",\"T2\"",
+                                  "grep -q a c.txt && grep -q b c.txt && test -f a.txt"),
+               NULL, NULL) && sc_open(&c)) {
+        sched_step(c.s);
+        T("sched: two lanes at work", sc_states(&c, TS_RUNNING, TS_RUNNING, TS_QUEUED)
+          && sc_t(&c, 0)->slot == 1 && sc_t(&c, 1)->slot == 2);
+        T("sched: why the third lane is idle",
+          engine_is(ENGINE_LANE_IDLE, 3, 2, "T3 waits on T1"));
+        T("sched: side by side to the end", sc_drive(&c) == SCHED_DONE);
+        T("sched: all merged", !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":c.txt"), "a\nb\n"));
+    }
+    sc_par_done(&c);
+}
+
+static void test_sched_lane_cap(void) {
+    static const struct { const char *status, *props; int lanes; const char *name; } cases[] = {
+        {NULL, JSON_200 "{\"total_slots\":1}", 1, "sched: lanes capped by /props"},
+        {JSON_200 "{\"memory_plan\":{\"budget\":{\"concurrent_requests\":2}}}", NULL, 2,
+         "sched: lanes capped by /status"}};
+    for (int k = 0; k < 2; k++) {
+        Sc c;
+        for (int i = 0; i < 3; i++) par_cmd[i] = "sleep 30";
+        par_status = cases[k].status;
+        par_props = cases[k].props;
+        if (sc_par(&c, 3, three_tasks("", "", "true"), NULL, NULL) && sc_open(&c)) {
+            sched_step(c.s);
+            T(cases[k].name, sc_states(&c, TS_RUNNING, k ? TS_RUNNING : TS_QUEUED, TS_QUEUED)
+              && engine_is(ENGINE_ALL_BUSY, cases[k].lanes, cases[k].lanes, NULL));
+        }
+        sc_par_done(&c);
+    }
+}
+
+static void test_sched_planner_lane(void) {
+    Sc c;
+    for (int i = 0; i < 3; i++) par_cmd[i] = "sleep 30";
+    if (sc_par(&c, 2, three_tasks("", "", "true"), NULL, NULL) && sc_open(&c)) {
+        sched_role(c.s, ROLE_PLANNER, SCHED_ROLE_BEGIN);
+        sched_step(c.s);
+        T("sched: the planner has a lane", sc_states(&c, TS_RUNNING, TS_QUEUED, TS_QUEUED)
+          && engine_is(ENGINE_ALL_BUSY, 2, 2, NULL));
+        sched_role(c.s, ROLE_PLANNER, SCHED_ROLE_END);
+        T("sched: and gives it back", engine_is(ENGINE_LANE_IDLE, 2, 1, "T2 starts next"));
+        sched_step(c.s);
+        T("sched: to the next task", sc_states(&c, TS_RUNNING, TS_RUNNING, TS_QUEUED));
+        sched_stop(c.s);
+        T("sched: paused lanes say so", engine_is(ENGINE_LANE_IDLE, 2, 0, "paused: stopped"));
+    }
+    sc_par_done(&c);
+}
+
+static void test_sched_lane_refs(void) {
+    Sc c;
+    par_cmd[0] = "sleep 1; echo a > a.txt";
+    par_cmd[1] = par_cmd[2] = "sleep 30";
+    if (sc_par(&c, 2, three_tasks("", "", "true"), NULL, NULL) && sc_open(&c)) {
+        sched_step(c.s);
+        host(c.w.proj, "git branch intruder");
+        T("sched: a ref moved while two work pauses", sc_drive(&c) == SCHED_PAUSED
+          && strstr(sched_why(c.s), "intruder") && sc_states(&c, TS_PAUSED, TS_QUEUED, TS_QUEUED));
+    }
+    sc_par_done(&c);
+}
+
+static const char *one_task(void) {
+    return sc_task("T1", "a.txt", "", "grep -q a a.txt", "low");
+}
+
+static void test_sched_engine_busy(void) {
+    static const char loading[] = "HTTP/1.1 503 Unavailable\r\nRetry-After: 1\r\n\r\n"
+                                  "{\"error\":{\"message\":\"Loading model\"}}";
+    for (int k = 0; k < 2; k++) {
+        Sc c;
+        par_cmd[0] = "echo a > a.txt";
+        par_first = k ? loading : BUSY("1");
+        par_nfirst = 2;
+        if (sc_par(&c, 2, one_task(), NULL, NULL) && sc_open(&c)) {
+            T(k ? "sched: loading, then done" : "sched: a 503 uses no retry",
+              sc_drive(&c) == SCHED_DONE && sc_t(&c, 0)->tries == 0);
+            const SchedEngine *e = saw(ENGINE_SWAPPING, NULL);
+            if (k) T("sched: swapping model told", e && e->role == ROLE_WORKER && e->secs >= 0);
+            else T("sched: a full engine told", !e && !saw(ENGINE_DOWN, NULL)
+                   && saw(ENGINE_LANE_IDLE, "the engine is full: next try in"));
+        }
+        sc_par_done(&c);
+    }
+}
+
+static void test_sched_engine_swap(void) {
+    Sc c;
+    par_cmd[0] = "sleep 30";
+    if (sc_par(&c, 1, one_task(), "planner-model", "worker-model") && sc_open(&c)) {
+        sched_step(c.s);
+        T("sched: another model than the planner's: a swap", nseen
+          && seen[nseen - 1].state == ENGINE_SWAPPING && seen[nseen - 1].role == ROLE_WORKER);
+        SchedStatus st = SCHED_BUSY;
+        for (int i = 0; i < 500 && st == SCHED_BUSY && seen[nseen - 1].state == ENGINE_SWAPPING; i++) {
+            usleep(20000);
+            st = sched_step(c.s);
+        }
+        T("sched: over with the first token", seen[nseen - 1].state == ENGINE_ALL_BUSY);
+    }
+    sc_par_done(&c);
+}
+
+static void test_sched_engine_down(void) {
+    Sc c;
+    par_cmd[0] = "echo a > a.txt";
+    if (sc_par(&c, 1, one_task(), NULL, NULL)) {
+        const char *colon = strrchr(g_cfg.endpoint, ':');
+        int port = colon ? atoi(colon + 1) : 0;
+        stop(c.srv);
+        c.srv = 0;
+        if (port && sc_open(&c)) {
+            /* until the worker gave up and the engine was asked again */
+            SchedStatus st = SCHED_BUSY;
+            int longest = 0;
+            for (int i = 0; i < 2000 && st == SCHED_BUSY && longest < 2; i++) {
+                st = sched_step(c.s);
+                if (nseen && seen[nseen - 1].state == ENGINE_DOWN && !seen[nseen - 1].busy
+                    && seen[nseen - 1].secs > longest) longest = seen[nseen - 1].secs;
+                usleep(20000);
+            }
+            T("sched: an engine that is down does not pause the run", st == SCHED_BUSY
+              && sc_t(&c, 0)->state == TS_QUEUED && !*sched_why(c.s));
+            T("sched: retry countdown, longer each time", longest == 2);
+            serve_port = port;
+            c.srv = serve(reply_par);
+            serve_port = 0;
+            T("sched: goes on when it is back", sc_drive(&c) == SCHED_DONE
+              && sc_t(&c, 0)->tries == 0 && seen[nseen - 1].state != ENGINE_DOWN);
+        }
+    }
+    sc_par_done(&c);
+}
+
+static void test_sched_engine_refuses(void) {
+    Sc c;
+    par_first = "HTTP/1.1 400 Bad\r\nContent-Length: 2\r\n\r\nno";
+    par_nfirst = 1;
+    if (sc_par(&c, 1, one_task(), NULL, NULL) && sc_open(&c))
+        T("sched: a request the engine refuses pauses", sc_drive(&c) == SCHED_PAUSED
+          && strstr(sched_why(c.s), "status 400") && sc_t(&c, 0)->state == TS_QUEUED
+          && sc_t(&c, 0)->tries == 0);
+    sc_par_done(&c);
+}
+
+static void test_sched_stop_busy(void) {
+    Sc c;
+    par_first = BUSY("60");
+    par_nfirst = 100;
+    if (sc_par(&c, 2, one_task(), NULL, NULL) && sc_open(&c)) {
+        for (int i = 0; i < 500 && !saw(ENGINE_LANE_IDLE, "the engine is full"); i++) {
+            sched_step(c.s);
+            usleep(20000);
+        }
+        double t0 = mono_secs();
+        sched_stop(c.s);
+        T("sched: stop ends a Retry-After wait", saw(ENGINE_LANE_IDLE, "the engine is full")
+          && mono_secs() - t0 < 10 && sc_t(&c, 0)->state == TS_QUEUED);
+    }
+    sc_par_done(&c);
+}
+
+/* networked setup sees the commit the plan started at, nothing a task made:
+   not in the next task's worktree, its gates or a later preflight */
+static void test_sched_setup_net_start(void) {
+    Sc c;
+    char tasks[1700];
+    snprintf(tasks, sizeof tasks, "%s,%s",
+             sc_task("T1", "dep.txt", "", "grep -q dep dep.txt", "low"),
+             sc_task("T2", "b.txt", "\"T1\"", "grep -q dep b.txt", "low"));
+    static const char setup[] = "if ls dep* >/dev/null 2>&1; then exit 1; fi";
+    char provision[200];
+    snprintf(provision, sizeof provision, "{\"dirs\":[],\"setup\":\"%s\"}", setup);
+    for (int again = 0; again < 2; again++) {
+        if (!sc_setup(&c)) return;
+        par_cmd[0] = "echo dep > dep.txt";
+        par_cmd[1] = "cat dep.txt > b.txt";
+        if (sc_plan(&c, tasks, provision, NULL)) {
+            req_dump = c.w.dump;
+            c.srv = serve(reply_par);
+            if (sc_open(&c) && sched_setup_network(c.s, setup)) {
+                SchedStatus st = SCHED_BUSY;
+                for (int i = 0; i < 1500 && st == SCHED_BUSY && sc_t(&c, 0)->state != TS_DONE; i++) {
+                    st = sched_step(c.s);
+                    usleep(20000);
+                }
+                if (again) {   /* the run goes on in another life: preflight again */
+                    sched_stop(c.s);
+                    sc_close(&c);
+                    if (sc_open(&c)) sched_continue(c.s);
+                }
+                bool done = c.s && sc_drive(&c) == SCHED_DONE;
+                T(again ? "sched: networked preflight after a merge runs setup at the start"
+                        : "sched: networked worktree setup runs at the start", done);
+                if (!done && c.s) printf("  %s / %s (%s)\n", sched_task_why(c.s, "T1"),
+                                         sched_task_why(c.s, "T2"), sched_why(c.s));
+                T("sched: the worktree then has the merged work",
+                  !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":b.txt"), "dep\n"));
+            }
+        }
+        sc_par_done(&c);
+    }
+}
+
+/* what a gate left in the caches never reaches a networked setup */
+static void test_sched_setup_net_cache(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    par_cmd[0] = "echo a > a.txt";
+    static const char setup[] = "test ! -f $XDG_CACHE_HOME/p";
+    if (sc_plan(&c, sc_task("T1", "a.txt", "",
+                            "mkdir -p $XDG_CACHE_HOME && touch $XDG_CACHE_HOME/p", "low"),
+                "{\"dirs\":[],\"setup\":\"test ! -f $XDG_CACHE_HOME/p\"}", NULL)) {
+        req_dump = c.w.dump;
+        c.srv = serve(reply_par);
+        if (sc_open(&c) && sched_setup_network(c.s, setup)) {
+            bool done = sc_drive(&c) == SCHED_DONE;
+            T("sched: networked setup gets caches no gate wrote", done);
+            if (!done) printf("  %s (%s)\n", sched_task_why(c.s, "T1"), sched_why(c.s));
+        }
+    }
+    sc_par_done(&c);
+}
+
+/* /props fails while the model loads: it is asked again once it generates */
+static void test_sched_lane_cap_late(void) {
+    Sc c;
+    par_cmd[0] = "echo a > a.txt";
+    par_cmd[1] = par_cmd[2] = "sleep 30";
+    par_props = "HTTP/1.1 503 Loading\r\nContent-Length: 0\r\n\r\n";
+    par_props_then = JSON_200 "{\"total_slots\":1}";
+    if (sc_par(&c, 3, three_tasks("\"T1\"", "\"T1\"", "true"), NULL, NULL) && sc_open(&c)) {
+        SchedStatus st = SCHED_BUSY;
+        for (int i = 0; i < 1500 && st == SCHED_BUSY && sc_t(&c, 1)->state != TS_RUNNING; i++) {
+            st = sched_step(c.s);
+            usleep(20000);
+        }
+        sched_step(c.s);
+        T("sched: a cap that could not be read is asked again",
+          sc_states(&c, TS_DONE, TS_RUNNING, TS_QUEUED)
+          && engine_is(ENGINE_ALL_BUSY, 1, 1, NULL));
+    }
+    sc_par_done(&c);
+}
+
+/* the wall ends while a full server is waited for: still no retry used */
+static void test_sched_busy_wall(void) {
+    Sc c;
+    par_first = BUSY("5");
+    par_nfirst = 1000;
+    sc_wall = 2;
+    if (sc_par(&c, 1, one_task(), NULL, NULL) && sc_open(&c)) {
+        SchedStatus st = SCHED_BUSY;
+        bool back = false;
+        for (int i = 0; i < 1000 && st == SCHED_BUSY && !back; i++) {
+            st = sched_step(c.s);
+            back = sc_t(&c, 0)->state != TS_RUNNING;
+            usleep(20000);
+        }
+        T("sched: the wall during a busy wait uses no retry", back
+          && sc_t(&c, 0)->tries == 0 && sc_t(&c, 0)->state == TS_QUEUED
+          && strstr(sched_task_why(c.s, "T1"), "status 503"));
+        if (back && sc_t(&c, 0)->tries) printf("  T1: %s\n", sched_task_why(c.s, "T1"));
+    }
+    sc_wall = 0;
+    sc_par_done(&c);
+}
+
+static void test_sched_review_findings(void) {
+    test_sched_setup_net_start();
+    test_sched_setup_net_cache();
+    test_sched_lane_cap_late();
+    test_sched_busy_wall();
+}
+
 static void test_sched(void) {
+    test_sched_review_findings();
+    test_sched_lanes();
+    test_sched_lane_cap();
+    test_sched_planner_lane();
+    test_sched_lane_refs();
+    test_sched_engine_busy();
+    test_sched_engine_swap();
+    test_sched_engine_down();
+    test_sched_engine_refuses();
+    test_sched_stop_busy();
+    test_sched_setup_net_trusted();
     test_gate_check();
     test_sched_run();
     test_sched_below_home();
@@ -8227,6 +8747,7 @@ int main(int argc, char **argv) {
     test_bounded_output();
     test_copy_file();
     test_http_errors();
+    test_retry_after();
     test_agent();
     test_autoallow_expansion();
     test_agent_strict();

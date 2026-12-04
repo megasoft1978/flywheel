@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <sys/clonefile.h>
@@ -49,6 +50,7 @@ typedef struct {
     Ids carried, live;          /* steering in the brief; by line of the steer file */
     char finish[256];
     cJSON *question;
+    double started;             /* of this worker, monotonic */
 } Lane;
 
 struct Sched {
@@ -62,7 +64,19 @@ struct Sched {
     char start_at[OID_MAX];
     Task t[PLAN_MAX_TASKS];
     Lane lane[LANES_MAX];
-    int lanes;                  /* in use: 1 */
+    int lanes;                  /* in use: the role table's, at most cap */
+    int setting, cap;           /* cap: the engine's, 0: none known */
+    bool cap_asked, cap_again;  /* again: asked once more since it generated */
+    char *endpoint[ROLE_COUNT], *model[ROLE_COUNT];   /* as used; NULL: unknown */
+    bool held[ROLE_COUNT];      /* a planner or reviewer request has a lane */
+    /* the workers' engine, as they saw it. Times are monotonic seconds */
+    double busy_until, down_until, failed_at, swap_since;
+    bool down, unreachable;
+    int fails;                  /* outages with no finished worker run between */
+    Role swap_role;
+    char served[256];           /* the model it last generated with */
+    SchedEngine engine;         /* as last told */
+    bool told;
     cJSON *refs;                /* name -> "oid symref", as they should be */
     Worker *workers;
     int nworkers;
@@ -82,6 +96,7 @@ struct Sched {
 
 static void pause_run(Sched *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void stop_lanes(Sched *s);
+static void engine_reset(Sched *s);
 
 /* ---------- small things ---------- */
 
@@ -109,6 +124,14 @@ static void set_str(char **to, const char *s) {
 }
 
 static void set_oid(char to[OID_MAX], const char *s) { snprintf(to, OID_MAX, "%s", s ? s : ""); }
+
+static double mono_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static int secs_up(double s) { return s <= 0 ? 0 : (int)s + (s > (int)s); }
 
 static bool join2(char *out, const char *a, const char *b) {
     return snprintf(out, PATH_MAX, "%s/%s", a, b) < PATH_MAX;
@@ -192,6 +215,7 @@ static void pause_run(Sched *s, const char *fmt, ...) {
     stop_lanes(s);
     for (int i = 0; i < s->plan->n; i++)
         if (s->plan->t[i].state == TS_RUNNING) set_state(s, i, TS_QUEUED, "stopped");
+    engine_reset(s);
 }
 
 static void steer_delivered(Sched *s, const int *ids, int n) {
@@ -689,7 +713,7 @@ static bool own_refs_ok(Sched *s, const cJSON *now) {
 /* before a task: records all refs as they are now. With another task running
    nothing is taken on trust: every ref must be as expected */
 static bool refs_record(Sched *s) {
-    for (int i = 0; i < s->lanes; i++)
+    for (int i = 0; i < LANES_MAX; i++)
         if (s->lane[i].task >= 0) {
             char why[400];
             if (refs_same(s, why, sizeof why)) return true;
@@ -996,6 +1020,10 @@ static const char *clone_dir(Sched *s, const char *dest, const char *rel) {
     return no;
 }
 
+/* the setup command may use the network: then it sees only the commit the plan
+   started at. Anything later holds a worker's writing nobody has reviewed */
+static bool net_setup(const Sched *s) { return s->plan->setup && s->setup_net; }
+
 /* a fresh checkout gets the approved directories and the setup command.
    false: could not, *why malloc'd. Pauses if the plan is not approved */
 static bool provision(Sched *s, const char *dest, char **why) {
@@ -1033,7 +1061,10 @@ static void remove_checkout(Sched *s, const char *path) {
     if (!lstat(path, &st)) GIT(s, s->root, NULL, "worktree", "remove", "--force", path);
 }
 
-/* cmd in a clean provisioned checkout of commit, removed after */
+/* cmd in a clean provisioned checkout of commit, removed after. With the
+   network granted to setup it is provisioned at the start commit and only then
+   moved to commit: what setup left untracked stays, except where commit has a
+   file. What the tasks added to its inputs is not installed */
 static GateResult gate_in_checkout(Sched *s, const char *name, const char *commit,
                                    const char *cmd, char **out) {
     char path[PATH_MAX];
@@ -1044,8 +1075,9 @@ static GateResult gate_in_checkout(Sched *s, const char *name, const char *commi
     }
     remove_checkout(s, path);   /* of an interrupted gate */
     struct stat st;
+    const char *first = net_setup(s) ? s->start_at : commit;
     if (!lstat(path, &st)
-        || GIT(s, s->root, NULL, "worktree", "add", "-q", "-f", "--detach", path, commit)) {
+        || GIT(s, s->root, NULL, "worktree", "add", "-q", "-f", "--detach", path, first)) {
         *out = str_dup("a clean checkout could not be made");
         return GATE_COULD_NOT_RUN;
     }
@@ -1058,7 +1090,7 @@ static GateResult gate_in_checkout(Sched *s, const char *name, const char *commi
     if (!named) *out = str_dup("a clean checkout could not be made");
     else if (provision(s, path, out) && approved(s)) {
         /* what is judged is the commit, not what setup wrote over its files */
-        if (s->plan->setup && GIT(s, path, NULL, gitdir, tree, "reset", "-q", "--hard", "HEAD"))
+        if (s->plan->setup && GIT(s, path, NULL, gitdir, tree, "reset", "-q", "--hard", commit))
             *out = str_dup("the checkout could not be restored after the setup command");
         else {
             status(s, cmd);
@@ -1480,6 +1512,149 @@ static void verify(Sched *s, int i) {
     else merge_task(s, i);
 }
 
+/* ---------- the engine ---------- */
+
+static void engine_reset(Sched *s) {
+    s->busy_until = s->down_until = s->failed_at = s->swap_since = 0;
+    s->down = s->unreachable = s->cap_asked = s->cap_again = false;
+    s->fails = 0;
+}
+
+static bool same_endpoint(const Sched *s, Role r) {
+    const char *a = s->endpoint[r], *b = s->endpoint[ROLE_WORKER];
+    return a && b && !strcmp(a, b);
+}
+
+/* a request of role r is about to go out: the engine swaps if it last
+   generated with another model */
+static void engine_asked(Sched *s, Role r) {
+    if (!s->model[r] || !*s->served || !same_endpoint(s, r) || s->swap_since
+        || !strncmp(s->model[r], s->served, sizeof s->served - 1)) return;
+    s->swap_since = mono_now();
+    s->swap_role = r;
+}
+
+/* tokens of role r are coming */
+static void engine_generates(Sched *s, Role r) {
+    if (!same_endpoint(s, r)) return;
+    if (s->model[r]) snprintf(s->served, sizeof s->served, "%s", s->model[r]);
+    s->swap_since = 0;
+    if (r == ROLE_WORKER) s->down = s->unreachable = false;
+    /* an engine still loading may have failed the question: once more */
+    if (!s->cap && !s->cap_again) {
+        s->cap_again = true;
+        s->cap_asked = false;
+    }
+}
+
+/* a worker sends its request again: why, and how long it waits */
+static void engine_wait(Sched *s, const cJSON *ev) {
+    const cJSON *st = cJSON_GetObjectItemCaseSensitive(ev, "status");
+    const cJSON *secs = cJSON_GetObjectItemCaseSensitive(ev, "seconds");
+    int status_code = cJSON_IsNumber(st) ? st->valueint : 0;
+    int wait = cJSON_IsNumber(secs) && secs->valueint > 0 && secs->valueint <= 3600
+               ? secs->valueint : 1;
+    double until = mono_now() + wait;
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ev, "loading"))) {
+        if (!s->swap_since) {
+            s->swap_since = mono_now();
+            s->swap_role = ROLE_WORKER;
+        }
+        if (until > s->busy_until) s->busy_until = until;
+    } else if (status_code == 503) {
+        if (until > s->busy_until) s->busy_until = until;
+    } else {
+        s->down = true;
+        s->unreachable = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ev, "down"));
+        if (until > s->down_until) s->down_until = until;
+    }
+}
+
+/* the engine failed a worker, or did not answer: no task's fault. The next
+   start waits, longer each time; what began before the last count belongs to
+   that outage. Too many in a row pause the run */
+static void engine_failed(Sched *s, double since, bool busy, const char *what) {
+    s->cap_asked = false;
+    if (since < s->failed_at) return;
+    if (++s->fails >= SCHED_ENGINE_TRIES) {
+        pause_run(s, "%.500s", what);
+        return;
+    }
+    int wait = s->opt.engine_retry_s;
+    for (int n = 1; n < s->fails && wait < SCHED_ENGINE_RETRY_MAX; n++) wait *= 2;
+    if (wait > SCHED_ENGINE_RETRY_MAX) wait = SCHED_ENGINE_RETRY_MAX;
+    s->failed_at = mono_now();
+    double until = s->failed_at + wait;
+    if (busy) {
+        if (until > s->busy_until) s->busy_until = until;
+    } else {
+        s->down = true;
+        if (until > s->down_until) s->down_until = until;
+    }
+}
+
+/* GET path of the workers' server (its endpoint without /v1) */
+static cJSON *engine_get(Sched *s, const char *path) {
+    const char *e = s->endpoint[ROLE_WORKER];
+    if (!e) return NULL;
+    size_t n = strlen(e);
+    while (n && e[n - 1] == '/') n--;
+    if (n >= 3 && !strncmp(e + n - 3, "/v1", 3)) n -= 3;
+    char url[1024];
+    if (snprintf(url, sizeof url, "%.*s%s", (int)n, e, path) >= (int)sizeof url) return NULL;
+    char *body = http_get_url(url);
+    cJSON *j = body ? cJSON_Parse(body) : NULL;
+    free(body);
+    return j;
+}
+
+/* how many requests the engine serves at once: Splash says it in /status,
+   llama.cpp in /props. A server that answers neither sets no cap. false: it
+   did not answer at all */
+static bool ask_cap(Sched *s) {
+    cJSON *j = engine_get(s, "/status");
+    if (!j && http_unreachable) return false;
+    const cJSON *n = cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(j, "memory_plan"),
+                                         "budget"), "concurrent_requests");
+    int cap = cJSON_IsNumber(n) && n->valueint > 0 ? n->valueint : 0;
+    cJSON_Delete(j);
+    if (!cap) {
+        j = engine_get(s, "/props");
+        if (!j && http_unreachable) return false;
+        n = cJSON_GetObjectItemCaseSensitive(j, "total_slots");
+        cap = cJSON_IsNumber(n) && n->valueint > 0 ? n->valueint : 0;
+        cJSON_Delete(j);
+    }
+    s->cap = cap;
+    s->lanes = cap && cap < s->setting ? cap : s->setting;
+    return true;
+}
+
+/* a new worker may be sent to the engine now. Asks what has to be asked */
+static bool engine_ready(Sched *s) {
+    double now = mono_now();
+    if (now < s->busy_until || (s->down && now < s->down_until)) return false;
+    bool running = false;
+    for (int n = 0; n < LANES_MAX; n++) running = running || s->lane[n].task >= 0;
+    bool probe = s->down && s->unreachable && !running;
+    bool cap = s->setting > 1 && !s->cap_asked;
+    if (!probe && !cap) return true;
+    bool answers = true;
+    if (probe) {
+        cJSON_Delete(engine_get(s, "/v1/models"));
+        answers = !http_unreachable;
+        if (answers) s->down = s->unreachable = false;
+    }
+    if (answers && cap) answers = s->cap_asked = ask_cap(s);
+    if (answers) return true;
+    char what[600];
+    snprintf(what, sizeof what, "the engine does not answer: %.500s", s->endpoint[ROLE_WORKER]);
+    s->unreachable = true;
+    engine_failed(s, now, false, what);
+    return false;
+}
+
 /* ---------- workers ---------- */
 
 static void lane_clear(Lane *l) {
@@ -1501,6 +1676,8 @@ static void lane_events(Sched *s, Lane *l) {
             if (cJSON_IsNumber(line) && line->valueint >= 1 && line->valueint <= l->live.n)
                 steer_delivered(s, &l->live.v[line->valueint - 1], 1);
         } else if (!strcmp(e, "question") && !l->question) l->question = cJSON_Duplicate(ev, true);
+        else if (!strcmp(e, "engine_wait")) engine_wait(s, ev);
+        else if (!strcmp(e, "first_token") || !strcmp(e, "turn_end")) engine_generates(s, ROLE_WORKER);
         else if (!strcmp(e, "run_end")) {
             char file[PATH_MAX];
             snprintf(l->finish, sizeof l->finish, "%s", str_of(ev, "finish"));
@@ -1698,16 +1875,19 @@ static void start_worker(Sched *s, Lane *l, int i) {
     argv[n] = NULL;
 
     l->task = i;
+    l->started = mono_now();
+    t->slot = (int)(l - s->lane) + 1;
     set_state(s, i, TS_RUNNING, NULL);
     if (!ok || *s->paused || !spawn_worker(s, l, i, argv, log)) {
         lane_clear(l);
         set_state(s, i, TS_QUEUED, NULL);
         pause_run(s, "%s: the worker could not be started", t->id);
-    }
+    } else engine_asked(s, ROLE_WORKER);
 }
 
 /* makes the task's branch and worktree at the run tip, provisions it and keeps
-   what that left there. false: the task is blocked or the run paused */
+   what that left there. With the network granted to setup the worktree is at the
+   start commit until setup is over. false: the task is blocked or the run paused */
 static bool make_worktree(Sched *s, int i) {
     PlanTask *t = &s->plan->t[i];
     Task *k = &s->t[i];
@@ -1746,8 +1926,16 @@ static bool make_worktree(Sched *s, int i) {
     if (!record(s, made)) return false;
     tree_keep(k);
     set_oid(k->base, tip);
+    bool net = net_setup(s);
     if (!ref_move(s, ref, tip)
-        || GIT(s, s->root, NULL, "worktree", "add", "-q", wt, ref + 11)) {
+        || (net ? GIT(s, s->root, NULL, "worktree", "add", "-q", "--detach", wt, s->start_at)
+                : GIT(s, s->root, NULL, "worktree", "add", "-q", wt, ref + 11))) {
+        pause_run(s, "%s: no worktree: %.300s", t->id, s->giterr);
+        return false;
+    }
+    /* its git directory, named before the setup command can touch the checkout */
+    char admin[PATH_MAX], gitdir[PATH_MAX + 16], tree[PATH_MAX + 16];
+    if (net && !LINE(s, wt, admin, sizeof admin, "rev-parse", "--absolute-git-dir")) {
         pause_run(s, "%s: no worktree: %.300s", t->id, s->giterr);
         return false;
     }
@@ -1762,6 +1950,15 @@ static bool make_worktree(Sched *s, int i) {
         return false;
     }
     free(why);
+    if (net) {
+        snprintf(gitdir, sizeof gitdir, "--git-dir=%s", admin);
+        snprintf(tree, sizeof tree, "--work-tree=%s", wt);
+        if (GIT(s, wt, NULL, gitdir, tree, "checkout", "-q", "-f", ref + 11, "--")) {
+            pause_run(s, "%s: its branch could not be checked out after setup: %.300s", t->id,
+                      s->giterr);
+            return false;
+        }
+    }
     char ptree[OID_MAX];
     const char *no = snapshot(s, wt, tip, t, ptree);
     if (no) {
@@ -1848,6 +2045,7 @@ static void worker_gone(Sched *s, Lane *l, int status_word) {
     snprintf(finish, sizeof finish, "%s", l->finish);
     cJSON *q = l->question;
     l->question = NULL;
+    double started = l->started;
     lane_clear(l);
 
     /* nothing of it may still be writing when the snapshot is taken */
@@ -1872,15 +2070,23 @@ static void worker_gone(Sched *s, Lane *l, int status_word) {
         set_state(s, i, TS_QUEUED, "the worker did not start");
         pause_run(s, "%s: the worker did not start: see %s/output.log", t->id, t->id);
     } else if (!strncmp(finish, "error:", 6)) {
-        /* the engine, not the task: no retry used */
+        /* the engine, not the task: no retry used. What may pass is waited out,
+           the rest is the owner's */
         set_state(s, i, TS_QUEUED, finish);
-        pause_run(s, "%s: %.300s", t->id, finish);
+        char what[400];
+        snprintf(what, sizeof what, "%s: %.300s", t->id, finish);
+        if (chat_error_transient(finish + 6))
+            engine_failed(s, started, strstr(finish, "status 503"), what);
+        else pause_run(s, "%s", what);
     } else if (code != WORKER_EXIT_DONE) {
         char why[400];
         snprintf(why, sizeof why, "the previous run ended without finishing (%s)",
                  *finish ? finish : "it died");
         attempt_failed(s, i, why);
-    } else verify(s, i);
+    } else {
+        s->fails = 0;   /* the engine saw a whole run through */
+        verify(s, i);
+    }
     cJSON_Delete(q);
 }
 
@@ -1929,8 +2135,8 @@ static bool deps_done(const Sched *s, int i) {
     return true;
 }
 
-/* no file of it is one of a running task's, or inside it */
-static bool files_free(const Sched *s, int i) {
+/* the running task that has a file of it, or a directory above or below; -1 */
+static int files_clash(const Sched *s, int i) {
     const PlanTask *a = &s->plan->t[i];
     for (int n = 0; n < LANES_MAX; n++) {
         if (s->lane[n].task < 0) continue;
@@ -1940,15 +2146,17 @@ static bool files_free(const Sched *s, int i) {
                 size_t la = strlen(a->files[x]), lb = strlen(b->files[y]), m = la < lb ? la : lb;
                 if (!strncasecmp(a->files[x], b->files[y], m)
                     && (la == lb || (la < lb ? b->files[y][m] : a->files[x][m]) == '/'))
-                    return false;
+                    return s->lane[n].task;
             }
     }
-    return true;
+    return -1;
 }
 
-static int next_task(const Sched *s) {
+/* the first task that may start and is not in skip (a bit per task); -1 */
+static int next_task(const Sched *s, unsigned long long skip) {
     for (int i = 0; i < s->plan->n; i++)
-        if (s->plan->t[i].state == TS_QUEUED && deps_done(s, i) && files_free(s, i)) return i;
+        if (!(skip >> i & 1) && s->plan->t[i].state == TS_QUEUED && deps_done(s, i)
+            && files_clash(s, i) < 0) return i;
     return -1;
 }
 
@@ -1958,32 +2166,138 @@ static bool lanes_busy(const Sched *s) {
     return false;
 }
 
-SchedStatus sched_step(Sched *s) {
-    if (g_abort && !*s->paused) sched_stop(s);
+/* lanes with a worker, planner or reviewer */
+static int lanes_used(const Sched *s) {
+    int used = 0;
+    for (int n = 0; n < LANES_MAX; n++) used += s->lane[n].task >= 0;
+    for (int r = 0; r < ROLE_COUNT; r++) used += s->held[r];
+    return used;
+}
+
+/* why a lane has no request */
+static void idle_why(const Sched *s, char *why, size_t cap) {
+    const Plan *p = s->plan;
+    if (*s->paused) {
+        snprintf(why, cap, "paused: %.180s", s->paused);
+        utf8_sanitize(why);
+        return;
+    }
+    double full = s->busy_until - mono_now();
+    if (full > 0) {
+        snprintf(why, cap, "the engine is full: next try in %ds", secs_up(full));
+        return;
+    }
+    int ready = next_task(s, 0);
+    if (ready >= 0) {
+        snprintf(why, cap, "%s starts next", p->t[ready].id);
+        return;
+    }
+    for (int i = 0; i < p->n; i++) {
+        if (p->t[i].state != TS_QUEUED || deps_done(s, i)) continue;
+        int d = 0;
+        while (!(p->t[i].deps >> d & 1) || p->t[d].state == TS_DONE) d++;
+        size_t at = 0;
+        int count = 0;
+        for (int j = i; j < p->n && at + 40 < cap; j++)
+            if (p->t[j].state == TS_QUEUED && (p->t[j].deps >> d & 1)) {
+                at += (size_t)snprintf(why + at, cap - at, "%s ", p->t[j].id);
+                count++;
+            }
+        snprintf(why + at, cap - at, "%s on %s", count > 1 ? "wait" : "waits", p->t[d].id);
+        return;
+    }
+    for (int i = 0; i < p->n; i++) {
+        int other = p->t[i].state == TS_QUEUED ? files_clash(s, i) : -1;
+        if (other < 0) continue;
+        snprintf(why, cap, "%s waits on %s (same files)", p->t[i].id, p->t[other].id);
+        return;
+    }
+    for (int i = 0; i < p->n; i++) {
+        TaskState st = p->t[i].state;
+        if (st != TS_QUESTION && st != TS_FAILED && st != TS_BLOCKED && st != TS_REVIEW
+            && st != TS_PAUSED) continue;
+        snprintf(why, cap, "%s needs you", p->t[i].id);
+        return;
+    }
+    snprintf(why, cap, "no task left");
+}
+
+static void engine_tell(Sched *s) {
+    if (!lanes_used(s)) s->swap_since = 0;   /* nothing asks for a model */
+    if (!s->ui.on_engine) return;
+    SchedEngine e;
+    memset(&e, 0, sizeof e);
+    e.lanes = s->lanes;
+    e.busy = lanes_used(s);
+    e.role = ROLE_NONE;
+    if (!*s->paused && s->down) {
+        e.state = ENGINE_DOWN;
+        e.secs = secs_up(s->down_until - mono_now());
+    } else if (!*s->paused && s->swap_since) {
+        e.state = ENGINE_SWAPPING;
+        e.secs = (int)(mono_now() - s->swap_since);
+        e.role = s->swap_role;
+    } else if (e.busy >= e.lanes) e.state = ENGINE_ALL_BUSY;
+    else {
+        e.state = ENGINE_LANE_IDLE;
+        idle_why(s, e.why, sizeof e.why);
+    }
+    if (s->told && !memcmp(&e, &s->engine, sizeof e)) return;
+    memcpy(&s->engine, &e, sizeof e);
+    s->told = true;
+    s->ui.on_engine(&s->engine, s->ui.ud);
+}
+
+void sched_role(Sched *s, Role role, SchedRoleStep step) {
+    if (role <= ROLE_NONE || role >= ROLE_COUNT) return;
+    if (step == SCHED_ROLE_BEGIN) {
+        s->held[role] = true;
+        engine_asked(s, role);
+    } else if (step == SCHED_ROLE_TOKEN) engine_generates(s, role);
+    else s->held[role] = false;
+    engine_tell(s);
+}
+
+static SchedStatus run_step(Sched *s) {
+    if (g_abort && !*s->paused) pause_run(s, "stopped");
     if (*s->paused) {
         if (lanes_busy(s)) stop_lanes(s);   /* paused by a failed write */
         return SCHED_PAUSED;
     }
-    for (int n = 0; n < s->lanes && !*s->paused; n++)
+    for (int n = 0; n < LANES_MAX && !*s->paused; n++)
         if (s->lane[n].task >= 0) poll_lane(s, &s->lane[n]);
-    if (!*s->paused && !s->preflighted && next_task(s) >= 0) preflight(s);
-    for (int n = 0; n < s->lanes && !*s->paused && !g_abort; n++) {
-        if (s->lane[n].task >= 0) continue;
-        int i = next_task(s);
-        if (i >= 0) start_task(s, &s->lane[n], i);
+    if (!*s->paused && !s->preflighted && next_task(s, 0) >= 0) preflight(s);
+    unsigned long long tried = 0;   /* each task once a step */
+    while (!*s->paused && !g_abort) {
+        int i = next_task(s, tried);
+        if (i < 0 || !engine_ready(s) || lanes_used(s) >= s->lanes) break;
+        int n = 0;
+        while (n < LANES_MAX && s->lane[n].task >= 0) n++;
+        if (n == LANES_MAX) break;
+        tried |= 1ULL << i;
+        start_task(s, &s->lane[n], i);
     }
-    if (g_abort && !*s->paused) sched_stop(s);
+    if (g_abort && !*s->paused) pause_run(s, "stopped");
     if (*s->paused) {
         if (lanes_busy(s)) stop_lanes(s);
         return SCHED_PAUSED;
     }
-    if (lanes_busy(s) || next_task(s) >= 0) return SCHED_BUSY;
+    if (lanes_busy(s) || next_task(s, 0) >= 0) return SCHED_BUSY;
     for (int i = 0; i < s->plan->n; i++)
         if (s->plan->t[i].state != TS_DONE) return SCHED_NEEDS_OWNER;
     return SCHED_DONE;
 }
 
-void sched_stop(Sched *s) { pause_run(s, "stopped"); }
+SchedStatus sched_step(Sched *s) {
+    SchedStatus st = run_step(s);
+    engine_tell(s);
+    return st;
+}
+
+void sched_stop(Sched *s) {
+    pause_run(s, "stopped");
+    engine_tell(s);
+}
 
 bool sched_continue(Sched *s) {
     if (!*s->paused) return true;
@@ -2001,6 +2315,7 @@ bool sched_continue(Sched *s) {
     for (int i = 0; i < s->plan->n; i++)
         if (s->plan->t[i].state == TS_PAUSED) set_state(s, i, TS_QUEUED, NULL);
     drop_stale(s);
+    engine_tell(s);
     return !*s->paused;
 }
 
@@ -2151,6 +2466,10 @@ void sched_close(Sched *s) {
     free(s->over);
     free(s->filters);
     free(s->drivers);
+    for (int r = 0; r < ROLE_COUNT; r++) {
+        free(s->endpoint[r]);
+        free(s->model[r]);
+    }
     for (int i = 0; i < s->nsteers; i++) free(s->steers[i].text);
     free(s->steers);
     free(s->workers);
@@ -2375,6 +2694,27 @@ static bool open_run(Sched *s, char *err, size_t cap) {
     return true;
 }
 
+/* lanes, and where each role's requests go, as a worker of this run will find
+   them (main.c apply_role): flags first, then the role table */
+static bool load_roles(Sched *s, char *err, size_t cap) {
+    RoleTable t;
+    roles_init(&t);
+    if (!roles_load(&t, s->root, err, cap)) return false;
+    s->setting = t.lanes < 1 ? 1 : t.lanes > LANES_MAX ? LANES_MAX : t.lanes;
+    s->lanes = s->setting;
+    for (int r = ROLE_PLANNER; r < ROLE_COUNT; r++) {
+        const char *e = !g_cfg.endpoint_flag && t.r[r].endpoint ? t.r[r].endpoint : g_cfg.endpoint;
+        const char *m = g_cfg.model_flag ? g_cfg.model : t.r[r].model;
+        s->endpoint[r] = e ? str_dup(e) : NULL;
+        s->model[r] = m ? str_dup(m) : NULL;
+    }
+    roles_free(&t);
+    /* the plan was just made: a shared server still holds the planner's model */
+    if (s->model[ROLE_PLANNER] && same_endpoint(s, ROLE_PLANNER))
+        snprintf(s->served, sizeof s->served, "%s", s->model[ROLE_PLANNER]);
+    return true;
+}
+
 Sched *sched_open(Run *run, const SchedOpts *opt, const SchedUi *ui, char *err, size_t cap) {
     if (cap) err[0] = 0;
     Sched *s = calloc(1, sizeof *s);
@@ -2382,10 +2722,11 @@ Sched *sched_open(Run *run, const SchedOpts *opt, const SchedUi *ui, char *err, 
     s->run = run;
     if (opt) s->opt = *opt;
     if (s->opt.gate_timeout_s <= 0) s->opt.gate_timeout_s = SCHED_GATE_TIMEOUT;
+    if (s->opt.engine_retry_s <= 0) s->opt.engine_retry_s = SCHED_ENGINE_RETRY;
     if (ui) s->ui = *ui;
     for (int n = 0; n < LANES_MAX; n++) s->lane[n].task = -1;
-    s->lanes = 1;
-    if (!open_run(s, err, cap)) {
+    s->lanes = s->setting = 1;
+    if (!open_run(s, err, cap) || !load_roles(s, err, cap)) {
         sched_close(s);
         return NULL;
     }

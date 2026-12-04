@@ -102,6 +102,8 @@ typedef struct {
     double secs;
     double gen_secs;      /* from the first delta to the end; 0 if none came */
     char *error;          /* set on failure */
+    int   status;         /* HTTP status; 0: no reply came */
+    int   retry_after;    /* seconds of a Retry-After header; -1: none */
 } ChatResp;
 
 ChatResp *chat(Msgs *, StreamCb *);   /* NULL on curl/parse error -> ->error */
@@ -118,6 +120,11 @@ void      chat_resp_free(ChatResp *);
 char     *http_get(const char *path); /* GET endpoint+path, malloc'd body or NULL */
 char     *http_get_url(const char *url); /* GET absolute URL, malloc'd body or NULL */
 extern bool http_unreachable; /* the last request found no server to connect to */
+#define HTTP_RETRY_AFTER_MAX 60     /* seconds: the longest wait a server can ask for */
+/* a Retry-After value (seconds or an HTTP date) as seconds from now, at most
+   the maximum; -1: not usable. After a 503 with one, chat() and chat_ask() hold
+   the next request to that server back until then (abortable) */
+int http_retry_after(const char *value);
 
 /* models.c — model profiles and the role table (design/orchestration.md 8) */
 #define PROFILE_MAX_EFFORTS 4
@@ -368,6 +375,9 @@ const char *agent_run(Msgs *, Ui *, char *out_summary, size_t);
 
 /* a request error worth sending again (server busy, connection lost) */
 bool chat_error_transient(const char *error);
+/* a 503 with Retry-After uses none of the attempts, up to this much waiting for
+   one request */
+#define AGENT_BUSY_MAX_S 600
 
 /* worker.c — a worker is a child `flywheel --worker`, one-shot, running one
    task (design/orchestration.md 5). It writes one JSON object per line to its
@@ -383,6 +393,9 @@ bool chat_error_transient(const char *error);
      question    id, kind, and for choice: text, options, recommended (index);
                  for network: command; for outside_write: path, reason
      steer_ack   line (of the steering file, from 1), text
+     engine_wait the request failed and is sent again: status (HTTP; 0: no
+                 reply), seconds (the wait), down (no server to connect to),
+                 loading (the server says it is loading a model)
      run_end     finish, summary (the last reply)
    Strings come from the model and its commands: clean_text them before a
    terminal sees them. The steering file holds lines {"text": "..."}; the grant
@@ -424,24 +437,47 @@ bool  worker_stop(pid_t pid, unsigned long long start, void *ud);
 /* for a worker that is gone, however it ended: kill what its commands left */
 bool  worker_sweep(pid_t pid, unsigned long long start);
 
-/* sched.c — runs an approved plan, one task at a time (design/orchestration.md
-   4 and 6): worktree and branch per task, provisioning, worker, snapshot,
-   gates, commit, merge into the run branch. It never touches another branch of
-   the owner and never pushes. Only the parent moves refs; a change it did not
-   make pauses the run. One thread: while a gate or setup command runs only
+/* sched.c — runs an approved plan (design/orchestration.md 4 and 6): worktree
+   and branch per task, provisioning, worker, snapshot, gates, commit, merge
+   into the run branch. Workers run side by side in lanes (the role table's
+   count, at most what the engine says it serves); a task starts when its deps
+   are merged and no running task has its files. It never touches another branch
+   of the owner and never pushes. Only the parent moves refs; a change it did
+   not make pauses the run. One thread: while a gate or setup command runs only
    fw_tick_hook is called. The last diff and worker summary of a task are in
    T<n>/diff and T<n>/summary of the run. */
 #define SCHED_RETRIES     2     /* after a failed gate */
 #define SCHED_MERGE_FIXES 1
 #define SCHED_LARGE_DIFF  150   /* changed lines: more is risky */
 #define SCHED_GATE_TIMEOUT 600  /* seconds, a gate or the setup command */
+/* an engine that fails a worker: no task retry is used, the next start waits,
+   doubling, and after this many outages in a row the run pauses */
+#define SCHED_ENGINE_RETRY     5    /* seconds, the first wait */
+#define SCHED_ENGINE_RETRY_MAX 60
+#define SCHED_ENGINE_TRIES     8
 
 typedef struct Sched Sched;
 typedef struct {
     const char *worker_bin;     /* NULL: this executable */
     int max_turns, wall_s, cmd_timeout_s;   /* of a worker; 0: its defaults */
     int gate_timeout_s;         /* 0: SCHED_GATE_TIMEOUT */
+    int engine_retry_s;         /* 0: SCHED_ENGINE_RETRY */
 } SchedOpts;
+
+/* what the meter says of the engine (design/orchestration.md 7) */
+typedef enum {
+    ENGINE_ALL_BUSY,     /* every lane has a request */
+    ENGINE_LANE_IDLE,    /* a lane has none: why */
+    ENGINE_SWAPPING,     /* loading another model: secs so far, for role */
+    ENGINE_DOWN          /* it fails or does not answer: secs until the next try */
+} EngineState;
+typedef struct {
+    EngineState state;
+    int lanes, busy;     /* in use; of them with a worker, planner or reviewer */
+    int secs;
+    Role role;           /* ENGINE_SWAPPING; else ROLE_NONE */
+    char why[200];       /* ENGINE_LANE_IDLE; else "". Task ids are the plan's */
+} SchedEngine;
 
 /* Every member may be NULL. They must not call back into the scheduler. Text
    that came from a model or its commands is as is: clean_text it */
@@ -450,6 +486,8 @@ typedef struct {
     void (*on_task)(const PlanTask *, const char *why, void *ud);
     void (*on_worker)(const char *task, const cJSON *event, void *ud);  /* one transcript event */
     void (*on_status)(const char *what, void *ud);   /* the parent's step now running */
+    /* the engine state, whenever it changed (secs too) by the end of a call */
+    void (*on_engine)(const SchedEngine *, void *ud);
     void *ud;
 } SchedUi;
 
@@ -477,11 +515,18 @@ const cJSON *sched_question(const Sched *, const char *id);   /* NULL: none open
 bool  sched_answer(Sched *, const char *id, const char *answer, bool grant, char *err, size_t cap);
 /* to a running worker between turns, else into the task's next brief */
 bool  sched_steer(Sched *, const char *id, const char *text);
-/* the owner lets exactly the plan's setup command use the network */
+/* the owner lets exactly the plan's setup command use the network. From then on
+   it sees only the commit the plan started at: worktrees and gate checkouts are
+   provisioned there and only then moved on, so it never runs on what a worker
+   wrote, and dependencies the tasks add are not installed */
 bool  sched_setup_network(Sched *, const char *cmd);
 /* the owner has seen why: go on. After a ref change, the refs as they are now
    are accepted; nothing is repaired */
 bool  sched_continue(Sched *);
+/* a planner or reviewer request of the same run: it takes a lane from BEGIN to
+   END (no worker is stopped for it); TOKEN: its first token came */
+typedef enum { SCHED_ROLE_BEGIN, SCHED_ROLE_TOKEN, SCHED_ROLE_END } SchedRoleStep;
+void  sched_role(Sched *, Role, SchedRoleStep);
 void  sched_stop(Sched *);     /* stops the workers, tasks back to queued, pauses */
 void  sched_close(Sched *);    /* stops the workers; the run can be opened again */
 

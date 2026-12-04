@@ -2968,6 +2968,12 @@ static char *run_command(const char *cmd, const char *cwd, int timeout_s, int *c
        leave behind is swept when its run ends */
     bool each = net || (g_cfg.strict_box && !*sbx_task);
     if (clean) {
+        /* the networked setup command: no cache a gate or earlier command could
+           have written. The old directory goes only if nothing is left in it */
+        if (net && g_cfg.strict_box && *sbx_tmp) {
+            sbx_tmp_remove();
+            *sbx_tmp = 0;
+        }
         const char *tmp = sbx_tmpdir();
         if (!tmp) return str_dup("error: cannot create a private TMPDIR — not executed");
         if (boxed) {
