@@ -2095,10 +2095,13 @@ static void start_worker(Sched *s, Lane *l, int i) {
     free(text);
 
     char turns[16], wall[16], cmd[16];
-    const char *argv[32];
+    const char *argv[40];
     int n = 0;
     argv[n++] = s->bin;
     argv[n++] = "--worker";
+    /* its project instructions come from here, not from what it can edit */
+    argv[n++] = "--start-at";
+    argv[n++] = s->start_at;
     argv[n++] = "-C";
     argv[n++] = wt;
     argv[n++] = "-f";

@@ -7127,6 +7127,57 @@ static void test_worker_prefix(void) {
     wk_done(&w);
 }
 
+/* a worker's project instructions come from the commit the run started at, not
+   from files it can change in its worktree */
+static void test_worker_start_at(void) {
+    Wk w;
+    if (!wk_setup(&w)) return;
+    host(w.proj, "echo ORIGINAL-RULES > AGENTS.md && git add AGENTS.md && git commit -qm rules");
+    char oid[80];
+    snprintf(oid, sizeof oid, "%s", git_says(w.proj, "rev-parse HEAD"));
+    oid[strcspn(oid, "\n")] = 0;
+    host(w.proj, "rm AGENTS.md && ln -s LINKTARGET-X AGENTS.md && git add -A . && git commit -qm link");
+    char linked[80];
+    snprintf(linked, sizeof linked, "%s", git_says(w.proj, "rev-parse HEAD"));
+    linked[strcspn(linked, "\n")] = 0;
+    /* the task worktree was made earlier: what is in it now is the worker's to change */
+    put(under(w.wt, "AGENTS.md"), "TAMPERED-RULES\n");
+    put(under(w.wt, ".flywheel.md"), "TAMPERED-FLY\n");
+
+    char *const at[] = {"-T", "1", "--start-at", oid, NULL};
+    cJSON_Delete(wk_run(&w, at));
+    char *sent = slurp(w.dump);
+    T("start-at: instructions of the start commit", sent && strstr(sent, "ORIGINAL-RULES") &&
+      strstr(sent, "Project instructions"));
+    T("start-at: nothing of the worktree's own files", sent && !strstr(sent, "TAMPERED"));
+    free(sent);
+    char *const none[] = {"-T", "1", NULL};
+    cJSON_Delete(wk_run(&w, none));
+    sent = slurp(w.dump);
+    T("start-at: without it a worker reads none", sent && !strstr(sent, "TAMPERED") &&
+      !strstr(sent, "ORIGINAL-RULES") && !strstr(sent, "Project instructions"));
+    free(sent);
+    char *const lk[] = {"-T", "1", "--start-at", linked, NULL};
+    cJSON_Delete(wk_run(&w, lk));
+    sent = slurp(w.dump);
+    T("start-at: a link in the commit is not read", sent && !strstr(sent, "LINKTARGET-X") &&
+      !strstr(sent, "TAMPERED") && !strstr(sent, "Project instructions"));
+    free(sent);
+    char *const gone[] = {"-T", "1", "--start-at", "0123456789012345678901234567890123456789", NULL};
+    cJSON_Delete(wk_run(&w, gone));
+    sent = slurp(w.dump);
+    T("start-at: an unknown commit gives none", sent && !strstr(sent, "TAMPERED") &&
+      !strstr(sent, "Project instructions"));
+    free(sent);
+    char *bad[] = {"flywheel", "--worker", "--start-at", "main", NULL};
+    run_flywheel(false, bad);
+    T("start-at: a name is not a commit id", run_status == 2);
+    char *loose[] = {"flywheel", "--start-at", oid, "hi", NULL};
+    run_flywheel(false, loose);
+    T("start-at: only with --worker", run_status != 0);
+    wk_done(&w);
+}
+
 static void test_worker_questions(void) {
     Wk w;
     if (!wk_setup(&w)) return;
@@ -10096,6 +10147,7 @@ int main(int argc, char **argv) {
         test_worker_refusals();
         test_worker_run();
         test_worker_prefix();
+        test_worker_start_at();
         test_worker_questions();
         test_worker_steer();
         test_worker_stop();

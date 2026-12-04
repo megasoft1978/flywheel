@@ -39,6 +39,7 @@ typedef struct {
     char *effort;        /* with a role; NULL: the profile's default */
     bool  worker;        /* --worker: one task of a plan (worker.c) */
     bool  resumed;       /* --resumed: the worker's earlier edits are there */
+    char *start_at;      /* --start-at: the commit a worker reads project instructions from */
     bool  strict_box;    /* workers and gates: git data read-only, sandbox required,
                             nothing outlives a command (a worker: its run) */
 } Cfg;
