@@ -121,11 +121,12 @@ Start flywheel in a project directory, not in your home directory. `--unsafe` tu
 (on macOS too) and environment filtering; where there is no sandbox, one-shot and `bench` refuse to
 run without it.
 
-`--allow-localhost` (command line only, off by default) lets sandboxed commands use this machine's
-own network addresses (`127.0.0.1`, `::1`), for a test that starts a local server or talks to a
-database. It grants no other host and no unix socket (Docker, ssh-agent). It applies to every sandboxed
-command, plans' workers and gates included, so any service listening on the machine, the model
-server too, is then open to them. macOS only: where there is no sandbox there is nothing to open.
+`--allow-localhost` (command line only, off by default) lets sandboxed commands connect to services
+on this machine (`127.0.0.1`, `::1` and its own addresses), such as a running database. Commands
+cannot listen, so a test that starts its own server fails. It grants no other host and no unix socket
+(Docker, ssh-agent). It applies to every sandboxed command, plans' workers and gates included, so any
+service listening on the machine, the model server too, is then open to them. macOS only: where there
+is no sandbox there is nothing to open.
 [Full safety page](docs/safety.md): every rule, exception and known gap.
 
 ## Limits

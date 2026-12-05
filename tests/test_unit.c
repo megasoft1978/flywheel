@@ -7294,6 +7294,10 @@ static void test_localhost_net(void) {
     char *said = run_bash_status("/usr/bin/nc -v -z -w 2 192.0.2.1 80 2>&1", w.proj, 30, &code);
     T("localhost: another host is not", code != 0 && said && strstr(said, "Operation not permitted"));
     free(said);
+    said = run_bash_status("/usr/bin/nc -l 127.0.0.1 39517 2>&1 & p=$!; sleep 1; kill $p 2>/dev/null && echo listening; wait $p",
+                           w.proj, 30, &code);
+    T("localhost: no listening", said && !strstr(said, "listening"));
+    free(said);
     g_cfg.localhost_net = false;
     free(run_bash_status(cmd, w.proj, 30, &code));
     T("localhost: and off again", code != 0);

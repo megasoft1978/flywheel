@@ -2639,14 +2639,14 @@ static char *sbx_profile(const char *cwd, const char *tmp, bool net, const char 
             "(allow mach-lookup (global-name \"com.apple.trustd.agent\")"
             " (global-name \"com.apple.TrustEvaluationAgent\")"
             " (global-name \"com.apple.SystemConfiguration.configd\"))");
-    /* --allow-localhost: the loopback and nothing else. Seatbelt's "localhost"
-       is this machine (127.0.0.1, ::1 and its own addresses); another host,
-       and every unix socket (Docker, ssh-agent), stays shut */
+    /* --allow-localhost: connect only. Seatbelt's "localhost" is this machine
+       (127.0.0.1, ::1 and its own addresses), so a bind rule would let a server
+       be reached from the network: no listening. Another host, and every unix
+       socket (Docker, ssh-agent), stays shut */
     else if (g_cfg.localhost_net && !sbx_probing)
         sb_add(&b,
             "(allow system-socket)"
-            "(allow network-outbound (remote ip \"localhost:*\"))"
-            "(allow network-bind network-inbound (local ip \"localhost:*\"))");
+            "(allow network-outbound (remote ip \"localhost:*\"))");
     if (b.full) { free(b.s); return NULL; }
     return b.s;
 }
