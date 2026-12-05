@@ -45,6 +45,7 @@ typedef struct {
     cJSON *question;                    /* open, or NULL */
     cJSON *answers;                     /* [{"question","answer"}] */
     cJSON *pign;                        /* ignored entries there when provisioned, or NULL */
+    bool kept, let_go;                  /* merged, worktree in .fw/kept; fw/T<n> not ours now */
 } Task;
 
 typedef struct { int id; char task[8]; char *text; bool done, review; } Steer;
@@ -117,6 +118,7 @@ static void stop_lanes(Sched *s);
 static void engine_reset(Sched *s);
 static bool programs_still_off(Sched *s);
 static bool task_wt(const Sched *s, int i, char *out);
+static bool kept_path(const Sched *s, int i, char *out);
 
 /* ---------- small things ---------- */
 
@@ -295,6 +297,7 @@ static void commit_keep(Task *k, const char *commit, const char *review) {
 }
 
 static void tree_keep(Task *k) {
+    k->kept = k->let_go = false;
     k->tree = true;
     k->admin[0] = k->snap_base[0] = k->snap_tree[0] = 0;
     k->base[0] = k->ptree[0] = k->commit[0] = k->tip[0] = k->was_commit[0] = k->was_tip[0] = 0;
@@ -369,6 +372,7 @@ static void replay_one(Sched *s, const cJSON *ev) {
         tree_keep(k);
         set_oid(k->base, str_of(ev, "base"));
     }
+    else if (!strcmp(e, "task_kept")) k->kept = k->let_go = true;
     else if (!strcmp(e, "task_admin")) snprintf(k->admin, sizeof k->admin, "%s", str_of(ev, "admin"));
     else if (!strcmp(e, "task_snap")) {
         set_oid(k->snap_base, str_of(ev, "base"));
@@ -829,7 +833,13 @@ static bool refs_record(Sched *s) {
 
 /* ---------- paths of a task ---------- */
 
+static bool kept_path(const Sched *s, int i, char *out) {
+    return snprintf(out, PATH_MAX, "%s/.fw/kept/%s-%s", s->root, run_id(s->run),
+                    s->plan->t[i].id) < PATH_MAX;
+}
+
 static bool task_wt(const Sched *s, int i, char *out) {
+    if (s->t[i].kept) return kept_path(s, i, out);
     return snprintf(out, PATH_MAX, "%s/.fw/wt/%s", s->root, s->plan->t[i].id) < PATH_MAX;
 }
 
@@ -1159,7 +1169,7 @@ static GateResult provision(Sched *s, const char *dest, char **why) {
 /* git's own removal: it unlinks links, never follows them. It fails on what a
    command made read-only or immutable, after dropping its own entry, and the
    next checkout of that path would then never be made: what is left goes
-   here, below .fw/gate and .fw/wt only and with no link on the way */
+   here, below .fw/gate, .fw/wt and .fw/kept only and with no link on the way */
 static void remove_checkout(Sched *s, const char *path) {
     struct stat st;
     if (lstat(path, &st)) return;
@@ -1167,7 +1177,8 @@ static void remove_checkout(Sched *s, const char *path) {
     if (lstat(path, &st)) return;
     size_t n = strlen(s->root);
     const char *rel = !strncmp(path, s->root, n) && path[n] == '/' ? path + n + 1 : NULL;
-    if (!rel || (strncmp(rel, ".fw/gate/", 9) && strncmp(rel, ".fw/wt/", 7)) || strstr(rel, "..")
+    if (!rel || (strncmp(rel, ".fw/gate/", 9) && strncmp(rel, ".fw/wt/", 7)
+                 && strncmp(rel, ".fw/kept/", 9)) || strstr(rel, "..")
         || strstr(rel, "//")) return;
     const char *leaf = NULL;
     int dir = open_below(s->root, rel, false, &leaf);
@@ -1411,9 +1422,14 @@ static bool wt_clean(Sched *s, int i, const char *wt, const char *ref) {
     const Task *k = &s->t[i];
     char head[300], at[OID_MAX], now[OID_MAX], want[OID_MAX], spec[OID_MAX + 16];
     snprintf(spec, sizeof spec, "%s^{tree}", k->commit);
+    *s->foreign = 0;
+    /* a kept one is detached at the commit, its branch gone */
     return *k->commit
-           && LINE(s, wt, head, sizeof head, "symbolic-ref", "-q", "HEAD") && !strcmp(head, ref)
-           && LINE(s, s->root, at, sizeof at, "rev-parse", "--verify", "-q", ref)
+           && (k->kept
+               ? !LINE(s, wt, head, sizeof head, "symbolic-ref", "-q", "HEAD")
+                 && LINE(s, wt, at, sizeof at, "rev-parse", "--verify", "-q", "HEAD")
+               : LINE(s, wt, head, sizeof head, "symbolic-ref", "-q", "HEAD") && !strcmp(head, ref)
+                 && LINE(s, s->root, at, sizeof at, "rev-parse", "--verify", "-q", ref))
            && !strcmp(at, k->commit)
            && !snapshot(s, wt, k->commit, &s->plan->t[i], now)
            && drop_provisioned(s, k->base, k->ptree, k->commit, now)
@@ -1429,6 +1445,7 @@ static bool wt_untouched(Sched *s, int i) {
     const Task *k = &s->t[i];
     char wt[PATH_MAX], now[OID_MAX], want[OID_MAX], spec[OID_MAX + 16];
     struct stat st;
+    *s->foreign = 0;
     if (!k->tree || !*k->base || !task_wt(s, i, wt) || lstat(wt, &st)) return true;
     const char *base = *k->snap_base ? k->snap_base : k->base;
     if (snapshot(s, wt, base, &s->plan->t[i], now)
@@ -1439,19 +1456,63 @@ static bool wt_untouched(Sched *s, int i) {
            && !strcmp(now, want) && !wt_foreign(s, i, wt);
 }
 
+/* a merged task's worktree that stays moves to .fw/kept, detached, and its branch
+   goes: the next plan's task of this name needs both. No commit is lost: one the
+   run branch does not hold keeps a branch named for this run. Also finishes
+   what a crash left half done */
+static void set_aside(Sched *s, int i) {
+    Task *k = &s->t[i];
+    const char *id = s->plan->t[i].id;
+    char wt[PATH_MAX], to[PATH_MAX], ref[32], run[96], head[300], tip[OID_MAX], other[160];
+    task_ref(s, i, ref);
+    snprintf(run, sizeof run, "refs/heads/%s", s->branch);
+    snprintf(other, sizeof other, "refs/heads/fw/kept-%s-%s", run_id(s->run), id);
+    if (!k->kept) {
+        if (!task_wt(s, i, wt) || !kept_path(s, i, to)
+            || GIT(s, s->root, NULL, "worktree", "move", wt, to)) {
+            status(s, "a merged task's worktree could not be moved aside");
+            return;
+        }
+        k->kept = true;
+    }
+    struct stat st;
+    if (task_wt(s, i, to) && !lstat(to, &st)
+        && LINE(s, to, head, sizeof head, "symbolic-ref", "-q", "HEAD") && !strcmp(head, ref)
+        && (!LINE(s, to, tip, sizeof tip, "rev-parse", "--verify", "-q", "HEAD")
+            || GIT(s, to, NULL, "update-ref", "--no-deref", "HEAD", tip))) {
+        status(s, "a kept worktree could not be detached");
+        return;
+    }
+    if (*ref_val(s->refs, ref)
+        && (!LINE(s, s->root, tip, sizeof tip, "rev-parse", "--verify", "-q", ref)
+            || (!is_ancestor(s, tip, run) && !*ref_val(s->refs, other) && !ref_move(s, other, tip))
+            || !ref_move(s, ref, ""))) {
+        status(s, "a merged task's branch could not be removed");
+        return;
+    }
+    cJSON *ev = ev_new("task_kept", id);
+    if (record(s, ev)) k->let_go = true;
+}
+
 static void task_done(Sched *s, int i) {
     char wt[PATH_MAX], ref[32];
     set_state(s, i, TS_DONE, NULL);
     task_ref(s, i, ref);
     if (!task_wt(s, i, wt)) return;
     struct stat st;
+    if (s->t[i].kept) {
+        set_aside(s, i);
+        return;
+    }
     if (!lstat(wt, &st) && !wt_clean(s, i, wt, ref)) {
         char note[400];
         if (*s->foreign)
-            snprintf(note, sizeof note, "a merged task's worktree is kept: it holds ignored files "
-                     "nobody provisioned (%.250s)", s->foreign);
-        else snprintf(note, sizeof note, "a merged task's worktree has other changes: kept");
+            snprintf(note, sizeof note, "a merged task's worktree is kept in .fw/kept: it holds "
+                     "ignored files nobody provisioned (%.250s)", s->foreign);
+        else snprintf(note, sizeof note,
+                      "a merged task's worktree has other changes: kept in .fw/kept");
         status(s, note);
+        set_aside(s, i);
         return;
     }
     remove_checkout(s, wt);
@@ -2167,6 +2228,7 @@ static void start_worker(Sched *s, Lane *l, int i) {
     /* the worker cannot write the index, and git diff-files never refreshes it in
        memory: a file that was only touched (setup, a checkout) would read as
        changed for the whole run. The parent refreshes it here. Not fatal. */
+    if (!programs_still_off(s)) return;
     GIT(s, wt, NULL, "update-index", "-q", "--refresh");
     char *text = brief(s, i, wt, &l->carried);
     bool ok = text && write_state_file(bf, text) && write_state_file(l->steer, "");
@@ -2455,9 +2517,19 @@ static void worker_gone(Sched *s, Lane *l, int status_word) {
     cJSON_Delete(q);
 }
 
-static void poll_lane(Sched *s, Lane *l) {
+/* may_gate false: a worker that finished its task stays unreaped, in its lane,
+   for a step: what follows it is gates and a merge */
+static void poll_lane(Sched *s, Lane *l, bool may_gate) {
     lane_events(s, l);
     int st = 0;
+    if (!may_gate) {
+        siginfo_t info;
+        memset(&info, 0, sizeof info);
+        if (waitid(P_PID, (id_t)l->pid, &info, WEXITED | WNOHANG | WNOWAIT) || !info.si_pid) return;
+        lane_events(s, l);
+        if (info.si_code == CLD_EXITED && info.si_status == WORKER_EXIT_DONE
+            && strncmp(l->finish, "error:", 6)) return;
+    }
     pid_t w = waitpid(l->pid, &st, WNOHANG);
     if (w == 0 || (w < 0 && errno == EINTR)) return;
     if (w < 0) st = 0x100;   /* reaped by someone else: not known to be done */
@@ -2650,17 +2722,14 @@ static void merge_waiting(Sched *s) {
     }
 }
 
-static SchedStatus run_step(Sched *s) {
-    if (s->undone) return SCHED_DONE;
-    if (g_abort && !*s->paused) pause_run(s, "stopped");
-    if (*s->paused) {
-        if (lanes_busy(s)) stop_lanes(s);   /* paused by a failed write */
-        return SCHED_PAUSED;
-    }
-    for (int n = 0; n < LANES_MAX && !*s->paused; n++)
-        if (s->lane[n].task >= 0) poll_lane(s, &s->lane[n]);
-    merge_waiting(s);
-    if (!*s->paused && !s->preflighted && next_task(s, 0) >= 0) preflight(s);
+/* its start makes at most a worktree and a worker: no setup command, no merge */
+static bool starts_bare(const Sched *s, int i) {
+    const Task *k = &s->t[i];
+    return !*k->commit && !*k->tip && (!s->plan->setup || (k->tree && *k->ptree));
+}
+
+/* queued tasks into free lanes; bare: only those that need no gate to start */
+static void start_ready(Sched *s, bool bare) {
     unsigned long long tried = 0;   /* each task once a step */
     while (!*s->paused && !g_abort) {
         int i = next_task(s, tried);
@@ -2670,8 +2739,22 @@ static SchedStatus run_step(Sched *s) {
         while (n < LANES_MAX && s->lane[n].task >= 0) n++;
         if (n == LANES_MAX) break;
         tried |= 1ULL << i;
-        start_task(s, &s->lane[n], i);
+        if (!bare || starts_bare(s, i)) start_task(s, &s->lane[n], i);
     }
+}
+
+static SchedStatus run_step(Sched *s) {
+    if (s->undone) return SCHED_DONE;
+    if (g_abort && !*s->paused) pause_run(s, "stopped");
+    if (*s->paused) {
+        if (lanes_busy(s)) stop_lanes(s);   /* paused by a failed write */
+        return SCHED_PAUSED;
+    }
+    for (int n = 0; n < LANES_MAX && !*s->paused; n++)
+        if (s->lane[n].task >= 0) poll_lane(s, &s->lane[n], true);
+    merge_waiting(s);
+    if (!*s->paused && !s->preflighted && next_task(s, 0) >= 0) preflight(s);
+    start_ready(s, false);
     if (g_abort && !*s->paused) pause_run(s, "stopped");
     if (*s->paused) {
         if (lanes_busy(s)) stop_lanes(s);
@@ -2687,6 +2770,16 @@ SchedStatus sched_step(Sched *s) {
     SchedStatus st = run_step(s);
     engine_tell(s);
     return st;
+}
+
+void sched_poll(Sched *s) {
+    if (s->undone || *s->paused || g_abort) return;
+    for (int n = 0; n < LANES_MAX && !*s->paused; n++)
+        if (s->lane[n].task >= 0) poll_lane(s, &s->lane[n], false);
+    /* before the preflight, a step's, nothing starts */
+    if (s->preflighted) start_ready(s, true);
+    if (*s->paused && lanes_busy(s)) stop_lanes(s);
+    engine_tell(s);
 }
 
 void sched_set_lanes(Sched *s, int lanes) {
@@ -3932,6 +4025,7 @@ static bool undo(Sched *s, bool force, char *err, size_t cap) {
     if (s->undone) snprintf(err, cap, "this run was undone");
     else if (*s->paused) snprintf(err, cap, "the run is paused: continue it first");
     else if (!all_settled(s) || lanes_busy(s)) snprintf(err, cap, "not every task is done");
+    else if (!task_sweep(s, -1)) snprintf(err, cap, "processes of its worker could not be stopped");
     else if (!refs_record(s)) snprintf(err, cap, "%.200s", s->paused);
     if (*err) return false;
     if (*s->merged) return revert_merge(s, err, cap);
@@ -3982,7 +4076,8 @@ static bool remove_run_refs(Sched *s, char *err, size_t cap) {
             return false;
         }
         /* a task branch with commits of someone else stays */
-        if (*ref_val(s->refs, ref) && (branch_at(s, ref, k->commit) || branch_at(s, ref, k->base))
+        if (!k->let_go && *ref_val(s->refs, ref)
+            && (branch_at(s, ref, k->commit) || branch_at(s, ref, k->base))
             && !ref_move(s, ref, "")) {
             snprintf(err, cap, "%s: its branch could not be removed: %.200s", s->plan->t[i].id,
                      s->giterr);
@@ -4070,7 +4165,7 @@ static bool self_path(char out[PATH_MAX]) {
 
 /* .fw and its folders are real directories of ours, and git ignores them */
 static bool fw_dirs(Sched *s, char *err, size_t cap) {
-    static const char *const dirs[] = {".fw", ".fw/wt", ".fw/gate", NULL};
+    static const char *const dirs[] = {".fw", ".fw/wt", ".fw/gate", ".fw/kept", NULL};
     for (int i = 0; dirs[i]; i++) {
         char p[PATH_MAX];
         struct stat st;
@@ -4301,8 +4396,14 @@ static bool open_run(Sched *s, char *err, size_t cap) {
         /* merged, but stopped before its branch went */
         char ref[32];
         task_ref(s, i, ref);
-        if (s->plan->t[i].state == TS_DONE && s->t[i].tree && *ref_val(s->refs, ref))
-            task_done(s, i);
+        if (s->plan->t[i].state != TS_DONE || !s->t[i].tree) continue;
+        char to[PATH_MAX];
+        struct stat st;
+        if (!s->t[i].kept && kept_path(s, i, to) && !lstat(to, &st)) {
+            s->t[i].kept = true;   /* moved, but not written down */
+            if (!*ref_val(s->refs, ref)) s->t[i].let_go = true;
+        }
+        if (!s->t[i].let_go && (s->t[i].kept || *ref_val(s->refs, ref))) task_done(s, i);
     }
     drop_stale(s);
     return true;

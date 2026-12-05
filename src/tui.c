@@ -3580,10 +3580,21 @@ static void orch_step(void) {
 static void chat_request(bool begin, void *ud) {
     (void)ud;
     if (!orch.sched) return;
+    sched_role(orch.sched, ROLE_PLANNER, begin ? SCHED_ROLE_BEGIN : SCHED_ROLE_END);
     /* No scheduler step here: it can start a gate or a merge, and an Esc meant
        for this turn would stop that and pause the plan. The idle loop steps
-       when the turn is over. */
-    sched_role(orch.sched, ROLE_PLANNER, begin ? SCHED_ROLE_BEGIN : SCHED_ROLE_END);
+       when the turn is over. A poll only collects and starts workers, so a long
+       turn does not stall the plan. */
+    if (!begin || g_abort || orch.stepping || orch.st == SCHED_DONE) return;
+    void (*hook)(void) = fw_tick_hook;
+    orch.stepping = true;
+    fw_tick_hook = orch_pump;
+    sched_poll(orch.sched);
+    fw_tick_hook = hook;
+    orch.stepping = false;
+    orch.doing[0] = 0;
+    orch.dirty = true;
+    orch_report();
 }
 
 static void chat_first(void *ud) {

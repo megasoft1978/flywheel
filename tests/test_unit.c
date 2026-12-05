@@ -7291,8 +7291,9 @@ static void test_localhost_net(void) {
     g_cfg.localhost_net = true;
     free(run_bash_status(cmd, w.proj, 30, &code));
     T("localhost: reachable with the flag", code == 0);
-    free(run_bash_status("/usr/bin/nc -z -w 2 192.0.2.1 80", w.proj, 30, &code));
-    T("localhost: another host is not", code != 0);
+    char *said = run_bash_status("/usr/bin/nc -v -z -w 2 192.0.2.1 80 2>&1", w.proj, 30, &code);
+    T("localhost: another host is not", code != 0 && said && strstr(said, "Operation not permitted"));
+    free(said);
     g_cfg.localhost_net = false;
     free(run_bash_status(cmd, w.proj, 30, &code));
     T("localhost: and off again", code != 0);
@@ -8668,8 +8669,11 @@ static void test_sched_dirty_cleanup(void) {
             T("sched: committed, not merged", sc_drive(&c) == SCHED_PAUSED);
             host(c.w.proj, "git checkout -q main && echo keep > .fw/wt/T1/extra.txt");
             T("sched: merged all the same", sched_continue(c.s) && sc_drive(&c) == SCHED_DONE);
-            T("sched: a worktree with other files is kept", wk_file(c.w.proj, ".fw/wt/T1/extra.txt")
-              && strstr(git_says(c.w.proj, "for-each-ref"), "fw/T1"));
+            char extra[200];
+            snprintf(extra, sizeof extra, ".fw/kept/%s-T1/extra.txt", c.id);
+            T("sched: a worktree with other files is kept", wk_file(c.w.proj, extra)
+              && !wk_file(c.w.proj, ".fw/wt/T1")
+              && !strstr(git_says(c.w.proj, "for-each-ref"), "fw/T1"));
         }
     }
     sc_done(&c);
@@ -9928,6 +9932,15 @@ static void test_sched_includeif(void) {
     sc_done(&c);
 }
 
+/* rel inside the worktree of T1 that this run set aside */
+static const char *sc_kept(const Sc *c, const char *rel) {
+    static char out[4][200];
+    static int i;
+    char *o = out[i = (i + 1) % 4];
+    snprintf(o, sizeof out[0], ".fw/kept/%s-T1%s%s", c->id, *rel ? "/" : "", rel);
+    return o;
+}
+
 /* an owner's file in the worktree of a done task: undo does not delete it */
 static void test_sched_undo_kept(void) {
     Sc c;
@@ -9943,13 +9956,16 @@ static void test_sched_undo_kept(void) {
             snprintf(commit, sizeof commit, "%s", sched_commit(c.s, "T1"));
             T("undo kept: approved", sched_approve(c.s, "T1", commit, err, sizeof err)
               && sc_drive(&c) == SCHED_DONE);
-            T("undo kept: the worktree stays", wk_file(c.w.proj, ".fw/wt/T1/hand.txt"));
+            T("undo kept: the worktree stays", wk_file(c.w.proj, sc_kept(&c, "hand.txt")));
             T("undo kept: refused, naming it", sched_can_undo(c.s) && !sched_undo(c.s, err, sizeof err)
               && strstr(err, "T1: its worktree") && strstr(err, "has changes of yours: move them, then undo")
-              && wk_file(c.w.proj, ".fw/wt/T1/hand.txt")
+              && wk_file(c.w.proj, sc_kept(&c, "hand.txt"))
               && *git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
-            host(c.w.proj, "rm .fw/wt/T1/hand.txt");
-            T("undo kept: then it goes", sched_undo(c.s, err, sizeof err) && !wk_file(c.w.proj, ".fw/wt/T1"));
+            char rm[300];
+            snprintf(rm, sizeof rm, "rm '%s'", sc_kept(&c, "hand.txt"));
+            host(c.w.proj, rm);
+            T("undo kept: then it goes", sched_undo(c.s, err, sizeof err)
+              && !wk_file(c.w.proj, sc_kept(&c, "")));
         }
     }
     sc_done(&c);
@@ -9969,9 +9985,9 @@ static void test_sched_undo_force(void) {
             T("undo force: approved", sched_approve(c.s, "T1", commit, err, sizeof err)
               && sc_drive(&c) == SCHED_DONE);
             T("undo force: refused first", !sched_undo(c.s, err, sizeof err)
-              && wk_file(c.w.proj, ".fw/wt/T1/hand.txt"));
+              && wk_file(c.w.proj, sc_kept(&c, "hand.txt")));
             T("undo force: then it goes", sched_undo_force(c.s, err, sizeof err)
-              && !wk_file(c.w.proj, ".fw/wt/T1")
+              && !wk_file(c.w.proj, sc_kept(&c, ""))
               && !*git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
         }
     }
@@ -10022,13 +10038,18 @@ static void test_sched_ignored_owner(void) {
             snprintf(commit, sizeof commit, "%s", sched_commit(c.s, "T1"));
             T("ignored: approved", sched_approve(c.s, "T1", commit, err, sizeof err)
               && sc_drive(&c) == SCHED_DONE);
-            T("ignored: the worktree stays with the owner's file", wk_file(c.w.proj, ".fw/wt/T1/build.out"));
+            T("ignored: the worktree stays with the owner's file",
+              wk_file(c.w.proj, sc_kept(&c, "build.out")) && !wk_file(c.w.proj, ".fw/wt/T1"));
             T("ignored: undo refused, naming it", sched_can_undo(c.s) && !sched_undo(c.s, err, sizeof err)
-              && strstr(err, "build.out") && wk_file(c.w.proj, ".fw/wt/T1/build.out")
+              && strstr(err, "build.out") && wk_file(c.w.proj, sc_kept(&c, "build.out"))
               && *git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
-            host(c.w.proj, "rm .fw/wt/T1/build.out");
-            T("ignored: what setup made does not stop it",
-              sched_undo(c.s, err, sizeof err) && !wk_file(c.w.proj, ".fw/wt/T1"));
+            char rm[300];
+            snprintf(rm, sizeof rm, "rm '%s'", sc_kept(&c, "build.out"));
+            host(c.w.proj, rm);
+            /* a later life of the run knows where the worktree went */
+            sc_close(&c);
+            T("ignored: what setup made does not stop it", sc_open(&c)
+              && sched_undo(c.s, err, sizeof err) && !wk_file(c.w.proj, sc_kept(&c, "")));
         }
     }
     sc_done(&c);
@@ -10046,7 +10067,40 @@ static void test_sched_ignored_built(void) {
         if (sc_open(&c)) {
             T("ignored built: done", sc_drive(&c) == SCHED_DONE);
             T("ignored built: merged", !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":a.txt"), "x"));
-            T("ignored built: the build output is not deleted", wk_file(c.w.proj, ".fw/wt/T1/build.out"));
+            T("ignored built: the build output is not deleted",
+              wk_file(c.w.proj, sc_kept(&c, "build.out")));
+        }
+    }
+    sc_done(&c);
+}
+
+/* a kept worktree gives up the task's path and branch: the next run uses them */
+static void test_sched_kept_reuse(void) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    host(c.w.proj, "echo '__pycache__/' >> .git/info/exclude");
+    sc_say("bash", "{\"command\":\"mkdir __pycache__ && echo x > __pycache__/m.pyc\"}");
+    sc_writes("a.txt", "one");
+    sc_writes("b.txt", "two");
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char first[200], head[300];
+            T("kept reuse: the first run is done", sc_drive(&c) == SCHED_DONE);
+            snprintf(first, sizeof first, "%s", sc_kept(&c, "__pycache__/m.pyc"));
+            snprintf(head, sizeof head, "-C %s rev-parse --abbrev-ref HEAD", sc_kept(&c, ""));
+            T("kept reuse: moved aside, detached", wk_file(c.w.proj, first)
+              && !wk_file(c.w.proj, ".fw/wt/T1") && !strcmp(git_says(c.w.proj, head), "HEAD\n"));
+            T("kept reuse: no task branch left", !strstr(git_says(c.w.proj, "for-each-ref"), "fw/T1")
+              && !strstr(git_says(c.w.proj, "for-each-ref"), "fw/kept-"));
+            sc_close(&c);
+            host(c.w.proj, "git branch -q -m " SC_BRANCH " first-run");
+            if (sc_plan(&c, sc_task("T1", "b.txt", "", "test -f b.txt", "low"), NULL, NULL)
+                && sc_open(&c)) {
+                T("kept reuse: a second run uses T1", sc_drive(&c) == SCHED_DONE
+                  && !strcmp(git_says(c.w.proj, "show " SC_BRANCH ":b.txt"), "two"));
+                T("kept reuse: the kept files stay", wk_file(c.w.proj, first));
+            }
         }
     }
     sc_done(&c);
@@ -10183,6 +10237,7 @@ static void test_sched(void) {
     test_sched_discard_dirty();
     test_sched_ignored_owner();
     test_sched_ignored_built();
+    test_sched_kept_reuse();
     test_sched_ignored_discard();
     test_sched_index_refreshed();
     test_sched_undo_force();

@@ -536,6 +536,9 @@ Sched *sched_open(Run *run, const SchedOpts *, const SchedUi *, char *err, size_
 /* one step: reads the workers, verifies the finished ones, starts the next.
    Gates, provisioning and git run inside it, so it can take long */
 SchedStatus sched_step(Sched *);
+/* the part of a step that is safe during a chat turn: workers that ended without
+   work to check, new workers. Never a gate, merge, setup or review */
+void  sched_poll(Sched *);
 const Plan *sched_plan(const Sched *);            /* with the runtime fields */
 const char *sched_branch(const Sched *);          /* the run branch */
 const char *sched_why(const Sched *);             /* why paused; "" if not */

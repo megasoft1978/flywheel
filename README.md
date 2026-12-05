@@ -79,6 +79,10 @@ opens it (approve, comment a line, reject, full diff). Review comments go back t
 once. A task that used its retries waits for `a`: retry with a hint, have the planner split it (new
 approval), fix it yourself in its worktree, or skip it.
 
+A merged task's worktree is removed. One that holds files nobody provisioned (build outputs, your own)
+moves to `.fw/kept/<run>-<task>`, detached, and its `fw/<task>` branch goes, so the next plan can use
+that name.
+
 When every task has merged into the run branch, the full suite runs on a clean checkout of it and
 each Done criterion is ticked only with evidence from that output. Then, only on your key press, with
 a confirmation: `m` merges into the branch you started on (refused on a tree that is not clean), `p`

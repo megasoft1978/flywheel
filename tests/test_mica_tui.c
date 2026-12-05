@@ -284,6 +284,8 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
         else if (run == 1)
             reply_ask(cfd, "{\"kind\":\"outside_write\",\"path\":\"/etc/x\",\"reason\":\"wants it\"}");
         else reply(cfd, NULL, "echo $$ > pid.run; exec sleep 30", true);
+    } else if (strstr(last_msg, "PLANWORK_LATE")) {   /* waits for the test, then asks */
+        reply(cfd, NULL, "while [ ! -f go ]; do sleep 0.1; done; rm go", true);
     } else if (strstr(last_msg, "PLANWORK_NET")) {    /* the network, for this one command */
         reply_net(cfd, "echo netok > n.txt");
     } else if (strstr(last_msg, "PLANWORK_MANY")) {   /* a change, then a long transcript */
@@ -317,6 +319,15 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
               "\"objective\":\"PLANWORK_NET\",\"files_owned\":[\"n.txt\"],\"deps\":[],"
               "\"acceptance\":\"test -f n.txt\",\"risk\":\"low\"}],"
               "\"provision\":{\"dirs\":[],\"setup\":\"echo setup-ran\"},\"gate\":\"true\"}", false);
+    } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANPOLL")) {
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"first ask\","
+              "\"objective\":\"PLANWORK_LATE\",\"files_owned\":[\"l.txt\"],\"deps\":[],"
+              "\"acceptance\":\"test -f l.txt\",\"risk\":\"low\"},{\"id\":\"T2\","
+              "\"title\":\"second ask\",\"objective\":\"PLANWORK_LATE\",\"files_owned\":[\"r.txt\"],"
+              "\"deps\":[],\"acceptance\":\"test -f r.txt\",\"risk\":\"low\"},{\"id\":\"T3\","
+              "\"title\":\"third\",\"objective\":\"PLANWORK_B\",\"files_owned\":[\"b.txt\"],"
+              "\"deps\":[],\"acceptance\":\"test -f b.txt\",\"risk\":\"low\"}],"
+              "\"provision\":{\"dirs\":[]},\"gate\":\"true\"}", false);
     } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANPAR")) {
         reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"left\","
               "\"objective\":\"PLANWORK_SLOW\",\"files_owned\":[\"l.txt\"],\"deps\":[],"
@@ -481,6 +492,11 @@ static void handle_client(int cfd) {
         send_sse_chunk(cfd, "{\"choices\":[{\"delta\":{\"content\":\"DONE\"},\"finish_reason\":\"stop\"}]}");
         send_all(cfd, "data: [DONE]\n\n", 14);
         close(cfd);
+        return;
+    }
+    if (strstr(last_msg, "\"role\":\"tool\"") && strstr(body, "PLANWORK_LATE")) {
+        reply_ask(cfd, "{\"kind\":\"choice\",\"text\":\"Which colour?\","
+                       "\"options\":[\"red\",\"blue\"],\"recommended\":0}");
         return;
     }
     if (strstr(last_msg, "\"role\":\"tool\"")) {
@@ -3330,6 +3346,47 @@ static void plan_chat_esc_tests(const char *cmd) {
     system(sh);
 }
 
+/* a long chat turn does not stall the plan: workers are collected and the next
+   task starts at the turn's requests */
+static void plan_chat_poll_tests(const char *cmd) {
+    if (!sandbox_ok("plan chat poll")) return;
+    char dir[] = "/tmp/fwplanq-XXXXXX", sh[1600];
+    plan_repo(dir);
+    MicaSession *s = mica_session_create(dir, cmd, 40, 100);
+    assert(s != NULL);
+    CHECK(s, "chat poll: ready", wait_for_text(s, "ready", 3000));
+    pump(s, 150);
+    keys(s, "/lanes 2\r");
+    CHECK(s, "chat poll: lanes", wait_for_text(s, "lanes: 2", 3000));
+    plan_draft(s, "PLANPOLL", "chat poll");
+    plan_go(s, "chat poll");
+    for (int i = 0; i < 200 && !(made(dir, ".fw/wt/T1") && made(dir, ".fw/wt/T2")); i++) pump(s, 100);
+    pump(s, 1000);
+    type_str(s, "CHATGATE");
+    mica_session_key(s, VTERM_KEY_ENTER, VTERM_MOD_NONE);
+    CHECK(s, "chat poll: the chat asks to touch a file",
+          wait_for_text(s, "Do you want to proceed?", 8000));
+    CHECK(s, "chat poll: the third task waits", !made(dir, ".fw/wt/T3"));
+    /* both workers now ask their question and end: two lanes come free */
+    snprintf(sh, sizeof sh, "touch '%s/.fw/wt/T1/go' '%s/.fw/wt/T2/go'", dir, dir);
+    CHECK(s, "chat poll: the workers are let go", system(sh) == 0);
+    pump(s, 3000);
+    keys(s, "1");
+    /* the stub answers one request at a time: T3's worker is served after the chat */
+    CHECK(s, "chat poll: the third task runs before the chat ends",
+          wait_for_text(s, "T3 third", 6000) && made(dir, ".fw/wt/T3") &&
+          find_row(s, "gate-tick-59") < 0);
+    CHECK(s, "chat poll: the chat ends", wait_for_text(s, "gate-tick-59", 20000));
+    for (int i = 0; i < 200 && !git_has(dir, "b.txt"); i++) pump(s, 100);
+    CHECK(s, "chat poll: merged once the turn is over", git_has(dir, "b.txt"));
+    pump(s, 500);
+    keys(s, "/exit\r");
+    CHECK(s, "chat poll: exit", wait_for_exit(s, 8000));
+    mica_session_destroy(s);
+    snprintf(sh, sizeof sh, "rm -rf '%s'", dir);   /* our own temp dir */
+    system(sh);
+}
+
 static void plan_tests(const char *cmd) {
     char dir[] = "/tmp/fwplan-XXXXXX", sh[1600];
     plan_repo(dir);
@@ -3446,6 +3503,7 @@ int main(int argc, char **argv) {
         plan_lanes_tests(cmd);
         plan_detail_tests(cmd);
         plan_chat_esc_tests(cmd);
+        plan_chat_poll_tests(cmd);
         stop_mock_server(srv_th);
         printf("mica-tui: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -3461,6 +3519,7 @@ int main(int argc, char **argv) {
         plan_lanes_tests(cmd);
         plan_detail_tests(cmd);
         plan_chat_esc_tests(cmd);
+        plan_chat_poll_tests(cmd);
         stop_mock_server(srv_th);
         printf("mica-tui: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -3827,6 +3886,7 @@ int main(int argc, char **argv) {
     plan_lanes_tests(cmd);
     plan_detail_tests(cmd);
     plan_chat_esc_tests(cmd);
+    plan_chat_poll_tests(cmd);
     startup_tests(testdir, abs_fw);
     stop_mock_server(srv_th);
 
