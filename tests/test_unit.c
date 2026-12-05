@@ -10117,9 +10117,25 @@ static bool sc_left(const Sc *c, const char *base) {
            && !strcmp(git_says(c->w.proj, "rev-parse --verify -q refs/heads/fw/T1"), base);
 }
 
+/* the events of a run as before task_gone was written */
+static bool sc_forget_gone(const char *path) {
+    char *all = slurp(path);
+    FILE *f = all ? fopen(path, "w") : NULL;
+    int cut = 0;
+    for (char *l = all, *end; f && (end = strchr(l, '\n')); l = end + 1) {
+        *end = 0;
+        if (strstr(l, "\"task_gone\"")) cut++;
+        else fprintf(f, "%s\n", l);
+    }
+    if (f) fclose(f);
+    free(all);
+    return cut == 1;
+}
+
 /* a finished run's worktree path and branch name are the next run's: reopening,
-   undoing or dropping the first run leaves them alone */
-static void test_sched_gone(bool drop) {
+   undoing or dropping the first run leaves them alone. old: the first run has no
+   task_gone, only the later run's events say who has the path */
+static void test_sched_gone(bool drop, bool old) {
     Sc c;
     if (!sc_setup(&c)) return;
     sc_writes("a.txt", "one");
@@ -10132,7 +10148,13 @@ static void test_sched_gone(bool drop) {
             T("gone: the first run is done", sc_drive(&c) == SCHED_DONE
               && !wk_file(c.w.proj, ".fw/wt/T1"));
             snprintf(first, sizeof first, "%s", c.id);
+            char ev[PATH_MAX + 16];
+            snprintf(ev, sizeof ev, "%s/events.jsonl", run_dir(c.run));
             sc_close(&c);
+            if (old) {
+                T("gone: an older run's events", sc_forget_gone(ev));
+                sleep(1);   /* a run's name says when it was made, to the second */
+            }
             snprintf(base, sizeof base, "%s", git_says(c.w.proj, "rev-parse HEAD"));
             /* the second run, under another goal, waits in .fw/wt/T1 */
             if (sc_plan(&c, sc_task("T1", "b.txt", "", "test -f b.txt", "low"), NULL, NULL)) {
@@ -10173,8 +10195,9 @@ static void test_sched_gone(bool drop) {
 }
 
 /* a merged task's branch with a later commit goes on under a name for the run; if
-   that name holds something else, the task branch stays */
-static void test_sched_kept_branch(bool taken) {
+   that name holds something else (1), or is gone since the refs were recorded (2),
+   the task branch stays */
+static void test_sched_kept_branch(int taken) {
     Sc c;
     if (!sc_setup(&c)) return;
     sc_writes("a.txt", "x");
@@ -10201,18 +10224,26 @@ static void test_sched_kept_branch(bool taken) {
             snprintf(later, sizeof later, "%s", git_says(c.w.proj, "rev-parse refs/heads/fw/T1"));
             snprintf(main_at, sizeof main_at, "%s", git_says(c.w.proj, "rev-parse main"));
             if (taken) {
-                snprintf(cmd, sizeof cmd, "git branch -q fw/kept-%s-T1 main", c.id);
+                snprintf(cmd, sizeof cmd, "git branch -q fw/kept-%s-T1 %s", c.id,
+                         taken == 1 ? "main" : "fw/T1");
                 host(c.w.proj, cmd);
             }
             /* T2's start records the refs as they are */
             T("kept branch: the second task is done", sched_answer(c.s, "T2", "a", false, err, sizeof err)
               && sc_drive(&c) == SCHED_DONE);
             host(c.w.proj, "git worktree unlock .fw/wt/T1");
+            if (taken == 2) {
+                snprintf(cmd, sizeof cmd, "git branch -qD fw/kept-%s-T1", c.id);
+                host(c.w.proj, cmd);
+            }
             sc_close(&c);
             snprintf(extra, sizeof extra, ".fw/kept/%s-T1/extra.txt", c.id);
             T("kept branch: reopened, the worktree moves", sc_open(&c) && wk_file(c.w.proj, extra)
               && !wk_file(c.w.proj, ".fw/wt/T1"));
-            if (taken)
+            if (taken == 2)
+                T("kept branch: a name gone since deletes nothing",
+                  !strcmp(git_says(c.w.proj, "rev-parse --verify -q refs/heads/fw/T1"), later));
+            else if (taken)
                 T("kept branch: a name that holds something else deletes nothing",
                   !strcmp(git_says(c.w.proj, "rev-parse --verify -q refs/heads/fw/T1"), later)
                   && !strcmp(git_says(c.w.proj, kept), main_at));
@@ -10357,10 +10388,8 @@ static void test_sched(void) {
     test_sched_ignored_owner();
     test_sched_ignored_built();
     test_sched_kept_reuse();
-    test_sched_gone(false);
-    test_sched_gone(true);
-    test_sched_kept_branch(false);
-    test_sched_kept_branch(true);
+    for (int k = 0; k < 4; k++) test_sched_gone(k & 1, k & 2);
+    for (int k = 0; k < 3; k++) test_sched_kept_branch(k);
     test_sched_ignored_discard();
     test_sched_index_refreshed();
     test_sched_undo_force();

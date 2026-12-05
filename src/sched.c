@@ -121,6 +121,7 @@ static void engine_reset(Sched *s);
 static bool programs_still_off(Sched *s);
 static bool task_wt(const Sched *s, int i, char *out);
 static bool kept_path(const Sched *s, int i, char *out);
+static bool project_runs_dir(const char *root, char *dir, size_t cap);
 
 /* ---------- small things ---------- */
 
@@ -1467,6 +1468,7 @@ static void set_aside(Sched *s, int i) {
     Task *k = &s->t[i];
     const char *id = s->plan->t[i].id;
     char wt[PATH_MAX], to[PATH_MAX], ref[32], run[96], head[300], tip[OID_MAX], other[160];
+    char at[OID_MAX];
     task_ref(s, i, ref);
     snprintf(run, sizeof run, "refs/heads/%s", s->branch);
     snprintf(other, sizeof other, "refs/heads/fw/kept-%s-%s", run_id(s->run), id);
@@ -1490,7 +1492,10 @@ static void set_aside(Sched *s, int i) {
         && (!LINE(s, s->root, tip, sizeof tip, "rev-parse", "--verify", "-q", ref)
             || (!is_ancestor(s, tip, run)   /* the kept name must hold it */
                 && (!branch_at(s, other, tip)
-                    || (!*ref_val(s->refs, other) && !ref_move(s, other, tip))))
+                    || (!*ref_val(s->refs, other) && !ref_move(s, other, tip))
+                    /* as it is now, not only as recorded */
+                    || !LINE(s, s->root, at, sizeof at, "rev-parse", "--verify", "-q", other)
+                    || strcmp(at, tip)))
             || !ref_move(s, ref, ""))) {
         status(s, "a merged task's branch could not be removed");
         return;
@@ -1503,6 +1508,38 @@ static void set_aside(Sched *s, int i) {
    holds the commit and no worktree has it. A later run's of this name does not */
 static bool gone_branch_ours(Sched *s, int i, const char *ref) {
     return *ref_val(s->refs, ref) && branch_at(s, ref, s->t[i].commit) && !checked_out(s, ref);
+}
+
+/* a run made after this one (by its name) has had a worktree of this task id, or
+   cannot be asked: what is at the path may be its */
+static bool later_run_took(const Sched *s, const char *id) {
+    char dir[PATH_MAX];
+    DIR *d = project_runs_dir(s->root, dir, sizeof dir) ? opendir(dir) : NULL;
+    if (!d) return true;
+    bool took = false;
+    for (const struct dirent *e; !took && (e = readdir(d)) != NULL;) {
+        /* the first 15 are the date and time */
+        if (e->d_name[0] < '0' || e->d_name[0] > '9'
+            || strncmp(e->d_name, run_id(s->run), 15) <= 0) continue;
+        char err[200];
+        Run *later = run_open(s->root, e->d_name, err, sizeof err);
+        cJSON *all = later ? run_events(later, err, sizeof err) : NULL;
+        took = !all;
+        const cJSON *ev;
+        cJSON_ArrayForEach(ev, all)
+            took = took || (!strcmp(str_of(ev, "e"), "task_tree") && !strcmp(str_of(ev, "task"), id));
+        cJSON_Delete(all);
+        run_close(later);
+    }
+    closedir(d);
+    return took;
+}
+
+/* a run that finished a task before task_gone was written: the later runs say */
+static void gone_if_taken(Sched *s, int i) {
+    Task *k = &s->t[i];
+    if (s->plan->t[i].state == TS_DONE && k->tree && !k->gone && !k->kept
+        && later_run_took(s, s->plan->t[i].id)) k->gone = true;
 }
 
 static void task_done(Sched *s, int i) {
@@ -4064,6 +4101,7 @@ static bool undo(Sched *s, bool force, char *err, size_t cap) {
         char wt[PATH_MAX], ref[32];
         struct stat st;
         task_ref(s, i, ref);
+        gone_if_taken(s, i);
         if (!s->t[i].tree || s->t[i].gone || !task_wt(s, i, wt) || lstat(wt, &st)) continue;
         bool done = s->plan->t[i].state == TS_DONE;
         if (!force && (done ? !wt_clean(s, i, wt, ref) : !wt_untouched(s, i))) {
@@ -4089,6 +4127,7 @@ static bool remove_run_refs(Sched *s, char *err, size_t cap) {
         char wt[PATH_MAX], ref[32];
         struct stat st;
         task_ref(s, i, ref);
+        gone_if_taken(s, i);
         if (!k->gone) {   /* else what is at its path is not this run's */
             if (!task_wt(s, i, wt)) continue;
             remove_checkout(s, wt);
@@ -4420,16 +4459,17 @@ static bool open_run(Sched *s, char *err, size_t cap) {
         char ref[32];
         task_ref(s, i, ref);
         if (s->plan->t[i].state != TS_DONE || !s->t[i].tree) continue;
+        char to[PATH_MAX];
+        struct stat st;
+        if (!s->t[i].gone && !s->t[i].kept && kept_path(s, i, to) && !lstat(to, &st)) {
+            s->t[i].kept = true;   /* moved, but not written down */
+            if (!*ref_val(s->refs, ref)) s->t[i].let_go = true;
+        }
+        gone_if_taken(s, i);
         if (s->t[i].gone) {   /* only its branch can be left */
             if (gone_branch_ours(s, i, ref) && !ref_move(s, ref, ""))
                 status(s, "a merged task's branch could not be removed");
             continue;
-        }
-        char to[PATH_MAX];
-        struct stat st;
-        if (!s->t[i].kept && kept_path(s, i, to) && !lstat(to, &st)) {
-            s->t[i].kept = true;   /* moved, but not written down */
-            if (!*ref_val(s->refs, ref)) s->t[i].let_go = true;
         }
         if (!s->t[i].let_go && (s->t[i].kept || *ref_val(s->refs, ref))) task_done(s, i);
     }
