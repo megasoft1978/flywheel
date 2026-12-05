@@ -46,6 +46,7 @@ typedef struct {
     cJSON *answers;                     /* [{"question","answer"}] */
     cJSON *pign;                        /* ignored entries there when provisioned, or NULL */
     bool kept, let_go;                  /* merged, worktree in .fw/kept; fw/T<n> not ours now */
+    bool gone;                          /* merged, worktree removed: its path may be a later run's */
 } Task;
 
 typedef struct { int id; char task[8]; char *text; bool done, review; } Steer;
@@ -62,6 +63,7 @@ typedef struct {
     char finish[256];
     cJSON *question;
     double started;             /* of this worker, monotonic */
+    bool finished;              /* done and unreaped, its gate waiting: uses no engine */
 } Lane;
 
 struct Sched {
@@ -297,7 +299,7 @@ static void commit_keep(Task *k, const char *commit, const char *review) {
 }
 
 static void tree_keep(Task *k) {
-    k->kept = k->let_go = false;
+    k->kept = k->let_go = k->gone = false;
     k->tree = true;
     k->admin[0] = k->snap_base[0] = k->snap_tree[0] = 0;
     k->base[0] = k->ptree[0] = k->commit[0] = k->tip[0] = k->was_commit[0] = k->was_tip[0] = 0;
@@ -373,6 +375,7 @@ static void replay_one(Sched *s, const cJSON *ev) {
         set_oid(k->base, str_of(ev, "base"));
     }
     else if (!strcmp(e, "task_kept")) k->kept = k->let_go = true;
+    else if (!strcmp(e, "task_gone")) k->gone = true;
     else if (!strcmp(e, "task_admin")) snprintf(k->admin, sizeof k->admin, "%s", str_of(ev, "admin"));
     else if (!strcmp(e, "task_snap")) {
         set_oid(k->snap_base, str_of(ev, "base"));
@@ -1485,13 +1488,21 @@ static void set_aside(Sched *s, int i) {
     }
     if (*ref_val(s->refs, ref)
         && (!LINE(s, s->root, tip, sizeof tip, "rev-parse", "--verify", "-q", ref)
-            || (!is_ancestor(s, tip, run) && !*ref_val(s->refs, other) && !ref_move(s, other, tip))
+            || (!is_ancestor(s, tip, run)   /* the kept name must hold it */
+                && (!branch_at(s, other, tip)
+                    || (!*ref_val(s->refs, other) && !ref_move(s, other, tip))))
             || !ref_move(s, ref, ""))) {
         status(s, "a merged task's branch could not be removed");
         return;
     }
     cJSON *ev = ev_new("task_kept", id);
     if (record(s, ev)) k->let_go = true;
+}
+
+/* the branch of a task whose worktree is gone is still the one this run made: it
+   holds the commit and no worktree has it. A later run's of this name does not */
+static bool gone_branch_ours(Sched *s, int i, const char *ref) {
+    return *ref_val(s->refs, ref) && branch_at(s, ref, s->t[i].commit) && !checked_out(s, ref);
 }
 
 static void task_done(Sched *s, int i) {
@@ -1516,8 +1527,14 @@ static void task_done(Sched *s, int i) {
         return;
     }
     remove_checkout(s, wt);
-    if (!lstat(wt, &st)) status(s, "a merged task's worktree could not be removed");
-    else if (!branch_at(s, ref, s->t[i].commit)) status(s, "a merged task's branch has other commits: kept");
+    if (!lstat(wt, &st)) {
+        status(s, "a merged task's worktree could not be removed");
+        return;
+    }
+    /* written down before the branch goes: with it, the next run may have both */
+    s->t[i].gone = true;
+    if (!record(s, ev_new("task_gone", s->plan->t[i].id))) return;
+    if (!branch_at(s, ref, s->t[i].commit)) status(s, "a merged task's branch has other commits: kept");
     else if (*ref_val(s->refs, ref) && !ref_move(s, ref, ""))
         status(s, "a merged task's branch could not be removed");
 }
@@ -2528,7 +2545,10 @@ static void poll_lane(Sched *s, Lane *l, bool may_gate) {
         if (waitid(P_PID, (id_t)l->pid, &info, WEXITED | WNOHANG | WNOWAIT) || !info.si_pid) return;
         lane_events(s, l);
         if (info.si_code == CLD_EXITED && info.si_status == WORKER_EXIT_DONE
-            && strncmp(l->finish, "error:", 6)) return;
+            && strncmp(l->finish, "error:", 6)) {
+            l->finished = true;
+            return;
+        }
     }
     pid_t w = waitpid(l->pid, &st, WNOHANG);
     if (w == 0 || (w < 0 && errno == EINTR)) return;
@@ -2607,7 +2627,7 @@ static bool lanes_busy(const Sched *s) {
 /* lanes with a worker, planner or reviewer */
 static int lanes_used(const Sched *s) {
     int used = 0;
-    for (int n = 0; n < LANES_MAX; n++) used += s->lane[n].task >= 0;
+    for (int n = 0; n < LANES_MAX; n++) used += s->lane[n].task >= 0 && !s->lane[n].finished;
     for (int r = 0; r < ROLE_COUNT; r++) used += s->held[r];
     return used;
 }
@@ -4044,7 +4064,7 @@ static bool undo(Sched *s, bool force, char *err, size_t cap) {
         char wt[PATH_MAX], ref[32];
         struct stat st;
         task_ref(s, i, ref);
-        if (!s->t[i].tree || !task_wt(s, i, wt) || lstat(wt, &st)) continue;
+        if (!s->t[i].tree || s->t[i].gone || !task_wt(s, i, wt) || lstat(wt, &st)) continue;
         bool done = s->plan->t[i].state == TS_DONE;
         if (!force && (done ? !wt_clean(s, i, wt, ref) : !wt_untouched(s, i))) {
             snprintf(err, cap, "%s: its worktree %.300s has changes of yours%s%.200s%s: move them, then undo",
@@ -4069,16 +4089,19 @@ static bool remove_run_refs(Sched *s, char *err, size_t cap) {
         char wt[PATH_MAX], ref[32];
         struct stat st;
         task_ref(s, i, ref);
-        if (!task_wt(s, i, wt)) continue;
-        remove_checkout(s, wt);
-        if (!lstat(wt, &st)) {
-            snprintf(err, cap, "%s: its worktree could not be removed", s->plan->t[i].id);
-            return false;
+        if (!k->gone) {   /* else what is at its path is not this run's */
+            if (!task_wt(s, i, wt)) continue;
+            remove_checkout(s, wt);
+            if (!lstat(wt, &st)) {
+                snprintf(err, cap, "%s: its worktree could not be removed", s->plan->t[i].id);
+                return false;
+            }
         }
         /* a task branch with commits of someone else stays */
-        if (!k->let_go && *ref_val(s->refs, ref)
-            && (branch_at(s, ref, k->commit) || branch_at(s, ref, k->base))
-            && !ref_move(s, ref, "")) {
+        bool ours = k->gone ? gone_branch_ours(s, i, ref)
+                    : !k->let_go && *ref_val(s->refs, ref)
+                      && (branch_at(s, ref, k->commit) || branch_at(s, ref, k->base));
+        if (ours && !ref_move(s, ref, "")) {
             snprintf(err, cap, "%s: its branch could not be removed: %.200s", s->plan->t[i].id,
                      s->giterr);
             return false;
@@ -4397,6 +4420,11 @@ static bool open_run(Sched *s, char *err, size_t cap) {
         char ref[32];
         task_ref(s, i, ref);
         if (s->plan->t[i].state != TS_DONE || !s->t[i].tree) continue;
+        if (s->t[i].gone) {   /* only its branch can be left */
+            if (gone_branch_ours(s, i, ref) && !ref_move(s, ref, ""))
+                status(s, "a merged task's branch could not be removed");
+            continue;
+        }
         char to[PATH_MAX];
         struct stat st;
         if (!s->t[i].kept && kept_path(s, i, to) && !lstat(to, &st)) {

@@ -284,6 +284,8 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
         else if (run == 1)
             reply_ask(cfd, "{\"kind\":\"outside_write\",\"path\":\"/etc/x\",\"reason\":\"wants it\"}");
         else reply(cfd, NULL, "echo $$ > pid.run; exec sleep 30", true);
+    } else if (strstr(last_msg, "PLANWORK_HOLD")) {   /* waits for the test, then is done */
+        reply(cfd, NULL, "while [ ! -f go ]; do sleep 0.1; done; rm go; echo l > l.txt", true);
     } else if (strstr(last_msg, "PLANWORK_LATE")) {   /* waits for the test, then asks */
         reply(cfd, NULL, "while [ ! -f go ]; do sleep 0.1; done; rm go", true);
     } else if (strstr(last_msg, "PLANWORK_NET")) {    /* the network, for this one command */
@@ -320,8 +322,8 @@ static bool handle_plan(int cfd, const char *body, const char *last_msg) {
               "\"acceptance\":\"test -f n.txt\",\"risk\":\"low\"}],"
               "\"provision\":{\"dirs\":[],\"setup\":\"echo setup-ran\"},\"gate\":\"true\"}", false);
     } else if (strstr(last_msg, "Now write the plan") && strstr(body, "PLANPOLL")) {
-        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"first ask\","
-              "\"objective\":\"PLANWORK_LATE\",\"files_owned\":[\"l.txt\"],\"deps\":[],"
+        reply(cfd, "content", "{\"tasks\":[{\"id\":\"T1\",\"title\":\"first holds\","
+              "\"objective\":\"PLANWORK_HOLD\",\"files_owned\":[\"l.txt\"],\"deps\":[],"
               "\"acceptance\":\"test -f l.txt\",\"risk\":\"low\"},{\"id\":\"T2\","
               "\"title\":\"second ask\",\"objective\":\"PLANWORK_LATE\",\"files_owned\":[\"r.txt\"],"
               "\"deps\":[],\"acceptance\":\"test -f r.txt\",\"risk\":\"low\"},{\"id\":\"T3\","
@@ -3367,7 +3369,8 @@ static void plan_chat_poll_tests(const char *cmd) {
     CHECK(s, "chat poll: the chat asks to touch a file",
           wait_for_text(s, "Do you want to proceed?", 8000));
     CHECK(s, "chat poll: the third task waits", !made(dir, ".fw/wt/T3"));
-    /* both workers now ask their question and end: two lanes come free */
+    /* both workers end, T1 done and T2 with a question: their lanes come free, T1's
+       too although its gate waits for the turn to end */
     snprintf(sh, sizeof sh, "touch '%s/.fw/wt/T1/go' '%s/.fw/wt/T2/go'", dir, dir);
     CHECK(s, "chat poll: the workers are let go", system(sh) == 0);
     pump(s, 3000);
@@ -3376,9 +3379,13 @@ static void plan_chat_poll_tests(const char *cmd) {
     CHECK(s, "chat poll: the third task runs before the chat ends",
           wait_for_text(s, "T3 third", 6000) && made(dir, ".fw/wt/T3") &&
           find_row(s, "gate-tick-59") < 0);
+    CHECK(s, "chat poll: no gate or merge of the finished worker during the turn",
+          wait_for_text(s, "gate-tick-40", 15000) && made(dir, ".fw/wt/T1/l.txt") &&
+          !git_has(dir, "l.txt") && find_row(s, "gate-tick-59") < 0);
     CHECK(s, "chat poll: the chat ends", wait_for_text(s, "gate-tick-59", 20000));
-    for (int i = 0; i < 200 && !git_has(dir, "b.txt"); i++) pump(s, 100);
-    CHECK(s, "chat poll: merged once the turn is over", git_has(dir, "b.txt"));
+    for (int i = 0; i < 200 && !(git_has(dir, "b.txt") && git_has(dir, "l.txt")); i++) pump(s, 100);
+    CHECK(s, "chat poll: merged once the turn is over",
+          git_has(dir, "b.txt") && git_has(dir, "l.txt"));
     pump(s, 500);
     keys(s, "/exit\r");
     CHECK(s, "chat poll: exit", wait_for_exit(s, 8000));
@@ -3775,9 +3782,14 @@ int main(int argc, char **argv) {
     pump(s, 250);
     CHECK(s, "input box cleared after queueing", find_row(s, "busy-typing") < 0);
     CHECK(s, "queued indicator in status bar", find_row(s, "queued") >= 0);
-    /* Esc aborts; queue is cleared with the abort */
+    /* Esc aborts; queue is cleared with the abort. The first abort's "error:aborted"
+       is still on screen: wait for this one by the status bar */
     mica_session_key(s, VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
-    CHECK(s, "Esc aborts busy stream", wait_for_text(s, "error:aborted", 4000));
+    for (int i = 0; i < 160 && (find_row(s, "queued") >= 0 ||
+                                find_row(s, "\xe2\x97\x8f ready") < 0); i++)
+        pump(s, 25);
+    CHECK(s, "Esc aborts busy stream", find_row(s, "queued") < 0 &&
+          find_row(s, "\xe2\x97\x8f ready") >= 0 && find_row(s, "error:aborted") >= 0);
     pump(s, 150);
 
     /* 11. Markdown rendering: headings, bold/italic/code, snake_case, bullets, code fence, table, OSC 8 link */

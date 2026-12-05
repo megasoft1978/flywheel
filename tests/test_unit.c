@@ -10110,6 +10110,121 @@ static void test_sched_kept_reuse(void) {
     sc_done(&c);
 }
 
+/* the second run's task branch and worktree, waiting at its question */
+static bool sc_left(const Sc *c, const char *base) {
+    return wk_file(c->w.proj, ".fw/wt/T1/base.txt")
+           && !strcmp(git_says(c->w.proj, "-C .fw/wt/T1 symbolic-ref HEAD"), "refs/heads/fw/T1\n")
+           && !strcmp(git_says(c->w.proj, "rev-parse --verify -q refs/heads/fw/T1"), base);
+}
+
+/* a finished run's worktree path and branch name are the next run's: reopening,
+   undoing or dropping the first run leaves them alone */
+static void test_sched_gone(bool drop) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "one");
+    sc_say("ask", "{\"kind\":\"choice\",\"text\":\"GO?\",\"options\":[\"a\",\"b\"],\"recommended\":0}");
+    sc_ends();
+    if (sc_plan(&c, sc_task("T1", "a.txt", "", "test -f a.txt", "low"), NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[900] = "", first[64], second[64], base[100];
+            T("gone: the first run is done", sc_drive(&c) == SCHED_DONE
+              && !wk_file(c.w.proj, ".fw/wt/T1"));
+            snprintf(first, sizeof first, "%s", c.id);
+            sc_close(&c);
+            snprintf(base, sizeof base, "%s", git_says(c.w.proj, "rev-parse HEAD"));
+            /* the second run, under another goal, waits in .fw/wt/T1 */
+            if (sc_plan(&c, sc_task("T1", "b.txt", "", "test -f b.txt", "low"), NULL, NULL)) {
+                cJSON *goal = cJSON_Parse("{\"text\":\"another goal\"}");
+                T("gone: another goal", run_write_json(c.run, "goal.json", goal));
+                cJSON_Delete(goal);
+            }
+            snprintf(second, sizeof second, "%s", c.id);
+            T("gone: the second run asks", sc_open(&c) && sc_drive(&c) == SCHED_NEEDS_OWNER
+              && sc_left(&c, base));
+            sc_close(&c);
+            snprintf(c.id, sizeof c.id, "%s", first);
+            if (sc_open(&c)) {
+                if (!drop) {   /* a refused undo has recorded the refs as they are now */
+                    host(c.w.proj, "git checkout -q " SC_BRANCH);
+                    T("gone: undo refused while checked out", !sched_undo(c.s, err, sizeof err)
+                      && strstr(err, "checked out"));
+                    host(c.w.proj, "git checkout -q main");
+                    sc_close(&c);
+                    T("gone: reopening leaves the second run's", sc_open(&c) && sc_left(&c, base));
+                }
+                if (c.s) {
+                    bool ok = drop ? sched_drop(c.s, err, sizeof err) : sched_undo(c.s, err, sizeof err);
+                    if (!ok) printf("  %s\n", err);
+                    T(drop ? "gone: dropped" : "gone: undone", ok
+                      && !*git_says(c.w.proj, "rev-parse --verify -q " SC_BRANCH));
+                    T(drop ? "gone: drop leaves the second run's" : "gone: undo leaves the second run's",
+                      sc_left(&c, base));
+                }
+            }
+            sc_close(&c);
+            snprintf(c.id, sizeof c.id, "%s", second);
+            T("gone: the second run is as it was", sc_open(&c) && !*sched_why(c.s)
+              && sc_t(&c, 0)->state == TS_QUESTION);
+        }
+    }
+    sc_done(&c);
+}
+
+/* a merged task's branch with a later commit goes on under a name for the run; if
+   that name holds something else, the task branch stays */
+static void test_sched_kept_branch(bool taken) {
+    Sc c;
+    if (!sc_setup(&c)) return;
+    sc_writes("a.txt", "x");
+    sc_say("ask", "{\"kind\":\"choice\",\"text\":\"GO?\",\"options\":[\"a\",\"b\"],\"recommended\":0}");
+    sc_writes("b.txt", "y");
+    char tasks[1700];
+    int n = snprintf(tasks, sizeof tasks, "%s,", sc_task("T1", "a.txt", "", "test -f a.txt", "low"));
+    snprintf(tasks + n, sizeof tasks - (size_t)n, "%s",
+             sc_task("T2", "b.txt", "\"T1\"", "test -f b.txt", "low"));
+    if (sc_plan(&c, tasks, NULL, NULL)) {
+        sc_serve(&c);
+        if (sc_open(&c)) {
+            char err[400] = "", cmd[300], later[100], main_at[100], extra[200], kept[200];
+            snprintf(kept, sizeof kept, "rev-parse --verify -q refs/heads/fw/kept-%s-T1", c.id);
+            host(c.w.proj, "git checkout -q " SC_BRANCH);
+            T("kept branch: committed, not merged", sc_drive(&c) == SCHED_PAUSED);
+            /* a locked worktree cannot be moved: the branch stays for now */
+            host(c.w.proj, "git checkout -q main && echo keep > .fw/wt/T1/extra.txt"
+                           " && git worktree lock .fw/wt/T1");
+            T("kept branch: merged, T2 asks", sched_continue(c.s) && sc_drive(&c) == SCHED_NEEDS_OWNER
+              && sc_t(&c, 0)->state == TS_DONE && sc_t(&c, 1)->state == TS_QUESTION
+              && wk_file(c.w.proj, ".fw/wt/T1/extra.txt"));
+            host(c.w.proj, "git -C .fw/wt/T1 commit -q --allow-empty -m later");
+            snprintf(later, sizeof later, "%s", git_says(c.w.proj, "rev-parse refs/heads/fw/T1"));
+            snprintf(main_at, sizeof main_at, "%s", git_says(c.w.proj, "rev-parse main"));
+            if (taken) {
+                snprintf(cmd, sizeof cmd, "git branch -q fw/kept-%s-T1 main", c.id);
+                host(c.w.proj, cmd);
+            }
+            /* T2's start records the refs as they are */
+            T("kept branch: the second task is done", sched_answer(c.s, "T2", "a", false, err, sizeof err)
+              && sc_drive(&c) == SCHED_DONE);
+            host(c.w.proj, "git worktree unlock .fw/wt/T1");
+            sc_close(&c);
+            snprintf(extra, sizeof extra, ".fw/kept/%s-T1/extra.txt", c.id);
+            T("kept branch: reopened, the worktree moves", sc_open(&c) && wk_file(c.w.proj, extra)
+              && !wk_file(c.w.proj, ".fw/wt/T1"));
+            if (taken)
+                T("kept branch: a name that holds something else deletes nothing",
+                  !strcmp(git_says(c.w.proj, "rev-parse --verify -q refs/heads/fw/T1"), later)
+                  && !strcmp(git_says(c.w.proj, kept), main_at));
+            else
+                T("kept branch: the later commit is under the run's name",
+                  !strcmp(git_says(c.w.proj, kept), later)
+                  && !*git_says(c.w.proj, "rev-parse --verify -q refs/heads/fw/T1"));
+        }
+    }
+    sc_done(&c);
+}
+
 /* discard of a failed task: the owner's ignored file is asked about, then force */
 static void test_sched_ignored_discard(void) {
     Sc c;
@@ -10242,6 +10357,10 @@ static void test_sched(void) {
     test_sched_ignored_owner();
     test_sched_ignored_built();
     test_sched_kept_reuse();
+    test_sched_gone(false);
+    test_sched_gone(true);
+    test_sched_kept_branch(false);
+    test_sched_kept_branch(true);
     test_sched_ignored_discard();
     test_sched_index_refreshed();
     test_sched_undo_force();
